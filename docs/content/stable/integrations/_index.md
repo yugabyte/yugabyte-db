@@ -85,6 +85,7 @@ Version refers to the latest tested version of the integration.
 | Draxlr          |         | Community | [Draxlr](tools/draxlr/) |
 | LibreDB Studio  |         | Community | [LibreDB Studio](tools/libredb-studio/) |
 | Metabase        |         | Full    | [Metabase](tools/metabase/) |
+| MijaScope       |         | Community | [MijaScope](tools/mijascope/) |
 | pgAdmin         |         | Full    | [pgAdmin](tools/pgadmin/) |
 | SQL Workbench/J |         | Full    | [SQL Workbench/J](tools/sql-workbench/) |
 | TablePlus       | 2.18    | Full    | [TablePlus](tools/tableplus/) |

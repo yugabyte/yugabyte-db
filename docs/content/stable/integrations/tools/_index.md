@@ -107,6 +107,13 @@ The following integration guides were contributed by members of the YugabyteDB c
     </a>
   </li>
 
+  <li>
+    <a href="mijascope/">
+      <img src="/images/develop/tools/mijascope/mijascope-icon.svg">
+      MijaScope
+    </a>
+  </li>
+
 </ul>
 
 ## YugabyteDB prerequisites
