@@ -560,6 +560,15 @@ AllocSetContextCreateInternal(MemoryContext parent,
 
 	set->allocChunkLimit = AllocSetComputeChunkLimit(maxBlockSize);
 
+#ifdef ADDRESS_SANITIZER
+	/*
+	 * YB: Give every chunk its own malloc'd block, so that AddressSanitizer
+	 * sees the bounds of each chunk, and a freed chunk goes to its quarantine
+	 * instead of a freelist that hands it straight back out.
+	 */
+	set->allocChunkLimit = 0;
+#endif
+
 	/* Finally, do the type-independent part of context creation */
 	MemoryContextCreate((MemoryContext) set,
 						T_AllocSetContext,
@@ -1081,6 +1090,12 @@ AllocSetAlloc(MemoryContext context, Size size, int flags)
 
 	/* due to the keeper block set->blocks should never be NULL */
 	Assert(set->blocks != NULL);
+
+#ifdef ADDRESS_SANITIZER
+	/* YB: With allocChunkLimit 0, only a nonzero size takes the path below. */
+	if (size == 0)
+		size = 1;
+#endif
 
 	/*
 	 * If requested size exceeds maximum for chunks we hand the request off to
