@@ -76,6 +76,7 @@ typedef struct WorkerNodeInstrumentation WorkerNodeInstrumentation;
 
 /* YB forward references. */
 struct YbInsertOnConflictBatchState;
+struct YbRICascadeBatchState;
 
 
 /* ----------------
@@ -869,6 +870,12 @@ typedef struct EState
 	bool yb_read_ahead_allowed;
 
 	bool		yb_dist_trace_has_node_spans;
+
+	/* YB: batched FK ON DELETE CASCADE state; non-NULL means we're batching. */
+	struct YbRICascadeBatchState *yb_ri_cascade_batch_state;
+
+	/* YB: cached per-statement decision (YbCascadeBatchDecision). */
+	int			yb_cascade_batch_decision;
 } EState;
 
 /*
