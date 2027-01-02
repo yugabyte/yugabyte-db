@@ -42,7 +42,6 @@ public class TestDefaultConfig extends BaseYsqlConnMgr {
   private final static String YSQL_CONN_MGR_CONFIG_FILE_NAME = "ysql_conn_mgr.conf";
   private final Map<String, String> DEFAULT_CONFIG = new HashMap<String, String>() {
     {
-      put("workers", "\"auto\"");
       put("resolvers", "1");
       put("client_max", "10000");
       put("pool_discard", "no");
@@ -101,6 +100,25 @@ public class TestDefaultConfig extends BaseYsqlConnMgr {
 
   protected Map<String, String> expectedConfig() {
     return DEFAULT_CONFIG;
+  }
+
+  // By default the number of workers is half of the CPUs that the tserver sizes itself for, rounded
+  // up. It follows num_cpus, which the Helm chart sets for a pod, not the CPUs of the machine.
+  @Test
+  public void testDefaultWorkersFollowNumCpus() throws Exception {
+    Map<String, String> tserverFlags = new HashMap<>();
+    tserverFlags.put("num_cpus", "5");
+    tserverFlags.put("ysql_conn_mgr_num_workers", "0");
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), tserverFlags);
+    markClusterNeedsRecreation();
+    setPaths();
+
+    getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                          .connect()
+                          .close();
+
+    assertTrue("Unexpected number of workers",
+        matchConfs(Collections.singletonMap("workers", "3"), fetchConfigs(fetchConfigPath())));
   }
 
   // The parse queue is always on now. Setting the flag that used to control it
