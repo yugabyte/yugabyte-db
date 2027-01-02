@@ -1855,7 +1855,13 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	 * that user configured another extension to handle utility statements
 	 * only.
 	 */
-	if (enabled)
+	/*
+	 * YB: Leave a read-only tree alone.  It belongs to a cached plan, such as
+	 * a statement prepared with the extended query protocol, and a zero there
+	 * would make every later execution of that statement skip pgss_store(),
+	 * so the statement would be counted only once.
+	 */
+	if (enabled && !readOnlyTree)
 		pstmt->queryId = INT64CONST(0);
 
 	/*
