@@ -2369,6 +2369,59 @@ TEST_F(PgCloneTest, CloneAfterSuccessiveRenames) {
   ASSERT_NOK(status);
 }
 
+// ALTER SCHEMA RENAME does not update the schema name stored with the DocDB table (#26196). The
+// clone must still give each table the rows of the source table that had the same
+// schema-qualified name as of the clone time.
+TEST_P(PgCloneTestWithColocatedDBParam, CloneAfterSchemaRename) {
+  for (const auto* schema : {"a", "b"}) {
+    ASSERT_OK(source_conn_->ExecuteFormat("CREATE SCHEMA $0", schema));
+    ASSERT_OK(source_conn_->ExecuteFormat(
+        "CREATE TABLE $0.t (key INT PRIMARY KEY, value TEXT)", schema));
+    ASSERT_OK(source_conn_->ExecuteFormat("CREATE INDEX t_value_idx ON $0.t (value)", schema));
+    ASSERT_OK(source_conn_->ExecuteFormat("INSERT INTO $0.t VALUES (1, '$0')", schema));
+  }
+
+  // Checks that each <schema>.t holds the single row (1, <value>), in the table and in its index.
+  auto verify_db = [this](
+      const std::string& db_name,
+      const std::vector<std::pair<std::string, std::string>>& schemas_and_values) {
+    auto conn = ASSERT_RESULT(ConnectToDB(db_name));
+    for (const auto& [schema, value] : schemas_and_values) {
+      SCOPED_TRACE(Format("Database $0, schema $1", db_name, schema));
+      ASSERT_EQ(
+          ASSERT_RESULT(conn.FetchRow<std::string>(Format("SELECT value FROM $0.t", schema))),
+          value);
+      const auto index_query = Format(
+          "/*+ IndexOnlyScan(t t_value_idx) */ SELECT value FROM $0.t WHERE value = '$1'",
+          schema, value);
+      ASSERT_TRUE(ASSERT_RESULT(conn.HasScanType(index_query, "Index Only")));
+      ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(index_query)), value);
+    }
+  };
+
+  auto before_swap = ASSERT_RESULT(GetCurrentTime()).ToInt64();
+  ASSERT_OK(source_conn_->Execute("ALTER SCHEMA a RENAME TO tmp"));
+  ASSERT_OK(source_conn_->Execute("ALTER SCHEMA b RENAME TO a"));
+  ASSERT_OK(source_conn_->Execute("ALTER SCHEMA tmp RENAME TO b"));
+  ASSERT_NO_FATALS(verify_db(kSourceNamespaceName, {{"a", "b"}, {"b", "a"}}));
+
+  ASSERT_OK(source_conn_->ExecuteFormat(
+      "CREATE DATABASE $0 TEMPLATE $1", kTargetNamespaceName1, kSourceNamespaceName));
+  ASSERT_NO_FATALS(verify_db(kTargetNamespaceName1, {{"a", "b"}, {"b", "a"}}));
+
+  ASSERT_OK(source_conn_->ExecuteFormat(
+      "CREATE DATABASE $0 TEMPLATE $1 AS OF $2", kTargetNamespaceName2, kSourceNamespaceName,
+      before_swap));
+  ASSERT_NO_FATALS(verify_db(kTargetNamespaceName2, {{"a", "a"}, {"b", "b"}}));
+
+  // A rename to a name that no schema had before.
+  ASSERT_OK(source_conn_->Execute("ALTER SCHEMA a RENAME TO c"));
+  const auto kTargetNamespaceName3 = "testdb_clone3";
+  ASSERT_OK(source_conn_->ExecuteFormat(
+      "CREATE DATABASE $0 TEMPLATE $1", kTargetNamespaceName3, kSourceNamespaceName));
+  ASSERT_NO_FATALS(verify_db(kTargetNamespaceName3, {{"c", "b"}, {"b", "a"}}));
+}
+
 // With ysql_enable_concurrent_ddl off (#34673), CREATE DATABASE ... TEMPLATE <db> runs in a session
 // that holds its database's DDL lock while it waits for the master to clone. The clone replays the
 // schema through ysqlsh, which connects to the same database and runs CREATE DATABASE, a DDL that
