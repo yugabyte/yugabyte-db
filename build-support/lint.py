@@ -203,8 +203,13 @@ def _normalize_path(path: str) -> str:
 # --- Linter runners --------------------------------------------------------------------------
 
 
+# Only tab, linefeed and printable ASCII. Matches what `arc lint` checked for.
+_BAD_CHARSET = re.compile(rb"[^\t\n\x20-\x7e]")
+
+
 def run_text(linter: Linter, files: list[str]) -> list[Message]:
-    """Built-in text linter: line length, trailing whitespace, EOF newline, tab characters."""
+    """Built-in text linter: line length, trailing whitespace, EOF newline, tab characters,
+    non-ASCII characters."""
     max_len = int(linter.config.get("text.max-line-length", 80))
     # severity keys are the arclint integer levels: 0=disabled, 1=advice, 2=warning, 3=error.
     severity = linter.config.get("severity", {})
@@ -216,6 +221,27 @@ def run_text(linter: Linter, files: list[str]) -> list[Message]:
         except OSError as exc:
             msgs.append(Message(path, None, "error", "read", str(exc), linter.name))
             continue
+        # Binary file, so skip charset check.
+        if b"\0" in data:
+            continue
+        if severity.get("5") != "disabled":
+            # Split on \n only, so a stray \r is reported too.
+            for i, raw in enumerate(data.split(b"\n"), start=1):
+                m = _BAD_CHARSET.search(raw)
+                if not m:
+                    continue
+                what = f"byte 0x{raw[m.start()]:02x} (invalid UTF-8)"
+                for n in range(1, 5):
+                    try:
+                        ch = raw[m.start():m.start() + n].decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue
+                    what = f"character {ch!r} (U+{ord(ch):04X})"
+                    break
+                msgs.append(Message(path, i, "error", "bad-charset",
+                                    f"Non-ASCII or control {what}; "
+                                    "use only printable ASCII, tab and linefeed",
+                                    linter.name))
         if data and not data.endswith(b"\n") and severity.get("3") != "disabled":
             msgs.append(Message(path, None, "warning", "file-no-newline",
                                 "File does not end with newline", linter.name))
