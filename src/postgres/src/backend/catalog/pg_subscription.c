@@ -37,6 +37,9 @@
 #include "utils/rel.h"
 #include "utils/syscache.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 static List *textarray_to_stringlist(ArrayType *textarray);
 
 /*
@@ -280,6 +283,11 @@ DisableSubscription(Oid subid)
 
 	/* Look up the subscription in the catalog */
 	rel = table_open(SubscriptionRelationId, RowExclusiveLock);
+
+	/* YB: lock before reading the row (see YbLockSubscriptionForUpdate) */
+	if (IsYugaByteEnabled())
+		YbLockSubscriptionForUpdate(subid);
+
 	tup = SearchSysCacheCopy1(SUBSCRIPTIONOID, ObjectIdGetDatum(subid));
 
 	if (!HeapTupleIsValid(tup))
@@ -302,7 +310,12 @@ DisableSubscription(Oid subid)
 	/* Update the catalog */
 	tup = heap_modify_tuple(tup, RelationGetDescr(rel), values, nulls,
 							replaces);
+
+	/* YB: cached rows on other nodes must see the disable */
+	YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_VERSION_INCREMENT);
 	CatalogTupleUpdate(rel, &tup->t_self, tup);
+	YB_END_SYS_TABLE_WRITE();
+
 	heap_freetuple(tup);
 
 	table_close(rel, NoLock);
@@ -374,7 +387,9 @@ AddSubscriptionRelState(Oid subid, Oid relid, char state,
 	tup = heap_form_tuple(RelationGetDescr(rel), values, nulls);
 
 	/* Insert tuple into catalog. */
+	YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_SILENT_ALTERING);
 	CatalogTupleInsert(rel, tup);
+	YB_END_SYS_TABLE_WRITE();
 
 	heap_freetuple(tup);
 
@@ -448,7 +463,9 @@ UpdateSubscriptionRelState(Oid subid, Oid relid, char state,
 							replaces);
 
 	/* Update the catalog. */
+	YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_SILENT_ALTERING);
 	CatalogTupleUpdate(rel, &tup->t_self, tup);
+	YB_END_SYS_TABLE_WRITE();
 
 	/* Cleanup. */
 	table_close(rel, NoLock);
@@ -575,7 +592,9 @@ RemoveSubscriptionRel(Oid subid, Oid relid)
 							 "DROP SUBSCRIPTION ...")));
 		}
 
+		YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_SILENT_ALTERING);
 		CatalogTupleDelete(rel, tup);
+		YB_END_SYS_TABLE_WRITE();
 	}
 	table_endscan(scan);
 

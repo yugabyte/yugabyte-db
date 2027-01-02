@@ -51,6 +51,9 @@ struct WalReceiverConn
 	bool		logical;
 	/* Buffer for currently read records */
 	char	   *recvBuf;
+
+	/* YB fields */
+	bool		yb_publisher_is_yb; /* logical, to a YugabyteDB publisher */
 };
 
 /* Prototypes for interface functions */
@@ -119,6 +122,9 @@ static WalReceiverFunctionsType PQWalReceiverFunctions = {
 
 /* Prototypes for private functions */
 static char *stringlist_to_identifierstr(List *strings);
+
+/* YB declarations */
+static void yb_check_slot_lsn_type(WalReceiverConn *conn, const char *slotname);
 
 /*
  * Module initialization function
@@ -297,6 +303,25 @@ libpqrcv_connect(const char *conninfo, bool replication, bool logical,
 			goto bad_connection;
 		}
 		PQclear(res);
+	}
+
+	/*
+	 * YB: a YugabyteDB publisher's server_version, which every server reports
+	 * on connect, carries -YB-.  Refuse rather than guess: a YugabyteDB
+	 * publisher taken for PostgreSQL has its positions misread, and that
+	 * failure is silent.
+	 */
+	if (logical)
+	{
+		const char *server_version = PQparameterStatus(conn->streamConn,
+													   "server_version");
+
+		if (server_version == NULL)
+		{
+			*err = pstrdup(_("publisher did not report its server_version"));
+			goto bad_connection;
+		}
+		conn->yb_publisher_is_yb = (strstr(server_version, "-YB-") != NULL);
 	}
 
 	conn->logical = logical;
@@ -617,6 +642,9 @@ libpqrcv_startstreaming(WalReceiverConn *conn,
 
 	Assert(options->logical == conn->logical);
 	Assert(options->slotname || !options->logical);
+
+	if (conn->yb_publisher_is_yb)
+		yb_check_slot_lsn_type(conn, options->slotname);
 
 	initStringInfo(&cmd);
 
@@ -1028,6 +1056,16 @@ libpqrcv_create_slot(WalReceiverConn *conn, const char *slotname,
 			}
 		}
 
+		/*
+		 * YB: a HYBRID_TIME slot numbers its LSNs by commit hybrid time, so a
+		 * position from one slot means the same on any other slot of the
+		 * publisher.  A table sync relies on that: it catches up on its own
+		 * slot to a position the apply worker read from the subscription's.
+		 */
+		if (conn->yb_publisher_is_yb)
+			appendStringInfoString(&cmd, use_new_options_syntax ?
+								   ", LSN_TYPE 'HYBRID_TIME'" : " HYBRID_TIME");
+
 		if (use_new_options_syntax)
 			appendStringInfoChar(&cmd, ')');
 	}
@@ -1068,6 +1106,42 @@ libpqrcv_create_slot(WalReceiverConn *conn, const char *slotname,
 		snapshot = NULL;
 
 	PQclear(res);
+
+	/*
+	 * YB: a YugabyteDB publisher names the snapshot by its hybrid time S, and
+	 * a copy made with it holds every transaction that committed at or before
+	 * S.  On a HYBRID_TIME slot a transaction ends at its commit hybrid time
+	 * + 1, so the copy ends at S + 1, as a transaction committed at S would:
+	 * stream from there.  A table's SYNCDONE position is then at least S + 1,
+	 * so the apply worker's statelsn <= remote_final_lsn never takes a
+	 * transaction at S, which the copy holds; one at S + 1 is not in the
+	 * copy, and the walsender, which skips only commits below the start
+	 * position, sends it.
+	 *
+	 * TODO: the YB walsender reports 0/2 as every slot's consistent point.
+	 * Once it reports S + 1 for a HYBRID_TIME slot, as PG reports the point
+	 * its snapshot is consistent at, this can go.
+	 */
+	if (conn->logical && conn->yb_publisher_is_yb && lsn)
+	{
+		uint64		snapshot_ht = 0;
+
+		if (snapshot != NULL)
+		{
+			char	   *end;
+
+			errno = 0;
+			snapshot_ht = strtou64(snapshot, &end, 10);
+			if (errno != 0 || end == snapshot || *end != '\0')
+				snapshot_ht = 0;
+		}
+		if (snapshot_ht == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROTOCOL_VIOLATION),
+					 errmsg("invalid snapshot name \"%s\" from YugabyteDB publisher for replication slot \"%s\"",
+							snapshot ? snapshot : "", slotname)));
+		*lsn = (XLogRecPtr) snapshot_ht + 1;
+	}
 
 	return snapshot;
 }
@@ -1305,4 +1379,48 @@ stringlist_to_identifierstr(List *strings)
 	}
 
 	return res.data;
+}
+
+/*
+ * YB: Fail unless the YugabyteDB publisher's slot numbers its LSNs by hybrid
+ * time.  A table's initial copy ends at a hybrid time, and the apply worker
+ * compares it with the LSNs it receives.  A SEQUENCE slot, the default of
+ * pg_create_logical_replication_slot, counts them from 1 instead, so the
+ * worker would skip every later change to the table.
+ */
+static void
+yb_check_slot_lsn_type(WalReceiverConn *conn, const char *slotname)
+{
+	StringInfoData cmd;
+	PGresult   *res;
+
+	initStringInfo(&cmd);
+	appendStringInfoString(&cmd,
+						   "SELECT yb_lsn_type FROM pg_catalog.pg_replication_slots WHERE slot_name = ");
+	appendQuotedLiteral(&cmd, slotname);
+	res = libpqsrv_exec(conn->streamConn, cmd.data,
+						WAIT_EVENT_LIBPQWALRECEIVER_RECEIVE);
+	pfree(cmd.data);
+
+	if (PQresultStatus(res) != PGRES_TUPLES_OK)
+	{
+		PQclear(res);
+		ereport(ERROR,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("could not read the LSN type of replication slot \"%s\": %s",
+						slotname, pchomp(PQerrorMessage(conn->streamConn)))));
+	}
+
+	/* START_REPLICATION reports a missing slot. */
+	if (PQntuples(res) == 1 &&
+		strcmp(PQgetvalue(res, 0, 0), "HYBRID_TIME") != 0)
+	{
+		PQclear(res);
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("replication slot \"%s\" cannot be used by a subscription because its LSN type is not HYBRID_TIME",
+						slotname),
+				 errhint("Let CREATE SUBSCRIPTION create the slot, or create it with yb_lsn_type => 'HYBRID_TIME'.")));
+	}
+	PQclear(res);
 }

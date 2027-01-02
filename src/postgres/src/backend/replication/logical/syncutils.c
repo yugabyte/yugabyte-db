@@ -22,6 +22,9 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 /*
  * Enum for phases of the subscription relations state.
  *
@@ -225,6 +228,14 @@ FetchRelationStates(bool *has_pending_subtables,
 		/* Clean the old lists. */
 		list_free_deep(table_states_not_ready);
 		table_states_not_ready = NIL;
+
+		/*
+		 * YB: tablesync workers update pg_subscription_rel without a catalog
+		 * version bump, so a cached catalog read point can predate their
+		 * writes.  Reset it so the rebuild reads the current states.
+		 */
+		if (IsYugaByteEnabled())
+			YbResetCatalogReadState();
 
 		if (!IsTransactionState())
 		{
