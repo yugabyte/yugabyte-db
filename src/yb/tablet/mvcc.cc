@@ -56,6 +56,8 @@ using std::ostream;
 
 using namespace std::literals;
 
+DECLARE_uint64(wait_hybrid_time_sleep_interval_us);
+
 DEFINE_test_flag(int64, mvcc_op_trace_num_items, 32,
                  "Number of items to keep in an MvccManager operation trace. Set to 0 to disable "
                  "MVCC operation tracing.");
@@ -319,9 +321,10 @@ std::vector<std::shared_ptr<Synchronizer>> MvccManager::ExtractReachedWaiters() 
   // A waiter never waits past its own ht_lease.lease: Tablet::DoGetSafeTime waits for the lease to
   // reach min_allowed, and DoGetSafeTime CHECKs it. So the lease never holds a waiter back, and
   // with a non-empty queue a waiter can proceed once max(queue front - 1, last_replicated_) reaches
-  // its min_allowed. With an empty queue a waiter with a lease always can, since
-  // Tablet::DoGetSafeTime also keeps min_allowed at or below ht_lease.time. A waiter without a
-  // lease depends on the clock, so every waiter is woken.
+  // its min_allowed. With an empty queue a waiter always can, since Tablet::DoGetSafeTime and
+  // SafeTimeForFollower also keep min_allowed at or below ht_lease.time, so every waiter is woken.
+  // The exception is SafeTimeForFollower's leader-only waits for the clock, which also sit here so
+  // that StartShutdown wakes them: woken early, they only check the clock again.
   extract(safe_time_waiters_,
           queue_.empty()
               ? HybridTime::kMax
@@ -585,7 +588,7 @@ void MvccManager::SetLeaderOnlyMode(bool leader_only) {
       .leader_only = leader_only
     });
   }
-  leader_only_mode_ = leader_only;
+  leader_only_mode_.store(leader_only, std::memory_order_relaxed);
 }
 
 SafeTimeWithSource MvccManager::FollowerSafeTime() const {
@@ -603,12 +606,47 @@ SafeTimeWithSource MvccManager::FollowerSafeTime() const {
 // NO_THREAD_SAFETY_ANALYSIS because this analysis does not work with unique_lock.
 Result<HybridTime> MvccManager::SafeTimeForFollower(
     HybridTime min_allowed, CoarseTimePoint deadline) const NO_THREAD_SAFETY_ANALYSIS {
+  // The clock is read before mutex_, and only in leader-only mode. A mode change in between only
+  // costs a retry below.
+  HybridTime now;
+  if (leader_only_mode_.load(std::memory_order_relaxed)) {
+    now = clock_->Now();
+  }
   std::unique_lock<std::mutex> lock(mutex_);
 
-  if (leader_only_mode_) {
+  while (leader_only_mode_.load(std::memory_order_relaxed)) {
     // If there are no followers (RF == 1), use SafeTime() because propagated_safe_time_ might not
-    // have a valid value.
-    return DoGetSafeTime(min_allowed, deadline, FixedHybridTimeLease(), &lock);
+    // have a valid value. Like Tablet::DoGetSafeTime, wait for the clock to reach min_allowed,
+    // since DoGetSafeTime does not read the clock.
+    if (!now) {
+      ReverseLock<std::unique_lock<std::mutex>> unlock(lock);
+      now = clock_->Now();
+      continue;
+    }
+    if (now >= min_allowed) {
+      return DoGetSafeTime(min_allowed, deadline, FixedHybridTimeLease{.time = now}, &lock);
+    }
+    if (closing_) {
+      return STATUS(ShutdownInProgress, "MvccManager is shutting down");
+    }
+    if (CoarseMonoClock::now() >= deadline) {
+      return STATUS_FORMAT(TimedOut, "Timed out waiting for clock to reach $0", min_allowed);
+    }
+    SCOPED_WAIT_STATUS(WaitForReadTime);
+    // Sleep until the clock should reach min_allowed, or the deadline, in a waiter that
+    // StartShutdown wakes. Other wakeups only cause another check.
+    auto waiter = std::make_shared<Synchronizer>();
+    safe_time_waiters_.Push({ .min_allowed = min_allowed, .synchronizer = waiter });
+    auto sleep = std::chrono::microseconds(std::max(
+        FLAGS_wait_hybrid_time_sleep_interval_us,
+        min_allowed.GetPhysicalValueMicros() - now.GetPhysicalValueMicros()));
+    ReverseLock<std::unique_lock<std::mutex>> unlock(lock);
+    auto status = waiter->WaitUntil(
+        ToSteady(std::min<CoarseTimePoint>(deadline, CoarseMonoClock::now() + sleep)));
+    if (!status.ok() && !status.IsTimedOut()) {
+      return status;
+    }
+    now = clock_->Now();
   }
 
   SCOPED_WAIT_STATUS(MVCC_WaitForSafeTime);
@@ -672,17 +710,15 @@ Result<HybridTime> MvccManager::DoGetSafeTime(const HybridTime min_allowed,
   // Because different calls that have current hybrid time leader lease as an argument can come to
   // us out of order, we might see an older value of hybrid time leader lease expiration after a
   // newer value. We mitigate this by always using the highest value we've seen.
-  if (has_lease) {
-    LOG_IF_WITH_PREFIX(DFATAL, !ht_lease.time.is_valid()) << "Bad ht lease: " << ht_lease;
-  }
+  RSTATUS_DCHECK(ht_lease.time.is_valid(), InternalError, "Bad ht lease: $0", ht_lease);
+  auto& max_returned =
+      has_lease ? max_safe_time_returned_with_lease_ : max_safe_time_returned_without_lease_;
 
-  auto safe_time_func = [this, &ht_lease, has_lease] {
+  auto safe_time_func = [this, &ht_lease, has_lease, &max_returned] {
     HybridTime result;
     SafeTimeSource source;
     if (queue_.empty()) {
-      result = ht_lease.time.is_valid()
-          ? std::max(max_safe_time_returned_with_lease_.safe_time, ht_lease.time)
-          : clock_->Now();
+      result = std::max(max_returned.safe_time, ht_lease.time);
       source = SafeTimeSource::kNow;
       VLOG_WITH_PREFIX(2) << "DoGetSafeTime, Now: " << result;
     } else {
@@ -692,7 +728,7 @@ Result<HybridTime> MvccManager::DoGetSafeTime(const HybridTime min_allowed,
     }
 
     if (has_lease) {
-      auto used_lease = std::max({ht_lease.lease, max_safe_time_returned_with_lease_.safe_time});
+      auto used_lease = std::max(ht_lease.lease, max_returned.safe_time);
       if (result > used_lease) {
         result = used_lease;
         source = SafeTimeSource::kHybridTimeLease;
@@ -715,8 +751,7 @@ Result<HybridTime> MvccManager::DoGetSafeTime(const HybridTime min_allowed,
   VLOG_WITH_PREFIX_AND_FUNC(1)
       << "(" << min_allowed << ", " << ht_lease << "),  result = " << result;
 
-  auto enforced_min_time = has_lease ? max_safe_time_returned_with_lease_.safe_time
-                                     : max_safe_time_returned_without_lease_.safe_time;
+  auto enforced_min_time = max_returned.safe_time;
   CHECK_GE(result, enforced_min_time)
       << InvariantViolationLogPrefix()
       << ": "
@@ -730,11 +765,7 @@ Result<HybridTime> MvccManager::DoGetSafeTime(const HybridTime min_allowed,
           queue_.size(),
           queue_);
 
-  if (has_lease) {
-    max_safe_time_returned_with_lease_ = { result, source };
-  } else {
-    max_safe_time_returned_without_lease_ = { result, source };
-  }
+  max_returned = { result, source };
   VTRACE(2, "Returning safe time $0. Source $1. Min requested safe time was $2",
          yb::ToString(result), yb::ToString(source), yb::ToString(min_allowed));
   return result;
@@ -761,6 +792,11 @@ MvccManager::InvariantViolationLoggingHelper MvccManager::InvariantViolationLogP
 void MvccManager::TEST_DumpTrace(std::ostream* out) NO_THREAD_SAFETY_ANALYSIS {
   if (op_trace_)
     op_trace_->DumpTrace(out);
+}
+
+size_t MvccManager::TEST_NumSafeTimeWaiters() const {
+  std::lock_guard lock(mutex_);
+  return safe_time_waiters_.size();
 }
 
 std::string MvccManager::QueueItem::ToString() const {

@@ -34,8 +34,10 @@ Result<HybridTime> WaitUntil(ClockBase* clock, HybridTime hybrid_time, CoarseTim
       return STATUS_FORMAT(TimedOut, "Timed out waiting for $0, now $1", deadline, ht_now);
     }
     auto delta_micros = hybrid_time.GetPhysicalValueMicros() - ht_now.GetPhysicalValueMicros();
-    std::this_thread::sleep_for(
-        std::max(FLAGS_wait_hybrid_time_sleep_interval_us, delta_micros) * 1us);
+    // Do not sleep past the deadline.
+    std::this_thread::sleep_for(std::min<CoarseDuration>(
+        std::max(FLAGS_wait_hybrid_time_sleep_interval_us, delta_micros) * 1us,
+        deadline - CoarseMonoClock::now()));
     ht_now = clock->Now();
   }
 

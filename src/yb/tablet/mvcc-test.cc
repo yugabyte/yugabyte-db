@@ -44,10 +44,12 @@
 #include "yb/tablet/mvcc.h"
 
 #include "yb/util/atomic.h"
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/enums.h"
 #include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_fwd.h"
+#include "yb/util/test_thread_holder.h"
 #include "yb/util/test_util.h"
 
 using namespace std::literals;
@@ -67,6 +69,10 @@ class MvccTest : public YBTest {
 
  protected:
   void RunRandomizedTest(bool use_ht_lease);
+
+  FixedHybridTimeLease NoLease() {
+    return {.time = clock_->Now()};
+  }
 
   server::ClockPtr clock_;
   MvccManager manager_;
@@ -112,13 +118,13 @@ TEST_F(MvccTest, SafeHybridTimeToReadAt) {
 
   HybridTime ht1 = clock_->Now();
   manager_.AddFollowerPending(ht1, OpId(1, 1));
-  ASSERT_EQ(ht1.Decremented(), ASSERT_RESULT(manager_.SafeTime(FixedHybridTimeLease())));
+  ASSERT_EQ(ht1.Decremented(), ASSERT_RESULT(manager_.SafeTime(NoLease())));
 
   HybridTime ht2 = manager_.AddLeaderPending(OpId(1, 2));
-  ASSERT_EQ(ht1.Decremented(), ASSERT_RESULT(manager_.SafeTime(FixedHybridTimeLease())));
+  ASSERT_EQ(ht1.Decremented(), ASSERT_RESULT(manager_.SafeTime(NoLease())));
 
   manager_.Replicated(ht1, OpId(1, 1));
-  ASSERT_EQ(ht2.Decremented(), ASSERT_RESULT(manager_.SafeTime(FixedHybridTimeLease())));
+  ASSERT_EQ(ht2.Decremented(), ASSERT_RESULT(manager_.SafeTime(NoLease())));
 
   manager_.Replicated(ht2, OpId(1, 2));
   time = clock_->Now();
@@ -136,6 +142,45 @@ TEST_F(MvccTest, SafeHybridTimeToReadAt) {
   ASSERT_STR_CONTAINS(mvcc_trace, "9. SafeTime");
 }
 
+// In leader-only mode, a follower safe time ahead of the clock waits for the clock to reach it.
+TEST_F(MvccTest, LeaderOnlySafeTimeForFollowerAheadOfClock) {
+  manager_.SetLeaderOnlyMode(true);
+  auto min_allowed = AddLogical(clock_->Now(), 10);
+  ASSERT_GE(ASSERT_RESULT(manager_.SafeTimeForFollower(min_allowed, CoarseMonoClock::now() + 10s)),
+            min_allowed);
+}
+
+// In leader-only mode, waiting for the clock stops at the deadline and at shutdown.
+TEST_F(MvccTest, LeaderOnlySafeTimeForFollowerFarAheadOfClock) {
+  manager_.SetLeaderOnlyMode(true);
+  auto min_allowed = clock_->Now().AddSeconds(600);
+  auto start = CoarseMonoClock::now();
+  auto result = manager_.SafeTimeForFollower(min_allowed, start + 100ms);
+  ASSERT_NOK(result);
+  ASSERT_TRUE(result.status().IsTimedOut()) << result.status();
+  ASSERT_LT(CoarseMonoClock::now() - start, 10s);
+
+  // The timed-out wait may leave its entry in the queue.
+  auto waiters_before = manager_.TEST_NumSafeTimeWaiters();
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this, min_allowed] {
+    auto result = manager_.SafeTimeForFollower(min_allowed, CoarseTimePoint::max());
+    ASSERT_NOK(result);
+    ASSERT_TRUE(result.status().IsShutdownInProgress()) << result.status();
+  });
+  ASSERT_OK(WaitFor(
+      [this, waiters_before] { return manager_.TEST_NumSafeTimeWaiters() > waiters_before; },
+      10s, "Waiter started"));
+  start = CoarseMonoClock::now();
+  manager_.StartShutdown();
+  thread_holder.JoinAll();
+  ASSERT_LT(CoarseMonoClock::now() - start, 10s);
+
+  result = manager_.SafeTimeForFollower(min_allowed, CoarseTimePoint::max());
+  ASSERT_NOK(result);
+  ASSERT_TRUE(result.status().IsShutdownInProgress()) << result.status();
+}
+
 TEST_F(MvccTest, Abort) {
   constexpr size_t kTotalEntries = 10;
   vector<HybridTime> hts(kTotalEntries);
@@ -146,7 +191,7 @@ TEST_F(MvccTest, Abort) {
   size_t end = hts.size();
   for (size_t i = 0; i < hts.size(); ++i) {
     if (i & 1) {
-      ASSERT_EQ(hts[begin].Decremented(), ASSERT_RESULT(manager_.SafeTime(FixedHybridTimeLease())));
+      ASSERT_EQ(hts[begin].Decremented(), ASSERT_RESULT(manager_.SafeTime(NoLease())));
       manager_.Replicated(hts[begin], OpId(1, begin));
       ++begin;
     } else {
@@ -192,7 +237,7 @@ void MvccTest::RunRandomizedTest(bool use_ht_lease) {
   const auto ht_lease_provider =
       [use_ht_lease, logical_clock, &max_ht_lease]() -> FixedHybridTimeLease {
         if (!use_ht_lease) {
-          return FixedHybridTimeLease();
+          return FixedHybridTimeLease{.time = logical_clock->Now()};
         }
         auto now = logical_clock->Peek();
         auto ht_lease = now.AddMicroseconds(RandomUniformInt(0, 50));
@@ -341,13 +386,13 @@ TEST_F(MvccTest, WaitForSafeTime) {
   std::atomic<bool> t1_done(false);
   std::thread t1([this, ht2, &t1_done] {
     [[maybe_unused]] auto result =
-        manager_.SafeTime(ht2.Decremented(), CoarseTimePoint::max(), FixedHybridTimeLease());
+        manager_.SafeTime(ht2.Decremented(), CoarseTimePoint::max(), NoLease());
     t1_done = true;
   });
   std::atomic<bool> t2_done(false);
   std::thread t2([this, ht2, &t2_done] {
     [[maybe_unused]] auto result =
-        manager_.SafeTime(AddLogical(ht2, 1), CoarseTimePoint::max(), FixedHybridTimeLease());
+        manager_.SafeTime(AddLogical(ht2, 1), CoarseTimePoint::max(), NoLease());
     t2_done = true;
   });
   std::this_thread::sleep_for(100ms);
@@ -368,7 +413,7 @@ TEST_F(MvccTest, WaitForSafeTime) {
   t2.join();
 
   HybridTime ht3 = manager_.AddLeaderPending(OpId(1, 3));
-  ASSERT_FALSE(manager_.SafeTime(ht3, CoarseMonoClock::now() + 100ms, FixedHybridTimeLease()).ok());
+  ASSERT_FALSE(manager_.SafeTime(ht3, CoarseMonoClock::now() + 100ms, NoLease()).ok());
 }
 
 TEST_F(MvccTest, WaitForFollowerSafeTime) {
@@ -414,7 +459,7 @@ TEST_F(MvccTest, ShutdownWakesSafeTimeWaiters) {
   HybridTime ht = manager_.AddLeaderPending(OpId(1, 1));
   manager_.SetPropagatedSafeTimeOnFollower(ht.Decremented());
   std::thread leader_waiter([this, ht] {
-    auto result = manager_.SafeTime(ht, CoarseTimePoint::max(), FixedHybridTimeLease());
+    auto result = manager_.SafeTime(ht, CoarseTimePoint::max(), NoLease());
     ASSERT_NOK(result);
     ASSERT_TRUE(result.status().IsShutdownInProgress()) << result.status();
   });
@@ -450,9 +495,10 @@ TEST_F(MvccTest, YB_RELEASE_ONLY_TEST(ReplicateWithManySafeTimeWaiters)) {
               running_readers.fetch_sub(1, std::memory_order_acq_rel);
             });
             while (!stop.load(std::memory_order_acquire)) {
+              auto now = clock_->Now();
               ASSERT_OK(manager_.SafeTime(
-                  readers_ahead ? ahead_time : clock_->Now(), CoarseMonoClock::now() + 60s,
-                  FixedHybridTimeLease()));
+                  readers_ahead ? ahead_time : now, CoarseMonoClock::now() + 60s,
+                  FixedHybridTimeLease{.time = now}));
               num_reads.fetch_add(1, std::memory_order_relaxed);
             }
           });
