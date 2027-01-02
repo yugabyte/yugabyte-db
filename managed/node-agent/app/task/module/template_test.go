@@ -350,7 +350,9 @@ func TestCollectMetricsWrapperTemplate(t *testing.T) {
 	}
 }
 
-func TestServerExecTemplate(t *testing.T) {
+// Renders yb-server-exec.sh.j2 with an empty context, as YNP does, and returns the script's path.
+func writeServerExecScript(t *testing.T) string {
+	t.Helper()
 	projectDir := os.Getenv("PROJECT_DIR")
 	if projectDir == "" {
 		t.Fatal("PROJECT_DIR is not set")
@@ -361,11 +363,26 @@ func TestServerExecTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveTemplateStrict failed: %v", err)
 	}
-	dir := t.TempDir()
-	script := filepath.Join(dir, "yb-server-exec.sh")
+	script := filepath.Join(t.TempDir(), "yb-server-exec.sh")
 	if err := os.WriteFile(script, []byte(output), 0755); err != nil {
 		t.Fatalf("Failed to write script: %v", err)
 	}
+	return script
+}
+
+// Writes a fake uname that reports the given kernel release and returns its directory.
+func fakeUnameDir(t *testing.T, kernel string) string {
+	t.Helper()
+	binDir := t.TempDir()
+	fakeUname := "#!/bin/sh\necho '" + kernel + "'\n"
+	if err := os.WriteFile(filepath.Join(binDir, "uname"), []byte(fakeUname), 0755); err != nil {
+		t.Fatalf("Failed to write fake uname: %v", err)
+	}
+	return binDir
+}
+
+func TestServerExecTemplate(t *testing.T) {
+	script := writeServerExecScript(t)
 
 	const unset = "<unset>"
 	tests := []struct {
@@ -401,11 +418,7 @@ func TestServerExecTemplate(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// Fake uname first on PATH to control the kernel release.
-			binDir := t.TempDir()
-			fakeUname := "#!/bin/sh\necho '" + tc.kernel + "'\n"
-			if err := os.WriteFile(filepath.Join(binDir, "uname"), []byte(fakeUname), 0755); err != nil {
-				t.Fatalf("Failed to write fake uname: %v", err)
-			}
+			binDir := fakeUnameDir(t, tc.kernel)
 			cmd := exec.Command(
 				script, "bash", "-c", `echo "${GLIBC_TUNABLES-`+unset+`}"`)
 			cmd.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin"}
@@ -418,6 +431,118 @@ func TestServerExecTemplate(t *testing.T) {
 			}
 			if got := strings.TrimSpace(string(out)); got != tc.want {
 				t.Fatalf("Kernel %s: expected GLIBC_TUNABLES=%q, got %q", tc.kernel, tc.want, got)
+			}
+		})
+	}
+}
+
+// The tserver gets glibc.pthread.rseq=0 only from a DB release that keeps YSQL processes on
+// per-thread TCMalloc caches (yugabyte/yugabyte-db#40365), which lists the gflag
+// ysql_tcmalloc_per_cpu_caches in tserver_flags.xml. yb-master always gets it.
+func TestServerExecTemplateDBRelease(t *testing.T) {
+	script := writeServerExecScript(t)
+	pathEnv := "PATH=" + fakeUnameDir(t, "5.14.0-503.el9.x86_64") + ":/usr/bin:/bin"
+	const unset = "<unset>"
+	const printTunables = "#!/bin/sh\necho \"${GLIBC_TUNABLES-" + unset + "}\"\n"
+	const newFlags = "<AllFlags><flag><name>ysql_tcmalloc_per_cpu_caches</name></flag></AllFlags>\n"
+	const oldFlags = "<AllFlags><flag><name>ysql_enable_auth</name></flag></AllFlags>\n"
+
+	// Lays out a release under yb-software/ and links its top-level entries into the master and
+	// tserver homes, as InstallSoftwareHandler.setupSymlinks does. flagsXML "" means no
+	// tserver_flags.xml.
+	makeHome := func(t *testing.T, flagsXML string) string {
+		t.Helper()
+		home := t.TempDir()
+		release := filepath.Join(home, "yb-software", "yugabyte-release")
+		if err := os.MkdirAll(filepath.Join(release, "bin"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"yb-master", "yb-tserver"} {
+			if err := os.WriteFile(
+				filepath.Join(release, "bin", name), []byte(printTunables), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if flagsXML != "" {
+			if err := os.WriteFile(
+				filepath.Join(release, "tserver_flags.xml"), []byte(flagsXML), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		entries, err := os.ReadDir(release)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, proc := range []string{"master", "tserver"} {
+			if err := os.MkdirAll(filepath.Join(home, proc), 0755); err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if err := os.Symlink(
+					filepath.Join(release, e.Name()), filepath.Join(home, proc, e.Name())); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		// Stands in for yb-tserver-cgroup-exec.sh, which the unit puts before the tserver.
+		wrapper := filepath.Join(home, "bin", "yb-tserver-cgroup-exec.sh")
+		if err := os.MkdirAll(filepath.Dir(wrapper), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexec \"$@\"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		return home
+	}
+
+	tests := []struct {
+		name     string
+		flagsXML string
+		args     []string
+		existing string
+		want     string
+	}{
+		{"tserver from a new release", newFlags, []string{"tserver/bin/yb-tserver"}, "",
+			"glibc.pthread.rseq=0"},
+		{"tserver from an old release", oldFlags, []string{"tserver/bin/yb-tserver"}, "", unset},
+		{"tserver without tserver_flags.xml", "", []string{"tserver/bin/yb-tserver"}, "", unset},
+		{"tserver behind the cgroup wrapper, new release", newFlags,
+			[]string{"bin/yb-tserver-cgroup-exec.sh", "tserver/bin/yb-tserver"}, "",
+			"glibc.pthread.rseq=0"},
+		{"tserver behind the cgroup wrapper, old release", oldFlags,
+			[]string{"bin/yb-tserver-cgroup-exec.sh", "tserver/bin/yb-tserver"}, "", unset},
+		{"tserver from an old release keeps other tunables", oldFlags,
+			[]string{"tserver/bin/yb-tserver"}, "glibc.malloc.tcache_count=0",
+			"glibc.malloc.tcache_count=0"},
+		{"tserver from a new release appends to other tunables", newFlags,
+			[]string{"tserver/bin/yb-tserver"}, "glibc.malloc.tcache_count=0",
+			"glibc.malloc.tcache_count=0:glibc.pthread.rseq=0"},
+		{"tserver from an old release keeps explicit rseq=0", oldFlags,
+			[]string{"tserver/bin/yb-tserver"}, "glibc.pthread.rseq=0", "glibc.pthread.rseq=0"},
+		{"master from an old release", oldFlags, []string{"master/bin/yb-master"}, "",
+			"glibc.pthread.rseq=0"},
+		{"master without tserver_flags.xml", "", []string{"master/bin/yb-master"}, "",
+			"glibc.pthread.rseq=0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			home := makeHome(t, tc.flagsXML)
+			args := make([]string, len(tc.args))
+			for i, a := range tc.args {
+				args[i] = filepath.Join(home, a)
+			}
+			args = append(args, "--flagfile", filepath.Join(home, "tserver/conf/server.conf"))
+			cmd := exec.Command(script, args...)
+			cmd.Env = []string{pathEnv}
+			if tc.existing != "" {
+				cmd.Env = append(cmd.Env, "GLIBC_TUNABLES="+tc.existing)
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("Script failed: %v\n%s", err, out)
+			}
+			if got := strings.TrimSpace(string(out)); got != tc.want {
+				t.Fatalf("Expected GLIBC_TUNABLES=%q, got %q", tc.want, got)
 			}
 		})
 	}
