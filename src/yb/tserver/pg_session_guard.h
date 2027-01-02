@@ -29,18 +29,20 @@
 namespace yb::tserver {
 
 struct PgSessionGuardState {
-  YB_STRONGLY_TYPED_BOOL(IsCrossThreadLock);
-  using BeforeReleaseLockFunctor = std::function<void(IsCrossThreadLock)>;
+  YB_STRONGLY_TYPED_BOOL(IsPerfCritical);
 
-  PgSessionGuardState(std::mutex& mutex, BeforeReleaseLockFunctor&& before_release_lock)
-      : mutex_{mutex}, before_release_{std::move(before_release_lock)} {};
+  using AfterReleaseFunctor = std::function<void()>;
+  using BeforeReleaseFunctor = std::function<AfterReleaseFunctor(IsPerfCritical)>;
+
+  PgSessionGuardState(std::mutex& mutex, BeforeReleaseFunctor&& before_release)
+      : mutex_{mutex}, before_release_{std::move(before_release)} {};
 
  private:
   friend class PgSessionCrossThreadGuard;
   friend class PgSessionGuard;
 
   std::mutex& mutex_;
-  const BeforeReleaseLockFunctor before_release_;
+  const BeforeReleaseFunctor before_release_;
   std::condition_variable cond_{};
   bool is_cross_thread_locked_ GUARDED_BY(mutex_) {false};
 
@@ -67,6 +69,8 @@ class PgSessionCrossThreadGuard {
 
 class PgSessionGuard {
  public:
+  using IsPerfCritical = PgSessionGuardState::IsPerfCritical;
+
   class LostOwnership {
    public:
     LostOwnership(PgSessionGuardStatePtr&& state, std::unique_lock<std::mutex>&& lock)
@@ -80,7 +84,9 @@ class PgSessionGuard {
   };
 
   explicit PgSessionGuard(PgSessionGuardStatePtr state);
-  PgSessionGuard(PgSessionGuardStatePtr state, std::try_to_lock_t t);
+  PgSessionGuard(
+      PgSessionGuardStatePtr state, std::try_to_lock_t t,
+      IsPerfCritical is_perf_critical = IsPerfCritical::kFalse);
 
   PgSessionGuard(PgSessionGuard&&) = default;
 
@@ -110,13 +116,13 @@ class PgSessionGuard {
   [[nodiscard]] bool OwnsLock() const { return state_ != nullptr; }
 
  private:
-  struct Tag {};
-
   template<class... Args>
-  explicit PgSessionGuard(Tag, PgSessionGuardStatePtr& state, Args&&...args);
+  explicit PgSessionGuard(
+      IsPerfCritical is_perf_critical, PgSessionGuardStatePtr& state, Args&&...args);
 
   bool AcquireSession(std::optional<CoarseTimePoint> deadline = std::nullopt);
 
+  const IsPerfCritical is_perf_critical_;
   PgSessionGuardStatePtr state_;
   std::unique_lock<std::mutex> lock_;
 

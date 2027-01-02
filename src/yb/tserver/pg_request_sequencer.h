@@ -64,16 +64,11 @@ class PgRequestSequencer {
 
   void Shutdown();
 
-  [[nodiscard]] bool IsProcessingRequiredRegularCheck() const {
-    return DoIsProcessingRequired(true);
-  }
+  [[nodiscard]] bool IsProcessingRequired() const;
 
-  [[nodiscard]] bool IsProcessingRequired() const {
-    return DoIsProcessingRequired(false);
-  }
+  [[nodiscard]] bool IsEmptyAtomic() const;
 
  private:
-  [[nodiscard]] bool DoIsProcessingRequired(bool is_regular_check) const;
   class Impl;
 
   std::unique_ptr<Impl> impl_;
