@@ -557,6 +557,88 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
       .check_after_upgrade = [check_acl] { ASSERT_NO_FATALS(check_acl(kAnyTserver)); },
     };
   }
+
+  // Privileges on built-in extension members that the current version renamed or replaced carry
+  // over to the new members.
+  ExtensionUpgradeCase RenamedMemberAcls() {
+    // (member, grantee, grantor, privilege)
+    using AclRow = std::tuple<std::string, std::string, std::string, std::string>;
+    struct ExpectedAcl {
+      std::vector<AclRow> old_version;
+      std::vector<AclRow> current_version;
+    };
+    auto fetch_acl = [this](std::optional<size_t> tserver_idx) -> Result<std::vector<AclRow>> {
+      auto conn = VERIFY_RESULT(CreateConnToTs(tserver_idx));
+      auto rows = VERIFY_RESULT((conn.FetchRows<std::string, std::string, std::string, std::string>(
+          "SELECT p.proname::text, pg_get_userbyid(a.grantee), pg_get_userbyid(a.grantor), "
+          "a.privilege_type FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a "
+          "WHERE p.pronamespace = 'pg_catalog'::regnamespace "
+          "AND p.proname = 'postgres_fdw_get_connections' "
+          "UNION ALL "
+          "SELECT t.attname::text, pg_get_userbyid(a.grantee), pg_get_userbyid(a.grantor), "
+          "a.privilege_type FROM pg_attribute t CROSS JOIN LATERAL aclexplode(t.attacl) a "
+          "WHERE t.attrelid = 'pg_catalog.pg_stat_statements'::regclass")));
+      std::sort(rows.begin(), rows.end());
+      return rows;
+    };
+    auto expected = std::make_shared<ExpectedAcl>();
+    auto check_acl = [fetch_acl, expected](std::optional<size_t> tserver_idx, bool current) {
+      ASSERT_EQ(ASSERT_RESULT(fetch_acl(tserver_idx)),
+                current ? expected->current_version : expected->old_version);
+    };
+    return {
+      .name = "RenamedMemberAcls",
+      .setup = [this, expected] {
+        const std::string column_reader = "stats_reader";
+        const std::string fdw_user = "fdw_user";
+        auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverOld));
+
+        const auto view_owner = ASSERT_RESULT(conn.FetchRow<std::string>(
+            "SELECT pg_get_userbyid(relowner) FROM pg_class "
+            "WHERE oid = 'pg_catalog.pg_stat_statements'::regclass"));
+        ASSERT_OK(conn.Execute(Format("CREATE ROLE $0 NOLOGIN", column_reader)));
+        ASSERT_OK(conn.Execute(Format(
+            "GRANT SELECT (blk_read_time, blk_write_time) ON pg_stat_statements TO $0",
+            column_reader)));
+        for (const auto& [old_name, new_name] :
+             {std::pair{"blk_read_time", "shared_blk_read_time"},
+              std::pair{"blk_write_time", "shared_blk_write_time"}}) {
+          expected->old_version.emplace_back(old_name, column_reader, view_owner, "SELECT");
+          expected->current_version.emplace_back(new_name, column_reader, view_owner, "SELECT");
+        }
+
+        // Only a 2026.1 source has postgres_fdw in pg_catalog.
+        const auto fdw_owner = ASSERT_RESULT(conn.FetchRows<std::string>(
+            "SELECT pg_get_userbyid(proowner) FROM pg_proc "
+            "WHERE pronamespace = 'pg_catalog'::regnamespace "
+            "AND proname = 'postgres_fdw_get_connections'"));
+        if (!fdw_owner.empty()) {
+          ASSERT_OK(conn.Execute(Format("CREATE ROLE $0 NOLOGIN", fdw_user)));
+          ASSERT_OK(conn.Execute(
+              "REVOKE EXECUTE ON FUNCTION postgres_fdw_get_connections() FROM PUBLIC"));
+          ASSERT_OK(conn.Execute(Format(
+              "GRANT EXECUTE ON FUNCTION postgres_fdw_get_connections() TO $0", fdw_user)));
+          for (auto* acl : {&expected->old_version, &expected->current_version}) {
+            for (const auto& grantee : {fdw_owner[0], fdw_user}) {
+              acl->emplace_back("postgres_fdw_get_connections", grantee, fdw_owner[0], "EXECUTE");
+            }
+          }
+        }
+        std::sort(expected->old_version.begin(), expected->old_version.end());
+        std::sort(expected->current_version.begin(), expected->current_version.end());
+      },
+      .check_before_upgrade = [check_acl] {
+        ASSERT_NO_FATALS(check_acl(kAnyTserver, /*current=*/false));
+      },
+      .check_in_mixed_mode = [check_acl] {
+        ASSERT_NO_FATALS(check_acl(kMixedModeTserverNew, /*current=*/true));
+        ASSERT_NO_FATALS(check_acl(kMixedModeTserverOld, /*current=*/false));
+      },
+      .check_after_upgrade = [check_acl] {
+        ASSERT_NO_FATALS(check_acl(kAnyTserver, /*current=*/true));
+      },
+    };
+  }
 };
 
 INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorExtensionUpgradeTest);
@@ -564,7 +646,8 @@ INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorExtensionUpgradeTest);
 TEST_P(YsqlMajorExtensionUpgradeTest, Upgrade) {
   TestUpgrade({
       Simple(), HStore(), Citext(), FileFdw(), FuzzyStrMatch(), PasswordCheck(), PgCrypto(),
-      PgStatStatements(), PgStatStatementsResetAcl(), PostgresFdw(), HypoPG(), Orafce(),
+      PgStatStatements(), PgStatStatementsResetAcl(), RenamedMemberAcls(), PostgresFdw(), HypoPG(),
+      Orafce(),
       PlPgsql(), YbYcqlUtils()});
 }
 

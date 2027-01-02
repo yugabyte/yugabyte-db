@@ -212,6 +212,7 @@ YbRange
 YbRegisterOuterMatchFn_t
 YbRelationAttrsProcessingState
 YbRemovedAclKind
+YbRenamedExtMember
 YbResetBatchFn_t
 YbRetryKind
 YbRowBounds
