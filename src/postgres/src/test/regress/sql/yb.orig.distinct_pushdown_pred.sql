@@ -338,3 +338,102 @@ SELECT DISTINCT r1 FROM t WHERE r1 IN (1, 10) ORDER BY r1 DESC;
 SELECT DISTINCT r1 FROM t WHERE r1 IN (1, 10, 20) ORDER BY r1 DESC;
 
 DROP TABLE t;
+
+-- Split a duplicate prefix across tablets. Branches overlap in both rows and b values.
+CREATE TABLE range_or_t(a int, b int, id int, PRIMARY KEY(a ASC, b ASC, id ASC))
+  SPLIT AT VALUES ((2, 99, 2));
+INSERT INTO range_or_t SELECT a, b, id FROM generate_series(1, 100) a,
+  generate_series(1, 100) b, generate_series(1, 2) id;
+ANALYZE range_or_t;
+EXPLAIN (COSTS OFF) SELECT a, b FROM range_or_t WHERE a < 3 OR b > 98;
+CREATE TEMP TABLE got AS SELECT a, b FROM range_or_t WHERE a < 3 OR b > 98;
+CREATE TEMP TABLE want AS SELECT a, b FROM range_or_t
+  WHERE CASE WHEN a < 3 THEN true ELSE b > 98 END;
+SELECT count(*) FROM ((TABLE got EXCEPT ALL TABLE want) UNION ALL
+                      (TABLE want EXCEPT ALL TABLE got)) differences;
+-- Inclusive bounds and either arm order return the OR's rows.
+DO $$
+DECLARE
+  q text;
+  plan text;
+  differences bigint;
+BEGIN
+  FOREACH q IN ARRAY ARRAY['a <= 2 OR b >= 99', 'b > 98 OR a < 3', 'a > 98 OR b < 3'] LOOP
+    EXECUTE format('EXPLAIN (COSTS OFF) SELECT a, b FROM range_or_t WHERE %s', q)
+      INTO plan;
+    EXECUTE format('SELECT count(*) FROM ('
+                   '(SELECT a, b FROM range_or_t WHERE %1$s EXCEPT ALL '
+                   ' SELECT a, b FROM range_or_t WHERE CASE WHEN %1$s THEN true ELSE false END) '
+                   'UNION ALL '
+                   '(SELECT a, b FROM range_or_t WHERE CASE WHEN %1$s THEN true ELSE false END '
+                   ' EXCEPT ALL SELECT a, b FROM range_or_t WHERE %1$s)) d', q)
+      INTO differences;
+    RAISE NOTICE '%: %, % differences', q, plan, differences;
+  END LOOP;
+END $$;
+-- Each scan estimates only its own arm's rows, so the Append estimates the OR's.
+SET yb_enable_cbo = on;
+DO $$
+DECLARE
+  plan jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT a, b FROM range_or_t WHERE a < 3 OR b > 98'
+    INTO plan;
+  RAISE NOTICE '%: estimate within 10%% of % rows: %',
+    plan->0->'Plan'->>'Node Type', (SELECT count(*) FROM got),
+    abs((plan->0->'Plan'->>'Plan Rows')::float / (SELECT count(*) FROM got) - 1) < 0.1;
+END $$;
+RESET yb_enable_cbo;
+-- Row locks and an unselective predicate keep the existing plans.
+EXPLAIN (COSTS OFF) SELECT a, b FROM range_or_t WHERE a < 3 OR b > 98 FOR UPDATE;
+EXPLAIN (COSTS OFF) SELECT a, b FROM range_or_t WHERE a < 100 OR b > 1;
+-- NOT A covers NULL only when the leading key is NOT NULL.
+CREATE TABLE range_or_nn(a int NOT NULL, b int, id int);
+CREATE INDEX range_or_nn_idx ON range_or_nn(a ASC, b ASC);
+INSERT INTO range_or_nn SELECT * FROM range_or_t;
+ANALYZE range_or_nn;
+EXPLAIN (COSTS OFF) SELECT a, b FROM range_or_nn WHERE a < 3 OR b > 98;
+CREATE TABLE range_or_null(a int, b int, id int);
+CREATE INDEX range_or_null_idx ON range_or_null(a ASC, b ASC);
+INSERT INTO range_or_null SELECT * FROM range_or_t;
+INSERT INTO range_or_null VALUES (NULL, 100, 3), (NULL, 1, 3);
+ANALYZE range_or_null;
+EXPLAIN (COSTS OFF) SELECT a, b FROM range_or_null WHERE a < 3 OR b > 98;
+SELECT count(*) FROM range_or_null WHERE a < 3 OR b > 98;
+DROP TABLE got, want, range_or_t, range_or_nn, range_or_null;
+
+-- Each scan can be a distinct scan; the parent still removes duplicates.
+CREATE TABLE range_or_d(a int, b int, n int, PRIMARY KEY (a ASC, b ASC, n ASC));
+CREATE INDEX range_or_d_idx ON range_or_d(a ASC, b ASC);
+INSERT INTO range_or_d SELECT a, b, n FROM generate_series(1, 100) a,
+  generate_series(1, 100) b, generate_series(1, 5) n;
+ANALYZE range_or_d;
+EXPLAIN (COSTS OFF) SELECT DISTINCT a, b FROM range_or_d WHERE a < 2 OR b > 99;
+CREATE TEMP TABLE got AS SELECT DISTINCT a, b FROM range_or_d WHERE a < 2 OR b > 99;
+CREATE TEMP TABLE want AS SELECT DISTINCT a, b FROM range_or_d
+  WHERE CASE WHEN a < 2 THEN true ELSE b > 99 END;
+SELECT count(*) FROM ((TABLE got EXCEPT ALL TABLE want) UNION ALL
+                      (TABLE want EXCEPT ALL TABLE got)) differences;
+SELECT count(*) FROM got;
+DROP TABLE got, want, range_or_d;
+
+-- Individually selective arms can still fetch half the table through a secondary index.
+CREATE TABLE range_fetch(id int, a int NOT NULL, b int, payload int, PRIMARY KEY(id ASC));
+INSERT INTO range_fetch SELECT i, ((i-1)/100)%100, (i-1)%100, i%17 FROM generate_series(1,50000) i;
+CREATE INDEX NONCONCURRENTLY range_fetch_ab ON range_fetch(a ASC,b ASC);
+ANALYZE range_fetch;
+SET yb_enable_cbo = legacy_mode;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT payload FROM range_fetch WHERE a<30 OR b>=70' INTO p;
+  IF p #>> '{0,Plan,Node Type}' IS DISTINCT FROM 'Seq Scan' THEN
+    RAISE EXCEPTION 'expected sequential scan for broad non-covering OR';
+  END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT payload FROM range_fetch WHERE a<1 OR b>=99' INTO p;
+  IF p #>> '{0,Plan,Node Type}' IS DISTINCT FROM 'Append' THEN
+    RAISE EXCEPTION 'expected two index scans for selective OR';
+  END IF;
+END $$;
+RESET yb_enable_cbo;
+DROP TABLE range_fetch;
