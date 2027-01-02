@@ -2263,9 +2263,15 @@ class PgThinClientFollowerReadTest : public PgThinClientFailoverTest {
   }
 
   Result<Replicas> FindReplicas() {
-    auto leaders = VERIFY_RESULT(
-        ListTabletPeersForTableName(cluster_.get(), "t", ListPeersFilter::kLeaders));
-    SCHECK_EQ(leaders.size(), 1, IllegalState, "expected one tablet with one leader");
+    // The balancer moves leaders onto a new table's tablets for a while after it is created, and
+    // a moving leader leaves the tablet leaderless or makes a follower its leader.
+    if (FLAGS_enable_load_balancing) {
+      RETURN_NOT_OK(cluster_->WaitForLoadBalancerToStabilize(30s * kTimeMultiplier));
+    }
+    // An idle balancer does not mean the tablet has one leader: an election may still be running,
+    // and old and new leaders can briefly both report one.
+    const auto leaders = VERIFY_RESULT(WaitForTableNumPeers(
+        cluster_.get(), "t", 1, 30s * kTimeMultiplier, ListPeersFilter::kLeaders));
     Replicas replicas;
     replicas.tablet_id = leaders[0]->tablet_id();
     for (size_t ts_idx = 0; ts_idx < cluster_->num_tablet_servers(); ++ts_idx) {
