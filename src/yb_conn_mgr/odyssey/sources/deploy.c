@@ -190,14 +190,16 @@ int od_deploy(od_client_t *client, char *context)
 	}
 
 	rc = yb_send_guc_state(client, server, &client->yb_vars_startup,
-			       &server->yb_vars_default, 'D');
+			       &server->yb_vars_default,
+			       YbConnMgr_GucStateDefaults);
 	if (rc == -1) {
 		return -1;
 	}
 	query_count += rc;
 
 	rc = yb_send_guc_state(client, server, &client->yb_vars_session,
-			       &server->yb_vars_session, 'S');
+			       &server->yb_vars_session,
+			       YbConnMgr_GucStateSession);
 	if (rc == -1) {
 		return -1;
 	}

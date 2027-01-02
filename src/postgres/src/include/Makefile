@@ -78,6 +78,11 @@ YB_PGGATE_HEADERS = \
 	util/ybc_util.h \
 	webserver/ybc_pg_webserver_wrapper.h
 
+# YB: likewise for the YSQL Connection Manager protocol header, which
+# libpq/libpq-be.h includes.  It lives with the connection manager's sources,
+# but is needed even when the connection manager itself is not built.
+YB_CONN_MGR_PROTOCOL_SRCDIR = $(YB_SRC_ROOT)/src/yb_conn_mgr/protocol
+
 # Install all headers
 install: all installdirs
 # These headers are needed by the public headers of the interfaces.
@@ -113,12 +118,14 @@ endif
 	for file in $(YB_PGGATE_HEADERS); do \
 	  $(INSTALL_DATA) '$(YB_PGGATE_SRCDIR)'/$$file '$(DESTDIR)$(includedir_server)'/yb/yql/pggate/$$file || exit; \
 	done
+	$(INSTALL_DATA) '$(YB_CONN_MGR_PROTOCOL_SRCDIR)'/yb_conn_mgr_protocol.h '$(DESTDIR)$(includedir_server)'/yb_conn_mgr/protocol
 
 installdirs:
 	$(MKDIR_P) '$(DESTDIR)$(includedir)/libpq' '$(DESTDIR)$(includedir_internal)/libpq'
 	$(MKDIR_P) $(addprefix '$(DESTDIR)$(includedir_server)'/, $(SUBDIRS))
 # YB: directories for YugabyteDB headers.
 	$(MKDIR_P) $(addprefix '$(DESTDIR)$(includedir_server)'/yb/yql/pggate/, util webserver)
+	$(MKDIR_P) '$(DESTDIR)$(includedir_server)'/yb_conn_mgr/protocol
 
 
 uninstall:
@@ -128,7 +135,7 @@ uninstall:
 	rm -rf $(addprefix '$(DESTDIR)$(includedir_server)'/, $(SUBDIRS) *.h)
 	$(MAKE) -C catalog uninstall
 # YB: remove installed YugabyteDB headers.
-	rm -rf '$(DESTDIR)$(includedir_server)'/yb
+	rm -rf '$(DESTDIR)$(includedir_server)'/yb '$(DESTDIR)$(includedir_server)'/yb_conn_mgr
 
 
 clean:

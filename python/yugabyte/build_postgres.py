@@ -702,6 +702,7 @@ class PostgresBuilder(YbBuildToolBase):
                 'python/yugabyte/build_postgres.py',
                 'src/postgres',
                 'src/yb/yql/pggate',
+                'src/yb_conn_mgr/protocol',
             ]
             git_version = self.get_git_version()
             if git_version and git_version >= semantic_version.Version('1.9.0'):

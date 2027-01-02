@@ -275,10 +275,10 @@ int yb_handle_oid_pkt_server(od_instance_t *instance, od_server_t *server,
 	if (rc == -1)
 		return -1;
 
-	if (oid_type == 'd') {
+	if (oid_type == YbConnMgr_ObjectDatabase) {
 		route_oid = ((od_route_t *)server->route)->id.yb_db_oid;
 		db_oid = route_oid;
-	} else if (oid_type == 'u') {
+	} else if (oid_type == YbConnMgr_ObjectRole) {
 		route_oid = ((od_route_t *)server->route)->id.yb_user_oid;
 		user_oid = route_oid;
 	}
@@ -315,9 +315,9 @@ int yb_handle_oid_pkt_client(od_instance_t *instance, od_client_t *client,
 	if (oid_val == YB_INVALID_OID_IN_PKT)
 		return 0;
 
-	if (oid_type == 'd') {
+	if (oid_type == YbConnMgr_ObjectDatabase) {
 		client->yb_db_oid = oid_val;
-	} else if (oid_type == 'u') {
+	} else if (oid_type == YbConnMgr_ObjectRole) {
 		client->yb_user_oid = oid_val;
 	}
 

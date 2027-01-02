@@ -99,7 +99,6 @@
 #include "commands/yb_tablegroup.h"
 #include "common/ip.h"
 #include "common/pg_yb_common.h"
-#include "common/pg_yb_conn_mgr_protocol.h"
 #include "executor/execdesc.h"
 #include "executor/spi.h"
 #include "executor/ybExpr.h"
@@ -159,6 +158,7 @@
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 #include "yb_ash.h"
+#include "yb_conn_mgr/protocol/yb_conn_mgr_protocol.h"
 #include "yb_dist_trace.h"
 #include "yb_internal_conn.h"
 #include "yb_qpm.h"
@@ -360,8 +360,7 @@ yb_send_logical_client_version_to_frontend(int64_t logical_client_version)
 	/* Initialize buffer to store the outgoing message */
 	initStringInfo(&buf);
 
-	/* Use 'r' for a YB_PARAMETER_STATUS message */
-	pq_beginmessage(&buf, 'r');
+	pq_beginmessage(&buf, YbConnMgr_ParameterStatus);
 	pq_sendstring(&buf, YB_LOGICAL_CLIENT_VERSION_STR); /* Key */
 	char yb_logical_client_cache_version_str[16];
 

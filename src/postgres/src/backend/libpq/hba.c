@@ -52,9 +52,9 @@
 #endif
 
 /* YB includes */
-#include "common/pg_yb_conn_mgr_protocol.h"
 #include "pg_yb_utils.h"
 #include "utils/builtins.h"
+#include "yb_conn_mgr/protocol/yb_conn_mgr_protocol.h"
 #include "yb_ysql_conn_mgr_helper.h"
 
 

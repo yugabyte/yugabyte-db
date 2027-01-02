@@ -14,6 +14,7 @@
      "(^src/inline-thirdparty/)",
      "(^src/lint/cpplint[.]py$)",
      "(^src/yb_conn_mgr/odyssey/)",
+     "(^src/yb_conn_mgr/protocol/yb_conn_mgr_protocol[.]h$)",
      "(^src/yb/common/ql_type[.]cc$)",
      "(^src/yb/gutil/valgrind[.]h$)",
      "(^src/yb/integration-tests/upgrade-tests/builds.xml$)",
