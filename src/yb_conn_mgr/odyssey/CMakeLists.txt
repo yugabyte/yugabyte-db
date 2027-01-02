@@ -43,15 +43,26 @@ project(odyssey C)
 #   OD_EXTRA_EXE_LINKER_FLAGS  linker flags (a string)
 #   OD_EXTRA_LIBRARIES         libraries to link the pooler with
 #   OD_EXTRA_DEPENDENCIES      targets to build before any pooler source
-#   OD_BUILD_TESTS             ON builds test/ and stress/. Default: OFF. Works only
-#                              inside yugabyte-db's build: it needs YB_BUILD_ROOT,
-#                              a gtest target and C++.
+#   OD_BUILD_TESTS             ON builds test/ and stress/, and registers the unit
+#                              tests with CTest. Default: OFF.
 #   OD_SKIP_PAM                ON leaves out PAM. By default PAM, LDAP and
 #                              Prometheus support is built if the library is found.
-
-if(OD_BUILD_TESTS AND NOT YB_BUILD_ROOT)
-    message(FATAL_ERROR "OD_BUILD_TESTS needs YB_BUILD_ROOT, the tests are built only as part of yugabyte-db")
-endif()
+#
+# Unit tests, only used if OD_BUILD_TESTS is ON:
+#   YB_OD_TEST_REPORTER_SOURCES   implementation of the yb_od_unit_*() functions of
+#                                 test/odyssey_test.h. yb_od_unit_init() has to make
+#                                 the machinarium/ directory next to the test binary
+#                                 reachable from the working directory.
+#                                 test/yb_od_unit.cc is one that reports through
+#                                 gtest; it needs C++ enabled.
+#                                 Default: test/yb_od_unit_plain.c.
+#   YB_OD_TEST_REPORTER_LIBRARIES libraries these sources need
+#   YB_OD_TEST_OUTPUT_DIR         directory of the test binary and its certificates.
+#                                 Default: test/ in the build directory.
+#   YB_OD_TEST_COMMAND            command (a list) that CTest runs, with the path of
+#                                 the test binary appended. Default: the binary
+#                                 itself.
+#   YB_OD_TEST_DEPENDENCIES       targets to build before the test binary
 
 if("${YB_OD_PG_TLS_BACKEND_SOURCE}" STREQUAL "")
     message(FATAL_ERROR "YB_OD_PG_TLS_BACKEND_SOURCE is not set, the pooler needs the be-secure-openssl.c of yugabyte-db's PostgreSQL")
@@ -374,6 +385,7 @@ endif()
 
 add_subdirectory(sources)
 if(OD_BUILD_TESTS) # YB
+    enable_testing()
     add_subdirectory(test)
     add_subdirectory(stress)
 endif()
