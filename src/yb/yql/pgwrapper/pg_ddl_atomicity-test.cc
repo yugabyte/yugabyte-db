@@ -1592,6 +1592,7 @@ class PgLibPqTableRewrite:
 
  protected:
   void SetupTestData() {
+    ASSERT_OK(HoldLegacyTxnGc(true));
     auto conn = ASSERT_RESULT(Connect());
     for (auto table_name : {kTable, kTable2}) {
       // Create the table.
@@ -1617,6 +1618,14 @@ class PgLibPqTableRewrite:
     ASSERT_OK(conn.ExecuteFormat(
         "UPDATE pg_index SET indisvalid='f' WHERE indexrelid = '$0'::regclass", kIndex));
   }
+  // With DDL rollback disabled, master's transaction GC of the setup DDLs is due
+  // ysql_transaction_bg_task_wait_ms after them and may land mid-rewrite: dropping the index that
+  // REINDEX replaced bumps the base table's schema version under the in-flight DDL. Hold the GC
+  // (every transaction poll reports pending) until the test's rewrites are done.
+  Status HoldLegacyTxnGc(bool hold) {
+    return GetParam() ? Status::OK() : cluster_->SetFlagOnMasters(
+        "TEST_ysql_ddl_transaction_verification_failure_probability", hold ? "1" : "0");
+  }
   Status WaitForDroppedTablesCleanup() {
     auto client = VERIFY_RESULT(cluster_->CreateClient());
     return LoggedWaitFor([this, &client]() -> Result<bool> {
@@ -1626,7 +1635,8 @@ class PgLibPqTableRewrite:
         }
       }
       return true;
-    }, MonoDelta::FromSeconds(60), "Verify that we dropped the stale DocDB tables");
+    }, MonoDelta::FromSeconds(60) * kTimeMultiplier,
+    "Verify that we dropped the stale DocDB tables");
   }
   const std::string kTable = "t1";
   const std::string kTable2 = "t2";
@@ -1663,6 +1673,7 @@ TEST_P(PgLibPqTableRewrite,
   if (GetParam()) {
     ASSERT_OK(cluster_->SetFlagOnMasters("TEST_pause_ddl_rollback", "false"));
   }
+  ASSERT_OK(HoldLegacyTxnGc(false));
   ASSERT_OK(WaitForDroppedTablesCleanup());
 
   // Because rollback was paused, the failed DDLs returned before master reverted the DocDB
@@ -1714,6 +1725,7 @@ TEST_P(PgLibPqTableRewrite,
   ASSERT_OK(conn.ExecuteFormat("REFRESH MATERIALIZED VIEW $0", kMaterializedView));
 
   // Verify that we drop the old DocDB tables after successful rewrite operations.
+  ASSERT_OK(HoldLegacyTxnGc(false));
   ASSERT_OK(WaitForDroppedTablesCleanup());
 
   // Sanity check to ensure we can perform ALTERs on the rewritten tables/materialized view.
