@@ -34,6 +34,7 @@ import { getClusterPlacementClouds } from '@app/redesign/utils/universeUtils';
 import { ProviderGlyph } from '../../../../edit-universe/edit-provider/ProviderGlyph';
 import { UniverseProvider } from '../../../../edit-universe/edit-provider/providerEditUtils';
 import { useRRProviderRegions } from '../../useRRProviderRegions';
+import { getPlacedProviderUuids, getProvidersAddedByEdit } from '../../rrInstanceByProvider';
 import { RRBreadCrumbs } from '../../ReadReplicaBreadCrumbs';
 import {
   StepsRef,
@@ -374,8 +375,23 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
           }
           saveRegionsAndAZSettings(data);
           if (isEditPlacementOnly) {
-            // Placement-only edit: submit from this page using fresh form data (context update is async).
-            return submit({ ...rrContext, regionsAndAZ: data }, regionsList);
+            const addedProviders = getProvidersAddedByEdit(
+              getPlacedProviderUuids(data, regionsList),
+              universeData
+                ? getClusterByType(universeData, ClusterSpecClusterType.ASYNC)
+                : undefined
+            );
+            // A new cloud needs hardware, so the edit goes on to the Instance step.
+            if (addedProviders.length) {
+              moveToNextPage();
+              return;
+            }
+            // Placement-only edit: submit from this page using fresh form data (context update is
+            // async). Per-provider settings from a visit to the Instance step no longer apply.
+            return submit(
+              { ...rrContext, regionsAndAZ: data, instanceByProvider: undefined },
+              regionsList
+            );
           }
           moveToNextPage();
         })();
@@ -393,6 +409,7 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
       submit,
       rrContext,
       regionsList,
+      universeData,
       toast,
       t
     ]

@@ -22,7 +22,10 @@ import {
   readReplicaHardwareMatchesPrimary
 } from '../readReplicaUtils';
 
-export function getRRSteps(t: TFunction, options?: { editPlacementOnly?: boolean }) {
+export function getRRSteps(
+  t: TFunction,
+  options?: { editPlacementOnly?: boolean; editAddsProvider?: boolean }
+) {
   const placementStep = {
     groupTitle: t('placement'),
     subSteps: [
@@ -32,21 +35,24 @@ export function getRRSteps(t: TFunction, options?: { editPlacementOnly?: boolean
     ]
   };
 
+  const hardwareStep = {
+    groupTitle: t('hardware'),
+    subSteps: [
+      {
+        title: t('instanceSettings')
+      }
+    ]
+  };
+
   // Editing an existing read replica only changes placement; hide hardware/database/review.
+  // Placing it in a new cloud also needs that cloud's hardware.
   if (options?.editPlacementOnly) {
-    return [placementStep];
+    return options.editAddsProvider ? [placementStep, hardwareStep] : [placementStep];
   }
 
   return [
     placementStep,
-    {
-      groupTitle: t('hardware'),
-      subSteps: [
-        {
-          title: t('instanceSettings')
-        }
-      ]
-    },
+    hardwareStep,
     {
       groupTitle: t('database'),
       subSteps: [

@@ -37,7 +37,12 @@ import {
 } from '@app/redesign/features-v2/universe/edit-universe/EditUniverseUtils';
 import { getClusterPlacementClouds } from '@app/redesign/utils/universeUtils';
 import { useRRProviderRegions } from '../../useRRProviderRegions';
-import { getPlacedProviderUuids, usesPerProviderInstances } from '../../rrInstanceByProvider';
+import {
+  getPlacedProviderUuids,
+  getProvidersAddedByEdit,
+  usesPerProviderInstances
+} from '../../rrInstanceByProvider';
+import { useSubmitReadReplica } from '../../useSubmitReadReplica';
 import { RRMultiProviderInstanceSettings } from './RRMultiProviderInstanceSettings';
 import { ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { CloudType } from '@app/redesign/features/universe/universe-form/utils/dto';
@@ -72,18 +77,32 @@ export type RRInstanceSettingsProps = Partial<InstanceSettingProps> & {
  * settings so the request doesn't send stale provider_specs.
  */
 export const RRInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
-  const [{ universeData, regionsAndAZ, instanceByProvider }, { saveInstanceByProvider }] =
-    useContext(AddRRContext) as unknown as AddRRContextMethods;
+  const [rrContext, { saveInstanceByProvider }] = useContext(
+    AddRRContext
+  ) as unknown as AddRRContextMethods;
+  const { universeData, regionsAndAZ, instanceByProvider, isEditPlacementOnly } = rrContext;
   const { providers, regions, isLoading } = useRRProviderRegions(universeData);
+  const { submit } = useSubmitReadReplica();
   const primaryCluster = universeData
     ? getClusterByType(universeData, ClusterSpecClusterType.PRIMARY)
+    : undefined;
+  const existingReadReplica = universeData
+    ? getClusterByType(universeData, ClusterSpecClusterType.ASYNC)
     : undefined;
   const placedProviderUuids = useMemo(
     () => getPlacedProviderUuids(regionsAndAZ, regions),
     [regionsAndAZ, regions]
   );
+  // Editing reaches this step only when the placement adds clouds; only those need hardware.
+  const addedByEdit = useMemo(
+    () =>
+      isEditPlacementOnly ? getProvidersAddedByEdit(placedProviderUuids, existingReadReplica) : [],
+    [isEditPlacementOnly, placedProviderUuids, existingReadReplica]
+  );
   const perProvider =
-    !isLoading && usesPerProviderInstances(primaryCluster, placedProviderUuids, providers);
+    !isLoading &&
+    (addedByEdit.length > 0 ||
+      usesPerProviderInstances(primaryCluster, placedProviderUuids, providers));
 
   useEffect(() => {
     if (!isLoading && !perProvider && instanceByProvider) {
@@ -101,9 +120,18 @@ export const RRInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
   return perProvider ? (
     <RRMultiProviderInstanceSettings
       ref={forwardRef}
-      placedProviderUuids={placedProviderUuids}
+      placedProviderUuids={addedByEdit.length ? addedByEdit : placedProviderUuids}
       providers={providers}
       regions={regions}
+      edit={
+        addedByEdit.length && existingReadReplica
+          ? {
+              existingReadReplica,
+              onApply: (instances) =>
+                submit({ ...rrContext, instanceByProvider: instances }, regions)
+            }
+          : undefined
+      }
     />
   ) : (
     <RRSingleProviderInstanceSettings ref={forwardRef} />

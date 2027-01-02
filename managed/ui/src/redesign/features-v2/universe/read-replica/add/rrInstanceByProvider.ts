@@ -18,6 +18,7 @@ import {
   toProviderNodesSpecs
 } from '../../create-universe/utils/createUniverseNodeSpec';
 import { UniverseProvider } from '../../edit-universe/edit-provider/providerEditUtils';
+import { getClusterProviderUuids } from '../../edit-universe/EditUniverseUtils';
 import { RRRegionsAndAZSettings } from './steps/RRRegionsAndAZ/dtos';
 import type { RRRegion } from './useRRProviderRegions';
 
@@ -43,6 +44,19 @@ export function getPlacedProviderUuids(
     if (uuid && !uuids.includes(uuid)) uuids.push(uuid);
   });
   return uuids;
+}
+
+/**
+ * Providers an edit adds: placed now, but not among the read replica's current providers. Only
+ * these need hardware on edit; the others keep what the read replica has.
+ */
+export function getProvidersAddedByEdit(
+  placedProviderUuids: string[],
+  existingReadReplica: ClusterSpec | undefined
+): string[] {
+  if (!existingReadReplica) return [];
+  const current = new Set(getClusterProviderUuids(existingReadReplica));
+  return placedProviderUuids.filter((uuid) => !current.has(uuid));
 }
 
 /**
@@ -74,7 +88,10 @@ function deviceInfoFromStorageSpec(storage: ClusterStorageSpec | undefined): Dev
   } as DeviceInfo;
 }
 
-/** The primary's entry for a provider, built from the single-provider fields when it has none. */
+/**
+ * A cluster's entry for a provider, built from its single-provider fields when it has none.
+ * Named for the primary, its main use; editing also reads the read replica's own entries.
+ */
 export function getPrimaryProviderSpec(
   primary: ClusterSpec | undefined,
   providerUuid: string,
@@ -181,7 +198,8 @@ function stripMasterSpecs(
 }
 
 /**
- * provider_specs for the read replica: one entry per placed provider. "Same as primary" copies
+ * provider_specs for the read replica: one entry per placed provider. On edit, pass the current
+ * read replica: providers missing from instanceByProvider copy its entry for them. "Same as primary" copies
  * the primary's entry; otherwise the form's settings replace its node settings and image bundle.
  * Access key, instance profile and tags always come from the primary's entry, as the wizard has
  * no fields for them. A read replica has no masters, so master settings are dropped.
@@ -190,13 +208,25 @@ export function buildReadReplicaProviderSpecs(
   primary: ClusterSpec | undefined,
   instanceByProvider: RRInstanceByProvider,
   regionUuidsByProvider: Map<string, string[]>,
-  providerCodes: Map<string, string>
+  providerCodes: Map<string, string>,
+  existingReadReplica?: ClusterSpec
 ): ClusterPerProviderSpec[] {
   return [...regionUuidsByProvider.entries()].map(([providerUuid, regionUuids]) => {
     const code = providerCodes.get(providerUuid);
     const instance = instanceByProvider[providerUuid];
     if (!instance) {
-      throw new Error('READ_REPLICA_INSTANCE_SETTINGS_MISSING');
+      // Editing: a provider the read replica already uses keeps its current settings.
+      const current = existingReadReplica
+        ? getPrimaryProviderSpec(existingReadReplica, providerUuid, code)
+        : undefined;
+      if (!current) {
+        throw new Error('READ_REPLICA_INSTANCE_SETTINGS_MISSING');
+      }
+      return {
+        ..._.cloneDeep(current),
+        region_list: regionUuids,
+        nodes_specs: stripMasterSpecs(current.nodes_specs)
+      };
     }
     const fromPrimary = getPrimaryProviderSpec(primary, providerUuid, code);
     if (instance.inheritPrimaryInstance) {

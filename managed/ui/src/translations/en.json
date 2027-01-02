@@ -5663,6 +5663,7 @@
           "sameAsPrimaryUnavailable": "Unavailable because read replica nodes across clouds must stay comparable.",
           "configureEmpty": "Configure compute and storage for each provider.",
           "newInstance": "New Instance",
+          "existingInstance": "Existing Instance",
           "newProviderBannerTitle": "Configure new provider instance.",
           "newProviderBannerBody": "Specify the instance configuration for the {{provider}} nodes."
         },

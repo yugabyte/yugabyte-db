@@ -4,10 +4,14 @@ import {
   getDefaultInstanceByProvider,
   getPlacedProviderUuids,
   getPrimaryInstanceSettings,
+  getProvidersAddedByEdit,
   isProviderInstanceReady,
   usesPerProviderInstances
 } from './rrInstanceByProvider';
-import { buildReadReplicaClusterSizingAndPlacement } from './addReadReplicaClusterPayload';
+import {
+  buildReadReplicaClusterSizingAndPlacement,
+  mapEditReadReplicaClusterSpec
+} from './addReadReplicaClusterPayload';
 
 const storage = { volume_size: 100, num_volumes: 1, storage_type: 'GP3' };
 const multiPrimary = {
@@ -201,5 +205,106 @@ describe('read replica request with per-provider instances', () => {
       ['aws-p', ['use1']],
       ['azu-p', ['wus2']]
     ]);
+  });
+});
+
+describe('editing a read replica into a new cloud', () => {
+  const rrRegions = [
+    {
+      uuid: 'use1',
+      code: 'us-east-1',
+      name: 'a',
+      providerUuid: 'aws-p',
+      providerCode: 'aws',
+      zones: [{ uuid: 'a', name: 'a' }]
+    },
+    {
+      uuid: 'wus2',
+      code: 'westus2',
+      name: 'b',
+      providerUuid: 'azu-p',
+      providerCode: 'azu',
+      zones: [{ uuid: 'b', name: 'b' }]
+    }
+  ] as any;
+  const singleProviderRR = {
+    uuid: 'rr',
+    cluster_type: 'ASYNC',
+    num_nodes: 1,
+    node_spec: { instance_type: 'm5.large', storage_spec: storage },
+    provider_spec: { provider: 'aws-p', region_list: ['use1'], image_bundle_uuid: 'ib-rr' },
+    placement_spec: {
+      cloud_list: [{ uuid: 'aws-p', code: 'aws', region_list: [{ uuid: 'use1' }] }]
+    }
+  } as any;
+  const placement = {
+    regions: [
+      {
+        regionUuid: 'use1',
+        providerUuid: 'aws-p',
+        zones: [{ zoneUuid: 'a', nodeCount: 1, dataCopies: 1 }]
+      },
+      {
+        regionUuid: 'wus2',
+        providerUuid: 'azu-p',
+        zones: [{ zoneUuid: 'b', nodeCount: 1, dataCopies: 1 }]
+      }
+    ]
+  };
+
+  it('lists only the clouds the edit adds', () => {
+    expect(getProvidersAddedByEdit(['aws-p', 'azu-p'], singleProviderRR)).toEqual(['azu-p']);
+    expect(getProvidersAddedByEdit(['aws-p'], singleProviderRR)).toEqual([]);
+  });
+
+  it('keeps the current hardware for existing clouds and adds the new cloud', () => {
+    const edit = mapEditReadReplicaClusterSpec(
+      'rr',
+      {
+        universeData: { spec: { clusters: [multiPrimary, singleProviderRR] } },
+        isEditPlacementOnly: true,
+        regionsAndAZ: placement,
+        instanceSettings: { instanceType: 'm5.large' },
+        instanceByProvider: { 'azu-p': { inheritPrimaryInstance: false, settings: azureSettings } }
+      } as any,
+      rrRegions
+    );
+    expect(edit.node_spec).toEqual({ dedicated_nodes: false });
+    expect(edit.provider_spec).toEqual({ region_list: ['use1', 'wus2'] });
+    expect(edit.provider_specs).toMatchObject([
+      {
+        provider: 'aws-p',
+        region_list: ['use1'],
+        image_bundle_uuid: 'ib-rr',
+        nodes_specs: { tserver_specification: { instance_type: 'm5.large' } }
+      },
+      {
+        provider: 'azu-p',
+        region_list: ['wus2'],
+        nodes_specs: { tserver_specification: { instance_type: 'Standard_D48ps_v5' } }
+      }
+    ]);
+  });
+
+  it('sends no single-provider hardware when moving a multi-provider read replica', () => {
+    const multiRR = {
+      ...singleProviderRR,
+      node_spec: { dedicated_nodes: false },
+      provider_spec: { region_list: ['use1', 'wus2'] },
+      provider_specs: [{ provider: 'aws-p' }, { provider: 'azu-p' }]
+    };
+    const edit = mapEditReadReplicaClusterSpec(
+      'rr',
+      {
+        universeData: { spec: { clusters: [multiPrimary, multiRR] } },
+        isEditPlacementOnly: true,
+        regionsAndAZ: placement,
+        instanceSettings: { instanceType: 'm5.large', imageBundleUUID: 'ib-rr' }
+      } as any,
+      rrRegions
+    );
+    expect(edit.node_spec).toEqual({ dedicated_nodes: false });
+    expect(edit.provider_spec).toEqual({ region_list: ['use1', 'wus2'] });
+    expect(edit.provider_specs).toBeUndefined();
   });
 });

@@ -11,7 +11,7 @@ import {
 import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
 import { mui, yba, YBCheckbox, YBHelloBanner, YBTooltip } from '@yugabyte-ui-library/core';
-import { ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import { ClusterSpec, ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { CloudType, Region } from '@app/redesign/features/universe/universe-form/utils/dto';
 import { api, QUERY_KEY } from '@app/redesign/features/universe/universe-form/utils/api';
 import {
@@ -30,7 +30,10 @@ import { ProviderInstanceSummaryCard } from '../../../../create-universe/steps/h
 import { InstanceSettingProps } from '../../../../create-universe/steps/hardware-settings/dtos';
 import { ProviderType } from '../../../../create-universe/steps/general-settings/dtos';
 import { defaultInstanceSettings } from '../../../../create-universe/helpers/instanceByProvider';
-import { getClusterByType } from '../../../../edit-universe/EditUniverseUtils';
+import {
+  getClusterByType,
+  getClusterProviderUuids
+} from '../../../../edit-universe/EditUniverseUtils';
 import { UniverseProvider } from '../../../../edit-universe/edit-provider/providerEditUtils';
 import { ProviderGlyph } from '../../../../edit-universe/edit-provider/ProviderGlyph';
 import { RRBreadCrumbs } from '../../ReadReplicaBreadCrumbs';
@@ -63,6 +66,15 @@ type Props = {
   placedProviderUuids: string[];
   providers: UniverseProvider[];
   regions: RRRegion[];
+  /**
+   * Editing a read replica into new clouds: placedProviderUuids holds only the new clouds, the
+   * read replica's current hardware is shown beside the form, and finishing the step applies the
+   * edit through onApply (with the settings, as the context saves them asynchronously).
+   */
+  edit?: {
+    existingReadReplica: ClusterSpec;
+    onApply: (instances: RRInstanceByProvider) => void;
+  };
 };
 
 /**
@@ -95,7 +107,7 @@ const InstanceFormContext = ({ children }: { children: ReactNode }) => (
 );
 
 export const RRMultiProviderInstanceSettings = forwardRef<StepsRef, Props>(
-  ({ placedProviderUuids, providers, regions }, forwardRef) => {
+  ({ placedProviderUuids, providers, regions, edit }, forwardRef) => {
     const [
       { universeData, regionsAndAZ, instanceByProvider },
       { moveToNextPage, moveToPreviousPage, saveInstanceByProvider, setActiveStep }
@@ -190,13 +202,18 @@ export const RRMultiProviderInstanceSettings = forwardRef<StepsRef, Props>(
     const isSingle = placedProviders.length === 1;
     const single = isSingle ? placedProviders[0] : undefined;
     const singleIsNew =
-      !!single && !providers.find((provider) => provider.uuid === single.uuid)?.inUse;
+      !!single && (!!edit || !providers.find((provider) => provider.uuid === single.uuid)?.inUse);
 
     const saveInstance = (
       uuid: string,
       inheritPrimaryInstance: boolean,
       settings: InstanceSettingProps
-    ) => saveInstanceByProvider({ ...instances, [uuid]: { inheritPrimaryInstance, settings } });
+    ) => {
+      const next = { ...instances, [uuid]: { inheritPrimaryInstance, settings } };
+      saveInstanceByProvider(next);
+      return next;
+    };
+    const finish = (next: RRInstanceByProvider) => (edit ? edit.onApply(next) : moveToNextPage());
 
     useImperativeHandle(
       forwardRef,
@@ -204,18 +221,18 @@ export const RRMultiProviderInstanceSettings = forwardRef<StepsRef, Props>(
         onNext: async () => {
           if (single) {
             if (instances[single.uuid]?.inheritPrimaryInstance) {
-              moveToNextPage();
+              finish(instances);
               return;
             }
             // The form's onValidated saves the settings and moves on.
             await inlineFormRef.current?.onNext();
             return;
           }
-          if (configured && allReady) moveToNextPage();
+          if (configured && allReady) finish(instances);
         },
         onPrev: () => moveToPreviousPage()
       }),
-      [single, instances, configured, allReady, moveToNextPage, moveToPreviousPage]
+      [single, instances, configured, allReady, finish, moveToPreviousPage]
     );
 
     const totalNodes = regionsAndAZ ? sumReadReplicaNodeCounts(regionsAndAZ) : 0;
@@ -324,10 +341,7 @@ export const RRMultiProviderInstanceSettings = forwardRef<StepsRef, Props>(
                 providerOverride={provider}
                 regionsOverride={regionsByProvider[provider.uuid] ?? []}
                 formDefaults={instances[provider.uuid]?.settings ?? defaultInstanceSettings()}
-                onValidated={(data) => {
-                  saveInstance(provider.uuid, inherits, data);
-                  moveToNextPage();
-                }}
+                onValidated={(data) => finish(saveInstance(provider.uuid, inherits, data))}
               />
             </InstanceFormContext>
           )}
@@ -424,39 +438,101 @@ export const RRMultiProviderInstanceSettings = forwardRef<StepsRef, Props>(
       </>
     );
 
+    const existingInstances = useMemo(() => {
+      if (!edit) return [];
+      return getClusterProviderUuids(edit.existingReadReplica).flatMap((uuid) => {
+        const listed = providerList?.find((p) => p.uuid === uuid);
+        const code = (listed?.code ?? providers.find((p) => p.uuid === uuid)?.code) as CloudType;
+        const settings = getPrimaryInstanceSettings(edit.existingReadReplica, uuid, code, arch);
+        return settings
+          ? [{ provider: { ...(listed ?? {}), uuid, code } as ProviderType, settings }]
+          : [];
+      });
+    }, [edit, providerList, providers, arch]);
+    const [existingOpen, setExistingOpen] = useState(true);
+
+    const existingPanel = edit && existingInstances.length > 0 && (
+      <StyledPanel
+        data-testid="rr-existing-instance"
+        sx={{ width: '344px', flexShrink: 0, height: 'fit-content' }}
+      >
+        <Box
+          component="button"
+          type="button"
+          aria-expanded={existingOpen}
+          onClick={() => setExistingOpen((v) => !v)}
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            width: '100%',
+            height: '64px',
+            px: '16px',
+            background: 'none',
+            border: 'none',
+            cursor: 'pointer',
+            fontFamily: 'inherit'
+          }}
+        >
+          <StyledHeader sx={{ p: 0 }}>{t('multiProvider.existingInstance')}</StyledHeader>
+          <Box
+            component="span"
+            aria-hidden
+            sx={{ transform: existingOpen ? 'none' : 'rotate(180deg)', fontSize: '10px' }}
+          >
+            {'\u25B2'}
+          </Box>
+        </Box>
+        {existingOpen && (
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: '16px', p: '0 16px 16px' }}>
+            {existingInstances.map(({ provider, settings }) => (
+              <ProviderInstanceSummaryCard
+                key={provider.uuid}
+                provider={provider}
+                settings={settings}
+              />
+            ))}
+          </Box>
+        )}
+      </StyledPanel>
+    );
+
     return (
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
         <RRBreadCrumbs groupTitle={t('hardware')} subTitle={t('instanceSettings')} />
-        <StyledPanel>
-          <Box
-            sx={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              height: '64px',
-              px: '24px'
-            }}
-          >
-            <StyledHeader sx={{ p: 0 }}>
-              {singleIsNew ? t('multiProvider.newInstance') : t('rrInstance')}
-            </StyledHeader>
-            {!isSingle && configured && allReady && (
-              <YBButton
-                variant="ghost"
-                size="medium"
-                startIcon={<EditIcon />}
-                onClick={() => setModal({ open: true })}
-                dataTestId="rr-edit-instances"
-              >
-                {tCommon('edit')}
-              </YBButton>
-            )}
-          </Box>
-          <StyledContent sx={{ gap: '24px' }}>
-            {nodesBadge}
-            {single ? renderSingle(single) : renderMulti()}
-          </StyledContent>
-        </StyledPanel>
+        <Box sx={{ display: 'flex', gap: '16px', alignItems: 'flex-start' }}>
+          <StyledPanel sx={{ flex: 1, minWidth: 0 }}>
+            <Box
+              sx={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                height: '64px',
+                px: '24px'
+              }}
+            >
+              <StyledHeader sx={{ p: 0 }}>
+                {singleIsNew ? t('multiProvider.newInstance') : t('rrInstance')}
+              </StyledHeader>
+              {!isSingle && configured && allReady && (
+                <YBButton
+                  variant="ghost"
+                  size="medium"
+                  startIcon={<EditIcon />}
+                  onClick={() => setModal({ open: true })}
+                  dataTestId="rr-edit-instances"
+                >
+                  {tCommon('edit')}
+                </YBButton>
+              )}
+            </Box>
+            <StyledContent sx={{ gap: '24px' }}>
+              {nodesBadge}
+              {single ? renderSingle(single) : renderMulti()}
+            </StyledContent>
+          </StyledPanel>
+          {existingPanel}
+        </Box>
       </Box>
     );
   }

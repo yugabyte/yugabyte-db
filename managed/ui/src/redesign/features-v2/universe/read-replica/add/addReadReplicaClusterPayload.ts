@@ -340,22 +340,28 @@ export function buildReadReplicaClusterSizingAndPlacement(
   const dedicatedFromPrimary = Boolean(primary?.node_spec?.dedicated_nodes);
   // With provider_specs the API takes only the regions from provider_spec and only
   // dedicated_nodes from node_spec; everything else goes in each provider's entry.
+  const isEdit = Boolean(context.isEditPlacementOnly && existingAsync);
   const provider_specs = instanceByProvider
     ? buildReadReplicaProviderSpecs(
         primary,
         instanceByProvider,
         new Map(clouds.map((c) => [c.uuid, c.region_list.map((r) => r.uuid!).filter(Boolean)])),
-        new Map(clouds.map((c) => [c.uuid, c.code]))
+        new Map(clouds.map((c) => [c.uuid, c.code])),
+        isEdit ? (existingAsync as ClusterSpec) : undefined
       )
     : undefined;
+  // A placement-only edit of a read replica that keeps hardware per provider changes no hardware,
+  // and the API refuses single-provider hardware fields on such a cluster.
+  const keepsPerProviderHardware =
+    !!provider_specs || (isEdit && (existingAsync?.provider_specs?.length ?? 0) > 0);
   const provider_spec = {
     region_list: placementRegionUuids,
-    ...(!provider_specs && instanceSettings?.imageBundleUUID && !isMultiProviderPrimary
+    ...(!keepsPerProviderHardware && instanceSettings?.imageBundleUUID && !isMultiProviderPrimary
       ? { image_bundle_uuid: instanceSettings.imageBundleUUID }
       : {})
   };
 
-  const node_spec: ClusterNodeSpec = provider_specs
+  const node_spec: ClusterNodeSpec = keepsPerProviderHardware
     ? { dedicated_nodes: dedicatedFromPrimary }
     : buildReadReplicaNodeSpec(primary, instanceSettings!);
 
