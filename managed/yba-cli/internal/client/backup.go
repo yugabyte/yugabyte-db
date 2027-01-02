@@ -6,6 +6,7 @@ package client
 
 import (
 	ybaclient "github.com/yugabyte/platform-go-client"
+	ybav2client "github.com/yugabyte/platform-go-client/v2"
 )
 
 // CreateBackup creates backups associated with the universe
@@ -38,6 +39,15 @@ func (a *AuthAPIClient) EditBackup(backupUUID string) ybaclient.BackupsAPIEditBa
 // DeleteBackups deletes the backups
 func (a *AuthAPIClient) DeleteBackups() ybaclient.BackupsAPIDeleteBackupsV2Request {
 	return a.APIClient.BackupsAPI.DeleteBackupsV2(a.ctx, a.CustomerUUID)
+}
+
+// PageListIncrementalBackups fetches one page of the incremental backups of a backup with the
+// v2 API
+func (a *AuthAPIClient) PageListIncrementalBackups(
+	backupUUID string,
+) ybav2client.BackupAndRestoreAPIPageListIncrementalBackupsRequest {
+	return a.APIv2Client.BackupAndRestoreAPI.PageListIncrementalBackups(
+		a.ctx, a.CustomerUUID, backupUUID)
 }
 
 // ListIncrementalBackups lists the incremental backups

@@ -37,10 +37,7 @@ yba universe support-bundlev2 list`,
 			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		bundles, err := listSupportBundlesV2(target)
-		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-		}
+		bundles := listSupportBundlesV2(cmd, target)
 
 		if !target.ybaOnly {
 			supportbundle.Universe = target.universe
@@ -61,22 +58,19 @@ yba universe support-bundlev2 list`,
 	},
 }
 
-// supportBundleV2PageSize is the maximum page size the paged list API accepts.
-const supportBundleV2PageSize = 500
-
-func listSupportBundlesV2(target *supportBundleV2Target) ([]ybaclient.SupportBundle, error) {
-	bundles := make([]ybaclient.SupportBundle, 0)
-	offset := int32(0)
-
-	for {
+func listSupportBundlesV2(
+	cmd *cobra.Command,
+	target *supportBundleV2Target,
+) []ybaclient.SupportBundle {
+	fetch := func(offset, limit int32) ([]ybaclient.SupportBundle, bool, error) {
 		query := ybav2client.PaginationSpec{
 			Offset:    ybav2client.PtrInt32(offset),
-			Limit:     ybav2client.PtrInt32(supportBundleV2PageSize),
+			Limit:     ybav2client.PtrInt32(limit),
 			Direction: ybav2client.PtrString("DESC"),
 		}
 		reqBytes, err := json.Marshal(query)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		var respBytes []byte
@@ -86,21 +80,57 @@ func listSupportBundlesV2(target *supportBundleV2Target) ([]ybaclient.SupportBun
 			respBytes, err = target.authAPI.ListSupportBundleV2Raw(target.targetUUID, reqBytes)
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		page, err := parseSupportBundlePage(respBytes)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
+		bundles := make([]ybaclient.SupportBundle, 0, len(page.Entities))
 		for _, entity := range page.Entities {
 			bundles = append(bundles, supportBundleV2ToClient(entity))
 		}
+		return bundles, page.GetHasNext(), nil
+	}
+	return listBundles(cmd, fetch)
+}
 
-		if !page.GetHasNext() || len(page.Entities) == 0 {
+// supportBundleV2PageSize is the maximum page size the paged list API accepts.
+const supportBundleV2PageSize = 500
+
+// listBundles reads the list with the paging flags when PREVIEW is on. With PREVIEW off the
+// command has no paging flags, so it reads every page as before them.
+func listBundles(
+	cmd *cobra.Command,
+	fetch util.FetchPage[ybaclient.SupportBundle],
+) []ybaclient.SupportBundle {
+	if util.IsFeatureFlagEnabled(util.PREVIEW) {
+		return util.ListPages(cmd, "support bundles", false, fetch,
+			func(b ybaclient.SupportBundle) string { return b.GetBundleUUID() })
+	}
+	bundles, err := readAllBundles(fetch)
+	if err != nil {
+		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+	}
+	return bundles
+}
+
+// readAllBundles reads pages of supportBundleV2PageSize until the last page or an empty one.
+func readAllBundles(
+	fetch util.FetchPage[ybaclient.SupportBundle],
+) ([]ybaclient.SupportBundle, error) {
+	bundles := make([]ybaclient.SupportBundle, 0)
+	for offset := int32(0); ; {
+		page, hasNext, err := fetch(offset, supportBundleV2PageSize)
+		if err != nil {
+			return nil, err
+		}
+		bundles = append(bundles, page...)
+		if !hasNext || len(page) == 0 {
 			return bundles, nil
 		}
-		offset += int32(len(page.Entities))
+		offset += int32(len(page))
 	}
 }
 
@@ -173,20 +203,9 @@ func metricsTypesToStrings(types []ybav2client.PrometheusMetricsType) []string {
 }
 func logNoSupportBundlesFound(target *supportBundleV2Target) {
 	if target.ybaOnly {
-		if util.IsOutputType(formatter.TableFormatKey) {
-			logrus.Infof("No YBA-only support bundles found\n")
-		} else {
-			logrus.Info("[]\n")
-		}
+		util.LogEmptyList("No YBA-only support bundles found\n")
 		return
 	}
-	if util.IsOutputType(formatter.TableFormatKey) {
-		logrus.Infof(
-			"No support bundles found for universe %s (%s)\n",
-			target.targetName,
-			target.targetUUID,
-		)
-	} else {
-		logrus.Info("[]\n")
-	}
+	util.LogEmptyList(fmt.Sprintf("No support bundles found for universe %s (%s)\n",
+		target.targetName, target.targetUUID))
 }

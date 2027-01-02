@@ -44,3 +44,8 @@ func (a *AuthAPIClient) UpdateMaintenanceWindow(
 ) ybaclient.MaintenanceWindowsAPIUpdateRequest {
 	return a.APIClient.MaintenanceWindowsAPI.Update(a.ctx, a.CustomerUUID, maintenanceWindowUUID)
 }
+
+// PageMaintenanceWindows fetches one page of maintenance windows
+func (a *AuthAPIClient) PageMaintenanceWindows() ybaclient.MaintenanceWindowsAPIPageRequest {
+	return a.APIClient.MaintenanceWindowsAPI.Page(a.ctx, a.CustomerUUID)
+}

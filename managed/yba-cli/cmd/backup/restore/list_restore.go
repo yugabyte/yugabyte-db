@@ -69,6 +69,11 @@ var listRestoreCmd = &cobra.Command{
 			SortBy:    restoreAPISort,
 		}
 
+		if util.IsFeatureFlagEnabled(util.PREVIEW) {
+			listRestoresPaged(cmd, authAPI, restoreCtx, restoreAPIQuery)
+			return
+		}
+
 		restoreListRequest := authAPI.ListRestores().PageRestoresRequest(restoreAPIQuery)
 		restores := make([]ybaclient.RestoreResp, 0)
 		force := viper.GetBool("force")
@@ -81,11 +86,7 @@ var listRestoreCmd = &cobra.Command{
 
 			// Check if backups found
 			if len(r.GetEntities()) < 1 {
-				if util.IsOutputType(formatter.TableFormatKey) {
-					logrus.Info("No restores found\n")
-				} else {
-					logrus.Info("[]\n")
-				}
+				util.LogEmptyList("No restores found\n")
 				return
 			}
 
@@ -133,4 +134,29 @@ func init() {
 		"[Optional] Comma separated list of universe names")
 	listRestoreCmd.Flags().BoolP("force", "f", false,
 		"[Optional] Bypass the prompt for non-interactive usage.")
+	util.AddPreviewPagingFlags(listRestoreCmd, "restores", "", true)
+}
+
+// listRestoresPaged lists the restores without a prompt, within the paging flags
+func listRestoresPaged(
+	cmd *cobra.Command,
+	authAPI *ybaAuthClient.AuthAPIClient,
+	restoreCtx formatter.Context,
+	query ybaclient.RestorePagedApiQuery,
+) {
+	fetch := func(offset, limit int32) ([]ybaclient.RestoreResp, bool, error) {
+		query.Offset, query.Limit = offset, limit
+		r, response, err := authAPI.ListRestores().PageRestoresRequest(query).Execute()
+		if err != nil {
+			return nil, false, util.ErrorFromHTTPResponse(response, err, "Restore", "List")
+		}
+		return r.GetEntities(), r.GetHasNext(), nil
+	}
+	restores := util.ListPages(cmd, "restores", false, fetch,
+		func(r ybaclient.RestoreResp) string { return r.GetRestoreUUID() })
+	if len(restores) < 1 {
+		util.LogEmptyList("No restores found\n")
+		return
+	}
+	restore.Write(restoreCtx, restores)
 }

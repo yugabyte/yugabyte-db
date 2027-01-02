@@ -35,4 +35,5 @@ func init() {
 	listEARCmd.Flags().StringP("code", "c", "",
 		"[Optional] Code of the configuration, defaults to list all configs. "+
 			"Allowed values: aws, gcp, azu, hashicorp.")
+	earutil.AddListPagingFlags(listEARCmd)
 }

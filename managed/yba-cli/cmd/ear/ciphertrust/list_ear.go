@@ -23,4 +23,5 @@ var listCipherTrustEARCmd = &cobra.Command{
 
 func init() {
 	listCipherTrustEARCmd.Flags().SortFlags = false
+	earutil.AddListPagingFlags(listCipherTrustEARCmd)
 }

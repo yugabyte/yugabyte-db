@@ -25,4 +25,5 @@ var listGCPEARCmd = &cobra.Command{
 
 func init() {
 	listGCPEARCmd.Flags().SortFlags = false
+	earutil.AddListPagingFlags(listGCPEARCmd)
 }

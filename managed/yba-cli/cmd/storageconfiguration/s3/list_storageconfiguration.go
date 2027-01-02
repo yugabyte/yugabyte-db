@@ -29,4 +29,5 @@ var listS3StorageConfigurationCmd = &cobra.Command{
 
 func init() {
 	listS3StorageConfigurationCmd.Flags().SortFlags = false
+	storageconfigurationutil.AddListPagingFlags(listS3StorageConfigurationCmd)
 }

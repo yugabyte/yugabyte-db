@@ -81,6 +81,12 @@ var listBackupScheduleCmd = &cobra.Command{
 			SortBy:    backupScheduleAPISort,
 		}
 
+		if util.IsFeatureFlagEnabled(util.PREVIEW) {
+			listSchedulesPaged(cmd, authAPI, backupScheduleCtx, backupScheduleAPIQuery,
+				universeName)
+			return
+		}
+
 		backupSchedules := make([]util.Schedule, 0)
 		force := viper.GetBool("force")
 		for {
@@ -92,11 +98,8 @@ var listBackupScheduleCmd = &cobra.Command{
 
 			// Check if backup schedules found
 			if len(r.GetEntities()) < 1 {
-				if util.IsOutputType(formatter.TableFormatKey) {
-					logrus.Infof("No backup schedules found for %s universe\n", universeName)
-				} else {
-					logrus.Info("[]\n")
-				}
+				util.LogEmptyList(
+					fmt.Sprintf("No backup schedules found for %s universe\n", universeName))
 				return
 			}
 
@@ -141,4 +144,30 @@ func init() {
 	listBackupScheduleCmd.MarkFlagRequired("universe-name")
 	listBackupScheduleCmd.Flags().BoolP("force", "f", false,
 		"[Optional] Bypass the prompt for non-interactive usage.")
+	util.AddPreviewPagingFlags(listBackupScheduleCmd, "backup schedules", "", true)
+}
+
+// listSchedulesPaged lists the backup schedules without a prompt, within the paging flags
+func listSchedulesPaged(
+	cmd *cobra.Command,
+	authAPI *ybaAuthClient.AuthAPIClient,
+	backupScheduleCtx formatter.Context,
+	query ybaclient.SchedulePagedApiQuery,
+	universeName string,
+) {
+	fetch := func(offset, limit int32) ([]util.Schedule, bool, error) {
+		query.Offset, query.Limit = offset, limit
+		r, err := authAPI.ListBackupSchedulesRest(query, "List")
+		if err != nil {
+			return nil, false, err
+		}
+		return r.GetEntities(), r.GetHasNext(), nil
+	}
+	backupSchedules := util.ListPages(cmd, "backup schedules", false, fetch,
+		func(s util.Schedule) string { return s.GetScheduleUUID() })
+	if len(backupSchedules) < 1 {
+		util.LogEmptyList(fmt.Sprintf("No backup schedules found for %s universe\n", universeName))
+		return
+	}
+	schedule.Write(backupScheduleCtx, backupSchedules)
 }

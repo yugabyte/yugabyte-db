@@ -8,6 +8,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
@@ -101,6 +102,9 @@ func init() {
 	deleteSupportBundleV2Cmd.Flags().StringP("uuid", "u", "",
 		"[Required] The UUID of the support bundle to delete.")
 	deleteSupportBundleV2Cmd.MarkFlagRequired("uuid")
+
+	listSupportBundleV2Cmd.Flags().SortFlags = false
+	util.AddPreviewPagingFlags(listSupportBundleV2Cmd, "support bundles", "", true)
 
 	SupportBundleV2Cmd.AddCommand(createSupportBundleV2Cmd)
 	SupportBundleV2Cmd.AddCommand(estimateSupportBundleV2Cmd)

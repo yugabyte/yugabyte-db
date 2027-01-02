@@ -28,7 +28,10 @@ yba alert list --source-name <source-name>
       --uuids string                 [Optional] Comma separated list of alert UUIDs.
       --sorting-field string         [Optional] Field to sort alerts. Allowed values: severity, create-time, source-name, name, state, uuid. (default "create-time")
       --direction string             [Optional] Direction to sort alerts. Allowed values: asc, desc. (default "desc")
-  -f, --force                        [Optional] Bypass the prompt for non-interactive usage.
+  -f, --force                        [Optional] Bypass the prompt for non-interactive usage. With paging, all pages are listed without a prompt, and this flag is ignored.
+      --offset int32                 This is a preview flag (may change in future). [Optional] Number of alerts to skip from the start of the list. For example, --offset 200 --limit 100 lists alerts 201 to 300.
+      --limit int                    This is a preview flag (may change in future). [Optional] Maximum number of alerts to list. The default, 0, lists all alerts.
+      --page-size int32              This is a preview flag (may change in future). [Optional] Number of alerts in one request to YugabyteDB Anywhere, from 1 to 500. (default 100)
   -h, --help                         help for list
 ```
 

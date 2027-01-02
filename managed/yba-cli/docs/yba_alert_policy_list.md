@@ -30,7 +30,10 @@ yba alert policy list --source-name <source-name>
       --uuids string              [Optional] Comma separated list of alert policy UUIDs.
       --sorting-field string      [Optional] Field to sort alerts. Allowed values: uuid, name, active, target-type, target, create-time, template, severity, destination, alert-count. (default "name")
       --direction string          [Optional] Direction to sort alerts. Allowed values: asc, desc. (default "asc")
-  -f, --force                     [Optional] Bypass the prompt for non-interactive usage.
+  -f, --force                     [Optional] Bypass the prompt for non-interactive usage. With paging, all pages are listed without a prompt, and this flag is ignored.
+      --offset int32              This is a preview flag (may change in future). [Optional] Number of alert policies to skip from the start of the list. For example, --offset 200 --limit 100 lists alert policies 201 to 300.
+      --limit int                 This is a preview flag (may change in future). [Optional] Maximum number of alert policies to list. The default, 0, lists all alert policies.
+      --page-size int32           This is a preview flag (may change in future). [Optional] Number of alert policies in one request to YugabyteDB Anywhere, from 1 to 500. (default 100)
   -h, --help                      help for list
 ```
 

@@ -100,10 +100,6 @@ func listTasksPaged(
 		return
 	}
 
-	o, err := util.GetPageOptions(cmd)
-	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-	}
 	direction := strings.ToUpper(strings.TrimSpace(util.MaybeGetFlagString(cmd, "direction")))
 	if direction != "ASC" && direction != "DESC" {
 		logrus.Fatal(formatter.Colorize(
@@ -113,13 +109,10 @@ func listTasksPaged(
 	spec := ybav2client.TaskPagedQuerySpec{Filter: &filter}
 	spec.SetDirection(direction)
 
-	tasks, err := util.CollectPages(o, taskPages(spec, fetchTaskPage(authAPI)),
+	tasks := util.ListPages(cmd, "tasks", false, taskPages(spec, fetchTaskPage(authAPI)),
 		func(t ybaclient.CustomerTaskData) string { return t.GetId() })
-	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-	}
 	if len(tasks) == 0 {
-		logNoTasks("No tasks found")
+		util.LogEmptyList("No tasks found\n")
 		return
 	}
 	writeTasks(taskCtx, tasks)
@@ -139,7 +132,7 @@ func listTasksV1(
 			util.FatalHTTPError(response, err, "Task", "List - List Universes")
 		}
 		if len(r) < 1 {
-			logNoTasks("No universes with name " + universeName + " found")
+			util.LogEmptyList("No universes with name " + universeName + " found\n")
 			return
 		}
 		listTasksRequest = listTasksRequest.UUUID(r[0].GetUniverseUUID())
@@ -163,21 +156,13 @@ func listTasksV1(
 
 	if len(r) < 1 {
 		if universeName != "" {
-			logNoTasks("No tasks found in universe " + universeName)
+			util.LogEmptyList("No tasks found in universe " + universeName + "\n")
 		} else {
-			logNoTasks("No tasks found")
+			util.LogEmptyList("No tasks found\n")
 		}
 		return
 	}
 	writeTasks(taskCtx, r)
-}
-
-func logNoTasks(message string) {
-	if util.IsOutputType(formatter.TableFormatKey) {
-		logrus.Info(message + "\n")
-	} else {
-		logrus.Info("[]\n")
-	}
 }
 
 func writeTasks(taskCtx formatter.Context, tasks []ybaclient.CustomerTaskData) {
@@ -215,7 +200,7 @@ func buildTaskFilter(
 			util.FatalHTTPError(response, err, "Task", "List - List Universes")
 		}
 		if len(r) < 1 {
-			logNoTasks("No universes with name " + universeName + " found")
+			util.LogEmptyList("No universes with name " + universeName + " found\n")
 			return filter, false
 		}
 		targetUUIDs = append(targetUUIDs, r[0].GetUniverseUUID())
@@ -273,7 +258,7 @@ func getTaskByUUID(
 	if errors.Is(err, ybaAuthClient.ErrTaskNotFound) {
 		// As in v1, an unknown UUID is no match, not an error
 		logrus.Debug(err.Error())
-		logNoTasks("No task with UUID " + taskUUID + " found")
+		util.LogEmptyList("No task with UUID " + taskUUID + " found\n")
 		return
 	}
 	if err != nil {
@@ -288,7 +273,8 @@ func getTaskByUUID(
 		}
 		targetUUID, _ := status["targetUUID"].(string)
 		if len(r) < 1 || !strings.EqualFold(r[0].GetUniverseUUID(), targetUUID) {
-			logNoTasks("No task with UUID " + taskUUID + " found in universe " + universeName)
+			util.LogEmptyList(
+				"No task with UUID " + taskUUID + " found in universe " + universeName + "\n")
 			return
 		}
 	}
@@ -318,7 +304,7 @@ func getTaskByUUID(
 		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
 	if found == nil {
-		logNoTasks("No task with UUID " + taskUUID + " found")
+		util.LogEmptyList("No task with UUID " + taskUUID + " found\n")
 		return
 	}
 	writeTasks(taskCtx, []ybaclient.CustomerTaskData{*found})
@@ -342,6 +328,7 @@ func addPagedTaskFlags(cmd *cobra.Command) {
 		return
 	}
 	util.PreviewFlag(cmd, newPagedTaskFlags(), pagedOnlyTaskFlags)
+	util.CheckPagingFlagsInPreRun(cmd)
 	for _, f := range pagedOnlyTaskFlags {
 		cmd.MarkFlagsMutuallyExclusive("uuid", f)
 	}

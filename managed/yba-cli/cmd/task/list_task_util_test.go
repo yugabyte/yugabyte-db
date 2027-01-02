@@ -129,9 +129,11 @@ func TestListTasksPaged(t *testing.T) {
 		ids     string
 		pages   string
 	}{
+		// The last page asks only for the tasks that the limit needs, so that the cut is at a
+		// page end, where the next offset is known.
 		{name: "limit over a page", total: 25, args: []string{"--page-size", "10", "--limit",
 			"12"}, ids: "task-0 task-1 task-2 task-3 task-4 task-5 task-6 task-7 task-8 " +
-			"task-9 task-10 task-11", pages: "0+10 10+10"},
+			"task-9 task-10 task-11", pages: "0+10 10+2"},
 		{name: "limit below the page size asks for only that many", total: 25,
 			args: []string{"--page-size", "10", "--offset", "20", "--limit", "3"},
 			ids:  "task-20 task-21 task-22", pages: "20+3"},

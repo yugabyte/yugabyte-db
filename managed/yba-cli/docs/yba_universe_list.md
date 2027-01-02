@@ -19,8 +19,10 @@ yba universe list
 ### Options
 
 ```
-  -n, --name string   [Optional] Name of the universe.
-  -h, --help          help for list
+  -n, --name string    [Optional] Name of the universe.
+      --offset int32   This is a preview flag (may change in future). [Optional] Number of universes to skip from the start of the list. For example, --offset 200 --limit 100 lists universes 201 to 300.
+      --limit int      This is a preview flag (may change in future). [Optional] Maximum number of universes to list. The default, 0, lists all universes.
+  -h, --help           help for list
 ```
 
 ### Options inherited from parent commands

@@ -29,4 +29,5 @@ var listOCIStorageConfigurationCmd = &cobra.Command{
 
 func init() {
 	listOCIStorageConfigurationCmd.Flags().SortFlags = false
+	storageconfigurationutil.AddListPagingFlags(listOCIStorageConfigurationCmd)
 }

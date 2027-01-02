@@ -25,4 +25,5 @@ var listAzureEARCmd = &cobra.Command{
 
 func init() {
 	listAzureEARCmd.Flags().SortFlags = false
+	earutil.AddListPagingFlags(listAzureEARCmd)
 }

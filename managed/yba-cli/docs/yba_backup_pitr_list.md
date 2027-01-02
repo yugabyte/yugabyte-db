@@ -19,7 +19,10 @@ yba backup pitr list --universe-name <universe-name>
 ### Options
 
 ```
-  -h, --help   help for list
+      --offset int32      This is a preview flag (may change in future). [Optional] Number of PITR configurations to skip from the start of the list. For example, --offset 200 --limit 100 lists PITR configurations 201 to 300. Needs YugabyteDB Anywhere 2026.2.0.0 or later.
+      --limit int         This is a preview flag (may change in future). [Optional] Maximum number of PITR configurations to list. The default, 0, lists all PITR configurations. Needs YugabyteDB Anywhere 2026.2.0.0 or later.
+      --page-size int32   This is a preview flag (may change in future). [Optional] Number of PITR configurations in one request to YugabyteDB Anywhere, from 1 to 500. Needs YugabyteDB Anywhere 2026.2.0.0 or later. (default 100)
+  -h, --help              help for list
 ```
 
 ### Options inherited from parent commands

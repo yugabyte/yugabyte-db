@@ -19,7 +19,10 @@ yba backup list-increments --backup-uuid <backup-uuid>
 ### Options
 
 ```
-      --backup-uuid string   [Required] Base backup uuid to list incremental backups.
+      --backup-uuid string   [Required] Base backup uuid to list incremental backups. On YugabyteDB Anywhere 2026.2.0.0 or later, the UUID of any backup in the chain lists the whole chain.
+      --offset int32         This is a preview flag (may change in future). [Optional] Number of backups to skip from the start of the list. For example, --offset 200 --limit 100 lists backups 201 to 300. Needs YugabyteDB Anywhere 2026.2.0.0 or later.
+      --limit int            This is a preview flag (may change in future). [Optional] Maximum number of backups to list. The default, 0, lists all backups. Needs YugabyteDB Anywhere 2026.2.0.0 or later.
+      --page-size int32      This is a preview flag (may change in future). [Optional] Number of backups in one request to YugabyteDB Anywhere, from 1 to 500. Needs YugabyteDB Anywhere 2026.2.0.0 or later. (default 100)
   -h, --help                 help for list-increments
 ```
 
