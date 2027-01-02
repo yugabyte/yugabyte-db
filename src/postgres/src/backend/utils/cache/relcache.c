@@ -4928,6 +4928,16 @@ RelationInitIndexAccessInfo(Relation relation)
 	ReleaseSysCache(tuple);
 
 	/*
+	 * YB: heap_copytuple allocates the ybctid separately.  Nothing reads the
+	 * one of rd_indextuple, and pfree(rd_indextuple) would leak it.
+	 */
+	if (HEAPTUPLE_YBCTID(relation->rd_indextuple))
+	{
+		pfree(DatumGetPointer(HEAPTUPLE_YBCTID(relation->rd_indextuple)));
+		HEAPTUPLE_YBCTID(relation->rd_indextuple) = (Datum) 0;
+	}
+
+	/*
 	 * Look up the index's access method, save the OID of its handler function
 	 */
 	Assert(relation->rd_rel->relam != InvalidOid);
