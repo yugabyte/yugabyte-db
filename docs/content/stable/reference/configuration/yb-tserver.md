@@ -696,7 +696,6 @@ Sets the maximum batch size per transaction when using [COPY FROM](../../../api/
 ##### yb_enable_global_views
 
 {{% tags/wrap %}}
-{{<tags/feature/tp idea="2134">}}
 Default: `false`
 {{% /tags/wrap %}}
 
@@ -2824,7 +2823,6 @@ After adding a preview flag to the `allowed_preview_flags_csv` list, you still n
 ##### --remote_pg_query_execution_rpc_timeout_ms
 
 {{% tags/wrap %}}
-{{<tags/feature/tp idea="2134">}}
 {{<tags/feature/t-server>}}
 Default: `15000`
 {{% /tags/wrap %}}
