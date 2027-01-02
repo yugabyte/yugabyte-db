@@ -153,6 +153,7 @@ Version refers to the latest tested version of the integration.
 | JanusGraph   | 0.6.2   | Full    | [JanusGraph](janusgraph/) |
 | KairosDB     | 1.3.0   | Full    | [KairosDB](kairosdb/) |
 | Mirantis MKE | 3.5.8   | Partial | [Mirantis](mirantis/) |
+| OLake        |         | Community | [OLake](olake/) |
 | Presto       | 309     | Partial | [Presto](presto/) |
 
 <!--
