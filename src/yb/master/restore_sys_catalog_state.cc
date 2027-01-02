@@ -475,6 +475,19 @@ Result<bool> RestoreSysCatalogState::PatchRestoringEntry(
     pb->set_partition_list_version(it->second.partition_list_version() + 1);
   }
 
+  // Do not let the restore move the next column id backwards, or the next ADD COLUMN reuses the
+  // id of a column that the restore removed. The tablets can still hold values under that id at
+  // times before the restore time, which the restore keeps: a compaction that ran while the
+  // column existed writes the column's default into the rows that are older than the history
+  // cutoff, at each row's original write time. A new column with the same id would read those
+  // values. The cost is that the ids of the removed columns are never used again.
+  if (pb->next_column_id() < it->second.next_column_id()) {
+    LOG(INFO) << "PITR: Patching the next column id for table " << id
+              << ". Existing next column id " << it->second.next_column_id()
+              << ", restoring next column id " << pb->next_column_id();
+    pb->set_next_column_id(it->second.next_column_id());
+  }
+
   return true;
 }
 
