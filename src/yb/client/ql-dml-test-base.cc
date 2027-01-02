@@ -47,6 +47,7 @@
 using std::string;
 
 DECLARE_bool(enable_ysql);
+DECLARE_int32(replication_factor);
 
 using yb::test::Partitioning;
 
@@ -99,6 +100,8 @@ template <>
 void QLDmlTestBase<MiniCluster>::StartCluster() {
   cluster_.reset(new MiniCluster(mini_cluster_opt_));
   ASSERT_OK(cluster_->Start());
+  // After the start, which sets it from the number of tservers.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_factor) = ReplicationFactor();
 }
 
 template <>

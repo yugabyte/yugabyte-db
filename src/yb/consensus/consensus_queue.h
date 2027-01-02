@@ -68,7 +68,10 @@ class ThreadPoolToken;
 namespace consensus {
 
 class PeerMessageQueueObserver;
+struct MajorityLeases;
 struct MajorityReplicatedData;
+
+YB_STRONGLY_TYPED_BOOL(FreezeMajorityLeases);
 
 // The id for the server-wide consensus queue MemTracker.
 extern const char kConsensusQueueParentTrackerId[];
@@ -396,6 +399,31 @@ class PeerMessageQueue {
   // Returns true if specified peer accepted our lease request.
   bool PeerAcceptedOurLease(const std::string& uuid) const;
 
+  // The expiration of the leader lease the peer acked last, if it acked one.
+  std::optional<CoarseTimePoint> PeerLeaderLeaseExpiration(const std::string& uuid) const;
+
+  // Whether the peer is a voter with every op, all ops are committed and fsynced by the leader and
+  // the peer, the request carries an all-durable op id, and nothing was appended for
+  // raft_dormant_idle_ms. NodeHeartbeat does not carry the SST file count, post-split compaction
+  // state and last durable op, so a peer must not be dormant with an SST count that throttles
+  // writes, with a compaction pending, or with a last durable op that holds back the all-durable
+  // op id.
+  bool CanPeerBeDormant(
+      const TabletServerId& uuid, const std::optional<OpId>& sent_all_durable_op_id,
+      uint64_t sst_files_soft_limit) const;
+
+  // The lease watermarks, or nullopt if this queue does not lead the given term, or any term if
+  // not given, or they were frozen. A leader that steps down freezes them as it stores them for
+  // its vote responses: no lease it later reads may exceed what it reports.
+  std::optional<MajorityLeases> MajorityLeasesFor(
+      std::optional<int64_t> term, FreezeMajorityLeases freeze = FreezeMajorityLeases::kFalse);
+
+  // Records leases acked by a dormant peer while this queue leads the given term. Nothing is
+  // notified: lease readers pull them with MajorityLeasesFor.
+  void DormantPeerAcked(
+      const TabletServerId& uuid, int64_t term, CoarseTimePoint lease_expiration,
+      MicrosTime ht_lease_expiration);
+
   // Returns a copy of the TrackedPeer with 'uuid' or crashes if the peer is not being tracked.
   TrackedPeer GetTrackedPeerForTests(std::string uuid);
 
@@ -683,6 +711,8 @@ class PeerMessageQueue {
 
   QueueState queue_state_ GUARDED_BY(queue_lock_);
 
+  CoarseTimePoint last_append_time_ GUARDED_BY(queue_lock_);
+
   // The currently tracked peers.
   PeersMap peers_map_;
   TrackedPeer* local_peer_ = nullptr;
@@ -690,6 +720,9 @@ class PeerMessageQueue {
   using LockType = simple_spinlock;
   using LockGuard = std::lock_guard<LockType>;
   mutable LockType queue_lock_; // TODO: rename
+
+  // Reset when the queue becomes a leader.
+  bool majority_leases_frozen_ GUARDED_BY(queue_lock_) = false;
 
   // We assume that we never have multiple threads racing to append to the queue.  This fake mutex
   // adds some extra assurance that this implementation property doesn't change.
@@ -725,11 +758,18 @@ inline std::ostream& operator <<(std::ostream& out, PeerMessageQueue::State stat
   return out << PeerMessageQueue::StateToStr(state);
 }
 
+// The majority leases a leader holds.
+struct MajorityLeases {
+  CoarseTimePoint leader_lease_expiration;
+  MicrosTime ht_lease_expiration;
+};
+
 struct MajorityReplicatedData {
   OpId op_id;
   CoarseTimePoint leader_lease_expiration;
   MicrosTime ht_lease_expiration;
   uint64_t num_sst_files;
+  OpId all_durable_op_id{};
 
   std::string ToString() const;
 };

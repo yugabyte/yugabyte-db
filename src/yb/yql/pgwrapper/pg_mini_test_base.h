@@ -52,6 +52,11 @@ class PgMiniTestBase : public MiniClusterTestWithClient<MiniCluster> {
     return 3;
   }
 
+  // Of tables created after the cluster starts.
+  virtual int32_t ReplicationFactor() {
+    return NumTabletServers() >= 3 ? 3 : 1;
+  }
+
   // This allows changing mini cluster options before the mini cluster is started.
   virtual void OverrideMiniClusterOptions(MiniClusterOptions* options);
 

@@ -483,6 +483,10 @@ class ConsensusServiceImpl : public consensus::ConsensusServiceIf {
                                 consensus::MultiRaftConsensusResponsePB *resp,
                                 rpc::RpcContext context) override;
 
+  void NodeHeartbeat(const consensus::NodeHeartbeatRequestPB* req,
+                     consensus::NodeHeartbeatResponsePB* resp,
+                     rpc::RpcContext context) override;
+
   void RequestConsensusVote(const consensus::VoteRequestPB* req,
                             consensus::VoteResponsePB* resp,
                             rpc::RpcContext context) override;

@@ -60,6 +60,7 @@
 #include "yb/consensus/leader_lease.h"
 #include "yb/consensus/consensus.pb.h"
 #include "yb/consensus/consensus_util.h"
+#include "yb/consensus/dormant_raft.h"
 #include "yb/consensus/raft_consensus.h"
 
 #include "yb/docdb/cql_operation.h"
@@ -3195,6 +3196,21 @@ void ConsensusServiceImpl::UpdateConsensus(const consensus::LWConsensusRequestPB
   if (trace && req->trace_requested()) {
     resp->dup_trace_buffer(trace->DumpToString(true));
   }
+  context.RespondSuccess();
+}
+
+void ConsensusServiceImpl::NodeHeartbeat(const consensus::NodeHeartbeatRequestPB* req,
+                                         consensus::NodeHeartbeatResponsePB* resp,
+                                         rpc::RpcContext context) {
+  if (!CheckUuidMatchOrRespond(tablet_manager_, "NodeHeartbeat", req, resp, &context)) {
+    return;
+  }
+  auto result = tablet_manager_->dormant_raft_manager().follower().HandleNodeHeartbeat(*req);
+  if (!result.ok()) {
+    SetupErrorAndRespond(resp->mutable_error(), result.status(), &context);
+    return;
+  }
+  *resp = std::move(*result);
   context.RespondSuccess();
 }
 

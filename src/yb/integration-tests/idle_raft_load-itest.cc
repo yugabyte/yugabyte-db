@@ -140,8 +140,9 @@ class IdleRaftLoadTest : public ExternalMiniClusterITestBase {
     opts.extra_master_flags.push_back("--max_create_tablets_per_ts=1000000");
     opts.extra_master_flags.push_back(Format("--tablet_creation_timeout_ms=$0",
         FLAGS_idle_raft_test_timeout_secs * MonoTime::kMillisecondsPerSecond));
-    // Production value: the mini cluster enables tracing.
+    // Production values: the mini cluster enables tracing and raises the missed heartbeat periods.
     opts.extra_tserver_flags.push_back("--enable_tracing=false");
+    opts.extra_tserver_flags.push_back("--leader_failure_max_missed_heartbeat_periods=6");
     // Log to files like production, the stderr pipe to the test process is not free.
     opts.extra_tserver_flags.push_back("--logtostderr=false");
     opts.extra_tserver_flags.push_back(
@@ -176,9 +177,10 @@ class IdleRaftLoadTest : public ExternalMiniClusterITestBase {
         idx, "involuntary_context_switches", "value"));
     result.update_consensus = VERIFY_RESULT(GetTServerMetric(
         idx, "handler_latency_yb_consensus_ConsensusService_UpdateConsensus", "total_count"));
-    result.multi_raft_update_consensus = VERIFY_RESULT(GetTServerMetric(
+    // The histogram exists only after the first batched call.
+    result.multi_raft_update_consensus = ResultToValue(GetTServerMetric(
         idx, "handler_latency_yb_consensus_ConsensusService_MultiRaftUpdateConsensus",
-        "total_count"));
+        "total_count"), int64_t{0});
     return result;
   }
 
@@ -384,6 +386,17 @@ TEST_F(IdleRaftLoadTest, Measure) {
             << FixedPoint(loaded.TotalCores(), 3) << " cores, "
             << FixedPoint(extra_cores * kReplicasPerReport / total_replicas, 3)
             << " cores per " << kReplicasPerReport << " idle replicas";
+
+  // Drains ts0's leaders, as a rolling restart does: dormant tablets have to wake before they can
+  // hand over leadership.
+  auto drain_start = MonoTime::Now();
+  ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(
+      cluster_->GetLeaderMaster(), cluster_->tablet_server(0)));
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    return VERIFY_RESULT(CountReplicas(0)).leaders == 0;
+  }, Timeout(), "ts0 leads no tablet"));
+  LOG(INFO) << "DRAIN: " << replicas[0].leaders << " leaders moved off ts0 in "
+            << (MonoTime::Now() - drain_start);
 }
 
 }  // namespace yb

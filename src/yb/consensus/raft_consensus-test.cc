@@ -38,6 +38,7 @@
 
 #include "yb/consensus/consensus-test-util.h"
 #include "yb/consensus/consensus_types.h"
+#include "yb/consensus/dormant_raft.h"
 #include "yb/consensus/log.h"
 #include "yb/consensus/peer_manager.h"
 #include "yb/consensus/retryable_requests.h"
@@ -132,7 +133,7 @@ class MockPeerManager : public PeerManager {
   MockPeerManager()
       : PeerManager(
             "", "", /*peer_proxy_factory=*/nullptr, /*queue=*/nullptr, /*raft_pool_token=*/nullptr,
-            /*multi_raft_manager=*/nullptr) {}
+            /*multi_raft_manager=*/nullptr, DormantRaftManager::Unsupported()) {}
   MOCK_METHOD1(UpdateRaftConfig, void(const consensus::RaftConfigPB& config));
   MOCK_METHOD1(SignalRequest, void(RequestTriggerMode trigger_mode));
   MOCK_METHOD0(Close, void());
