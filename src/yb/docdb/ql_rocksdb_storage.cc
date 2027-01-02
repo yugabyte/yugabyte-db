@@ -46,12 +46,13 @@
 
 DECLARE_bool(rocksdb_write_cumulative_index_entry_counts);
 
-DEFINE_RUNTIME_PREVIEW_bool(ysql_docdb_blocks_sampling_use_position, false,
+DEFINE_RUNTIME_bool(ysql_docdb_blocks_sampling_use_position, true,
     "Have ANALYZE pick sample blocks by position, using the counts that "
     "rocksdb_write_cumulative_index_entry_counts writes into SST indexes. Requires that flag to be "
     "on. A tablet walks the merged SST index instead if any of its SST files has a multi-level "
     "index without cumulative entry counts, such as one written before the counts were on, or a "
     "single-level index with index_block_restart_interval > 1.");
+TAG_FLAG(ysql_docdb_blocks_sampling_use_position, hidden);
 
 DEFINE_validator(ysql_docdb_blocks_sampling_use_position,
     FLAG_REQUIRES_FLAG_VALIDATOR(rocksdb_write_cumulative_index_entry_counts));
