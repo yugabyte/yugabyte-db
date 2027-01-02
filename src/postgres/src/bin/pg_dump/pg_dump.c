@@ -230,10 +230,10 @@ bool		g_verbose;			/* User wants verbose narration of our
 								 * activities. */
 
 /* YB: Cache whether the dumped database is a colocated database. */
-static bool is_colocated_database = false;
+static bool yb_is_colocated_database = false;
 
 /* YB: Cache whether the dumped database is a legacy colocated database. */
-static bool is_legacy_colocated_database = false;
+static bool yb_is_legacy_colocated_database = false;
 
 /* Support for YB-only table pg_yb_tablegroup. */
 static bool pg_yb_tablegroup_exists = false;
@@ -521,7 +521,7 @@ main(int argc, char **argv)
 	bool		yb_with_statistics = false;
 
 	static DumpOptions dopt;
-	static int	no_serializable_deferrable = 0;
+	static int	yb_no_serializable_deferrable = 0;
 
 	static struct option long_options[] = {
 		{"data-only", no_argument, NULL, 'a'},
@@ -607,7 +607,7 @@ main(int argc, char **argv)
 		{"restrict-key", required_argument, NULL, 25},
 
 		/* YB: does not have short option letter */
-		{"no-serializable-deferrable", no_argument, &no_serializable_deferrable, 1},
+		{"no-serializable-deferrable", no_argument, &yb_no_serializable_deferrable, 1},
 		{"no-tablegroups", no_argument, &dopt.no_tablegroups, 1},
 		{"no-tablegroup-creations", no_argument, &dopt.no_tablegroup_creations, 1},
 		{"include-yb-metadata", no_argument, &dopt.include_yb_metadata, 1},
@@ -883,11 +883,11 @@ main(int argc, char **argv)
 			case 26:			/* YB: read-time */
 				dopt.yb_read_time = pg_strdup(optarg);
 				/* Read time should be convertable to unsigned long long */
-				unsigned long long read_time_ull = strtoull(optarg, NULL, 0);
-				char		readTimeAsString[23];
+				unsigned long long yb_read_time_ull = strtoull(optarg, NULL, 0);
+				char		yb_read_time_as_string[23];
 
-				sprintf(readTimeAsString, "%llu", read_time_ull);
-				if (strcmp(optarg, readTimeAsString))
+				sprintf(yb_read_time_as_string, "%llu", yb_read_time_ull);
+				if (strcmp(optarg, yb_read_time_as_string))
 				{
 					pg_log_error("read-time must be in Unix timestamp in microseconds. Ex: 1694679081741370");
 					exit_nicely(1);
@@ -929,7 +929,7 @@ main(int argc, char **argv)
 	 * YB: Enable by default serializable-deferrable mode if it's not explicitly
 	 * disabled.
 	 */
-	dopt.serializable_deferrable = no_serializable_deferrable ? 0 : 1;
+	dopt.serializable_deferrable = yb_no_serializable_deferrable ? 0 : 1;
 
 	/*
 	 * Non-option argument specifies database name as long as it wasn't
@@ -3773,7 +3773,7 @@ dumpDatabase(Archive *fout)
 	 * YB: While dumping create database statements, need to know whether the
 	 * database is colocated or not.
 	 */
-	if (is_colocated_database)
+	if (yb_is_colocated_database)
 	{
 		appendPQExpBufferStr(creaQry, " colocation = true");
 	}
@@ -6433,7 +6433,7 @@ yb_binary_upgrade_preserve_index_tablegroup_oid(Archive *fout,
 	PQExpBuffer yb_reloptions;
 
 	/* Only applies to colocated databases (non-legacy) */
-	if (!is_colocated_database || is_legacy_colocated_database)
+	if (!yb_is_colocated_database || yb_is_legacy_colocated_database)
 		return;
 
 	yb_properties = (YbcTableProperties) pg_malloc0(sizeof(YbcTablePropertiesData));
@@ -18046,7 +18046,7 @@ dumpTablegroup(Archive *fout, const YbTablegroupInfo *tginfo)
 	 * or if include_yb_metadata/binary_upgrade is not supplied
 	 * or if --no-tablegroups or --no-tablegroup-creation is supplied.
 	 */
-	if (is_colocated_database || !(dopt->include_yb_metadata || dopt->binary_upgrade)
+	if (yb_is_colocated_database || !(dopt->include_yb_metadata || dopt->binary_upgrade)
 		|| dopt->no_tablegroups || dopt->no_tablegroup_creations)
 		return;
 
@@ -18322,7 +18322,7 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 		 * binary upgrade (IsBinaryUpgrade) and backup restore (yb_binary_restore).
 		 * Legacy colocated databases skip this step.
 		 */
-		if (is_colocated_database && !is_legacy_colocated_database
+		if (yb_is_colocated_database && !yb_is_legacy_colocated_database
 			&& (tbinfo->relkind == RELKIND_RELATION || tbinfo->relkind == RELKIND_MATVIEW
 				|| tbinfo->relkind == RELKIND_PARTITIONED_TABLE) && yb_properties
 			&& yb_properties->is_colocated)
@@ -18722,7 +18722,7 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 
 		if (yb_properties != NULL && tbinfo->relkind != RELKIND_MATVIEW)
 		{
-			if (!is_colocated_database && !dopt->no_tablegroups &&
+			if (!yb_is_colocated_database && !dopt->no_tablegroups &&
 				(dopt->include_yb_metadata || dopt->binary_upgrade) &&
 				OidIsValid(yb_properties->tablegroup_oid))
 			{
@@ -22511,7 +22511,7 @@ getYbTablePropertiesAndReloptions(Archive *fout, YbcTableProperties properties,
 			pg_fatal("colocation ID is not defined for a colocated table \"%s\"\n",
 					 relname);
 
-		if (is_colocated_database && !is_legacy_colocated_database &&
+		if (yb_is_colocated_database && !yb_is_legacy_colocated_database &&
 			properties->is_colocated &&
 			/*
 			 * Also check that tablegroup_oid is not 0, as vector indexes
@@ -22686,8 +22686,8 @@ isDatabaseColocated(Archive *fout)
 	PGresult   *res = ExecuteSqlQueryForSingleRow(fout, query->data);
 
 	/* Cache the query result in the global variables. */
-	is_colocated_database = (strcmp(PQgetvalue(res, 0, 0), "t") == 0);
-	is_legacy_colocated_database = (strcmp(PQgetvalue(res, 0, 1), "t") == 0);
+	yb_is_colocated_database = (strcmp(PQgetvalue(res, 0, 0), "t") == 0);
+	yb_is_legacy_colocated_database = (strcmp(PQgetvalue(res, 0, 1), "t") == 0);
 
 	PQclear(res);
 	destroyPQExpBuffer(query);
