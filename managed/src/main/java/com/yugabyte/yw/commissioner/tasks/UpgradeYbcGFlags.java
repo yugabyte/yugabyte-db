@@ -63,6 +63,8 @@ public class UpgradeYbcGFlags extends UniverseTaskBase {
         getAnsibleConfigureYbcServerTasks(params, universe)
             .setSubTaskGroupType(SubTaskGroupType.UpdatingYbcGFlags);
       }
+      // Rolling and Non-Rolling both restart every YB-Controller together; Non-Restart is rejected
+      // in YbcGflagsTaskParams. YB-Controller is stateless and no backup runs during this upgrade.
       List<NodeDetails> nodeDetailsList = new ArrayList<>(universe.getTServers());
       createStopServerTasks(nodeDetailsList, ServerType.CONTROLLER, false /* isIgnoreError */)
           .setSubTaskGroupType(SubTaskGroupType.StoppingNodeProcesses);

@@ -49,13 +49,10 @@ public class YbcGflagsTaskParams extends UpgradeTaskParams {
     } catch (IllegalAccessException e) {
       throw new PlatformServiceException(BAD_REQUEST, e.getMessage());
     }
-    if (universe.getUniverseDetails().getPrimaryCluster().userIntent.isUseYbdbInbuiltYbc()
-        && this.upgradeOption == UpgradeOption.NON_RESTART_UPGRADE) {
+    if (this.upgradeOption == UpgradeOption.NON_RESTART_UPGRADE) {
       throw new PlatformServiceException(
           BAD_REQUEST,
-          String.format(
-              "This task does not support Non-Restart upgrades for immutable ybc enabled"
-                  + " kubernetes universes"));
+          "YBC gflags upgrade restarts YB-Controller and does not support Non-Restart upgrades");
     }
   }
 
