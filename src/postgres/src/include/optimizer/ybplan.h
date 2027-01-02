@@ -73,5 +73,7 @@ extern AttrNumber yb_get_federated_tserver_uuid_attno(Oid relid);
 
 struct PlannerInfo;
 
+extern Expr *YbIocStripRelabel(Expr *expr);
 extern bool YbIocPushdownPossible(struct PlannerInfo *root,
 								  ModifyTable *node);
+extern bool yb_update_modifies_partition_key(Relation leaf_rel, Bitmapset *update_attrs);
