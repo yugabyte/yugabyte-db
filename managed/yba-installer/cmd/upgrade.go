@@ -86,6 +86,9 @@ func rollbackUpgrade(backupDir string, state *ybactlstate.State) {
 			log.Warn(fmt.Sprintf("failed to start yba: %s", out.Error.Error()))
 		}
 		state.RestoreDBOnRollback = false
+		// This write replaces the state file restored above, so it must not carry the in-memory
+		// Upgrading status.
+		state.CurrentStatus = ybactlstate.InstalledStatus
 		if err := ybactlstate.StoreState(state); err != nil {
 			log.Warn("failed to write state: " + err.Error())
 		}
