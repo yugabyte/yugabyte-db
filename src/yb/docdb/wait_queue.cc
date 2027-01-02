@@ -964,7 +964,7 @@ class ContentiousWaiterTask : public std::enable_shared_from_this<ContentiousWai
     }
 
     s = s.CloneAndAppend(Format("timeout: $0", deadline - ToCoarse(start_time)));
-    DCHECK_OK(waiter->InvokeCallback(s));
+    WARN_NOT_OK(waiter->InvokeCallback(s), "Failed to invoke contentious waiter callback");
     VLOG(1) << "Waiter " << waiter->LogPrefix() << " resumed with status: " << s;
   }
 

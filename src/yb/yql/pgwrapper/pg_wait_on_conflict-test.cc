@@ -23,6 +23,7 @@
 #include "yb/consensus/consensus.pb.h"
 #include "yb/fs/fs_manager.h"
 #include "yb/gutil/strings/join.h"
+#include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 
 #include "yb/tserver/mini_tablet_server.h"
@@ -31,6 +32,7 @@
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/env.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/monotime.h"
 #include "yb/util/pb_util.h"
 #include "yb/util/random_util.h"
@@ -64,6 +66,8 @@ DECLARE_bool(ysql_skip_row_lock_for_update);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_bool(TEST_drop_participant_signal);
+DECLARE_bool(TEST_tablet_pause_apply_write_ops);
+DECLARE_int32(pg_client_extra_timeout_ms);
 DECLARE_bool(TEST_skip_waiter_resumption_on_blocking_subtxn_rollback);
 DECLARE_int32(send_wait_for_report_interval_ms);
 DECLARE_uint64(wait_for_relock_unblocked_txn_keys_ms);
@@ -1023,6 +1027,91 @@ TEST_F(PgWaitQueueContentionStressTest, YB_DISABLE_TEST_IN_TSAN(ConcurrentReader
 TEST_F(PgWaitQueueContentionStressTest, TestResumeWaitersOnRpcThreadpool) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_wait_for_relock_unblocked_txn_keys_ms) = 100;
   PerformConcurrentReads();
+}
+
+// A waiter that is resumed but can't re-acquire its shared in-memory locks is retried on the rpc
+// threadpool (ContentiousWaiterTask) until its deadline. If the locks are still held when the
+// deadline passes, the waiter's callback must still be invoked, with an error. Otherwise the write
+// query never completes, its pending operation is never released, and tablet shutdown (here,
+// DROP TABLE) blocks forever in Tablet::StartShutdownStorages. Only release builds were affected:
+// the failing callback invocation was wrapped in DCHECK_OK, which doesn't evaluate its argument
+// when NDEBUG is defined.
+class PgWaitQueueContentiousWaiterTest : public PgWaitQueuesTest {
+ protected:
+  size_t NumTabletServers() override {
+    return 1;
+  }
+};
+
+TEST_F(PgWaitQueueContentiousWaiterTest,
+       YB_DISABLE_TEST_IN_TSAN(TimedOutContentiousWaiterDoesntBlockTabletShutdown)) {
+  const auto kWaiterStatementTimeoutMs = 3000 * kTimeMultiplier;
+
+  auto setup_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE foo (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(setup_conn.Execute("INSERT INTO foo VALUES (1, 0)"));
+
+  tablet::TabletPeerPtr foo_peer;
+  for (const auto& peer : cluster_->GetTabletPeers(0)) {
+    if (peer->tablet_metadata()->table_name() == "foo") {
+      foo_peer = peer;
+    }
+  }
+  ASSERT_NE(foo_peer, nullptr);
+
+  // The blocker holds a strong read lock on k=1.
+  auto blocker_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(blocker_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(blocker_conn.Fetch("SELECT * FROM foo WHERE k=1 FOR SHARE"));
+
+  // The waiter's update conflicts with the blocker, so it enters the wait queue.
+  auto waiter_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(waiter_conn.ExecuteFormat("SET statement_timeout=$0", kWaiterStatementTimeoutMs));
+  ASSERT_OK(waiter_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  auto waiter_future = std::async(std::launch::async, [&waiter_conn] {
+    return waiter_conn.Execute("UPDATE foo SET v=v+1 WHERE k=1");
+  });
+  ASSERT_OK(WaitFor([&waiter_conn] { return waiter_conn.IsBusy(); },
+                    1s * kTimeMultiplier, "Waiter submitted"));
+  SleepFor(1s * kTimeMultiplier);
+
+  // A second reader takes the same strong read lock, which doesn't conflict with the blocker, and
+  // pauses in apply while holding the shared in-memory locks on k=1.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tablet_pause_apply_write_ops) = true;
+  auto unpause = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tablet_pause_apply_write_ops) = false;
+  });
+  StringWaiterLogSink pause_log_sink("Pausing due to flag TEST_tablet_pause_apply_write_ops");
+  auto holder_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(holder_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  auto holder_future = std::async(std::launch::async, [&holder_conn] {
+    return ResultToStatus(holder_conn.Fetch("SELECT * FROM foo WHERE k=1 FOR SHARE"));
+  });
+  ASSERT_OK(pause_log_sink.WaitFor(10s * kTimeMultiplier));
+
+  // Committing the blocker resumes the waiter. The waiter can't re-acquire the in-memory locks held
+  // by the paused reader, so it is retried on the rpc threadpool until its deadline, and fails.
+  ASSERT_OK(blocker_conn.CommitTransaction());
+  ASSERT_NOK(waiter_future.get());
+
+  // Keep the locks held past the waiter's rpc deadline (statement timeout + extra client timeout),
+  // then let the reader finish.
+  SleepFor(MonoDelta::FromMilliseconds(FLAGS_pg_client_extra_timeout_ms) + 2s * kTimeMultiplier);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tablet_pause_apply_write_ops) = false;
+  ASSERT_OK(holder_future.get());
+  ASSERT_OK(holder_conn.CommitTransaction());
+  ASSERT_OK(waiter_conn.RollbackTransaction());
+
+  // Dropping the table shuts the tablet down, which waits for every pending operation. A waiter
+  // whose callback was never invoked keeps one pending forever.
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&setup_conn] {
+    ASSERT_OK(setup_conn.Execute("DROP TABLE foo"));
+  });
+  ASSERT_OK(WaitFor([&foo_peer] {
+    return foo_peer->state() == tablet::RaftGroupStatePB::SHUTDOWN;
+  }, 60s * kTimeMultiplier, "Tablet of the dropped table shut down"));
+  thread_holder.JoinAll();
 }
 
 TEST_F(PgWaitQueuesTest, YB_DISABLE_TEST_IN_TSAN(TestDelayedProbeAnalysis)) {
