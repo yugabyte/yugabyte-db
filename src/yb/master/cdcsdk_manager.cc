@@ -30,6 +30,7 @@
 #include "yb/master/sys_catalog.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/ts_manager.h"
+#include "yb/master/xcluster/xcluster_manager.h"
 
 #include "yb/util/flags/flag_tags.h"
 #include "yb/util/logging.h"
@@ -43,6 +44,9 @@ DEFINE_test_flag(bool, cdcsdk_skip_processing_dynamic_table_addition, false,
 DEFINE_test_flag(bool, cdcsdk_skip_processing_unqualified_tables, false,
     "Skip the bg task that finds and removes unprocessed unqualified tables from "
     "cdcsdk streams.");
+
+DEFINE_test_flag(bool, cdcsdk_skip_cdc_table_registry_refresh, false,
+    "Skip computing the CDC table poller registry, as a master leader that has not got to it yet.");
 
 DECLARE_bool(cdcsdk_enable_dynamic_table_addition_with_table_cleanup);
 
@@ -84,6 +88,15 @@ void CdcsdkManager::FillHeartbeatResponse(
     cdc_table_split_reports_.emplace(
         std::make_pair(*stream_id, report.tablet_id()), report.position());
   }
+}
+
+Result<cdc::CdcTablePollerRegistryPB> CdcsdkManager::GetCdcTableRegistry() const {
+  const auto leader_term = catalog_manager_.GetLeaderEpochInternal().leader_term;
+  std::lock_guard l(cdc_table_registry_mutex_);
+  SCHECK(
+      cdc_table_registry_leader_term_ && *cdc_table_registry_leader_term_ == leader_term, TryAgain,
+      "The CDC table poller registry has not been computed in leader term $0 yet", leader_term);
+  return cdc_table_registry_;
 }
 
 Result<std::optional<cdc::CdcTableStreamEntryPB>> CdcsdkManager::ComputeCdcTableStreamEntry(
@@ -311,17 +324,30 @@ Status CdcsdkManager::RefreshCdcTableRegistry(const LeaderEpoch& epoch) {
     registry.set_sys_catalog_poller_ts_uuid(sys_catalog_poller);
   }
 
-  std::lock_guard l(cdc_table_registry_mutex_);
-  cdc_table_registry_leader_term_ = epoch.leader_term;
-  registry.set_version(cdc_table_registry_.version());
-  if (registry.SerializeAsString() == cdc_table_registry_.SerializeAsString()) {
-    return Status::OK();
+  bool start_safe_time_service;
+  {
+    std::lock_guard l(cdc_table_registry_mutex_);
+    const bool first_in_leader_term = cdc_table_registry_leader_term_ != epoch.leader_term;
+    cdc_table_registry_leader_term_ = epoch.leader_term;
+
+    registry.set_version(cdc_table_registry_.version());
+    const bool changed = registry.SerializeAsString() != cdc_table_registry_.SerializeAsString();
+    if (changed) {
+      // An empty registry keeps version 0, which is what a tserver without pollers reports.
+      registry.set_version(
+          registry.streams_size() > 0 ? NextCdcTableRegistryVersion(epoch.leader_term) : 0);
+      LOG(INFO) << "New CDC table poller registry: " << registry.ShortDebugString();
+      cdc_table_registry_ = std::move(registry);
+    }
+    start_safe_time_service =
+        (changed || first_in_leader_term) && cdc_table_registry_.streams_size() > 0;
   }
-  // An empty registry keeps version 0, which is what a tserver without pollers reports.
-  registry.set_version(
-      registry.streams_size() > 0 ? NextCdcTableRegistryVersion(epoch.leader_term) : 0);
-  LOG(INFO) << "New CDC table poller registry: " << registry.ShortDebugString();
-  cdc_table_registry_ = std::move(registry);
+
+  if (start_safe_time_service) {
+    // The service computes the CDC safe time of the database from the safe times that the pollers
+    // write to its table. It idles while no tablets are polled, and when the leader changes.
+    catalog_manager_.GetXClusterManagerImpl()->CreateXClusterSafeTimeTableAndStartService();
+  }
   return Status::OK();
 }
 
@@ -333,7 +359,7 @@ uint64_t CdcsdkManager::NextCdcTableRegistryVersion(int64_t leader_term) {
 }
 
 void CdcsdkManager::RunBgTasks(const LeaderEpoch& epoch) {
-  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table && !FLAGS_TEST_cdcsdk_skip_cdc_table_registry_refresh) {
     WARN_NOT_OK(
         RefreshCdcTableRegistry(epoch), "Failed to refresh the CDC table poller registry");
   }

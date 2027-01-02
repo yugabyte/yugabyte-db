@@ -573,9 +573,15 @@ XClusterNamespaceToSafeTimeMap XClusterManager::GetXClusterNamespaceToSafeTimeMa
   return XClusterTargetManager::GetXClusterNamespaceToSafeTimeMap();
 }
 
-Status XClusterManager::SetXClusterNamespaceToSafeTimeMap(
-    const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& safe_time_map) {
-  return XClusterTargetManager::SetXClusterNamespaceToSafeTimeMap(leader_term, safe_time_map);
+XClusterNamespaceToSafeTimeMap XClusterManager::GetCdcNamespaceToSafeTimeMap() const {
+  return XClusterTargetManager::GetCdcNamespaceToSafeTimeMap();
+}
+
+Status XClusterManager::SetNamespaceToSafeTimeMaps(
+    const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& xcluster_safe_time_map,
+    const XClusterNamespaceToSafeTimeMap& cdc_safe_time_map) {
+  return XClusterTargetManager::SetNamespaceToSafeTimeMaps(
+      leader_term, xcluster_safe_time_map, cdc_safe_time_map);
 }
 
 Status XClusterManager::GetXClusterSafeTime(

@@ -24,6 +24,8 @@
 
 using std::string;
 
+DECLARE_bool(xcluster_safe_time_table_include_stream_id);
+
 namespace yb::xcluster {
 inline std::ostream& operator<<(std::ostream& os, const SafeTimeTablePK& object) {
   return os << object.ToString();
@@ -474,6 +476,35 @@ TEST_F(SafeTimeTablePKTest, Encoding) {
       group_id, tablet_id, normal_table_id, xrepl::StreamId::GenerateRandom()));
   EXPECT_NE(input1, other_stream);
   EXPECT_NE(input1.tablet_id_column_value(), other_stream.tablet_id_column_value());
+}
+
+// The streams of the CDC table, one per database, all poll the sys catalog tablet. Their keys must
+// differ even before xcluster_safe_time_table_include_stream_id is promoted.
+TEST_F(SafeTimeTablePKTest, CdcTableKeyHasStreamWithoutFlag) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_safe_time_table_include_stream_id) = false;
+  const TabletId tablet_id{"tablet_id"};
+  const auto stream_id1 = xrepl::StreamId::GenerateRandom();
+  const auto stream_id2 = xrepl::StreamId::GenerateRandom();
+
+  const auto cdc_table_key1 = ASSERT_RESULT(xcluster::SafeTimeTablePK::FromProducerTabletInfo(
+      xcluster::kCdcTableReplicationGroupId, tablet_id, /* producer_table_id= */ "", stream_id1));
+  const auto cdc_table_key2 = ASSERT_RESULT(xcluster::SafeTimeTablePK::FromProducerTabletInfo(
+      xcluster::kCdcTableReplicationGroupId, tablet_id, /* producer_table_id= */ "", stream_id2));
+  EXPECT_EQ(cdc_table_key1.stream_id(), stream_id1);
+  EXPECT_NE(cdc_table_key1, cdc_table_key2);
+  EXPECT_NE(cdc_table_key1.tablet_id_column_value(), cdc_table_key2.tablet_id_column_value());
+  EXPECT_EQ(
+      ASSERT_RESULT(xcluster::SafeTimeTablePK::FromSafeTimeTableRow(
+          cdc_table_key1.replication_group_id_column_value(),
+          cdc_table_key1.tablet_id_column_value())),
+      cdc_table_key1);
+
+  // The key of an xCluster replication group stays as it was.
+  const auto xcluster_key = ASSERT_RESULT(xcluster::SafeTimeTablePK::FromProducerTabletInfo(
+      xcluster::ReplicationGroupId("replication_group_id"), tablet_id, "producer_table_id",
+      stream_id1));
+  EXPECT_TRUE(xcluster_key.stream_id().IsNil());
+  EXPECT_EQ(xcluster_key.tablet_id_column_value(), tablet_id);
 }
 
 TEST_F(SafeTimeTablePKTest, BadEncoding) {
