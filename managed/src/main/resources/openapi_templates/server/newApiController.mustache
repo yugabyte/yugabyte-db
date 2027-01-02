@@ -18,6 +18,7 @@ import java.util.LinkedHashSet;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.exc.InvalidFormatException;
 import com.google.inject.Inject;
 import java.io.File;
 import play.libs.Files.TemporaryFile;
@@ -155,7 +156,13 @@ public class {{classname}}Controller extends {{#operations.operation}}{{#-first}
     JsonNode node{{paramName}} = request.body().asJson();
     {{{dataType}}} {{paramName}};
     if (node{{paramName}} != null) {
-      {{paramName}} = mapper.readValue(node{{paramName}}.toString(), {{#isContainer}}new TypeReference<{{{dataType}}}>(){}{{/isContainer}}{{^isContainer}}{{{dataType}}}.class{{/isContainer}});
+      {{! Yugabyte modification: a malformed date-time in the body is a 400, not a 500 }}
+      try {
+        {{paramName}} = mapper.readValue(node{{paramName}}.toString(), {{#isContainer}}new TypeReference<{{{dataType}}}>(){}{{/isContainer}}{{^isContainer}}{{{dataType}}}.class{{/isContainer}});
+      } catch (InvalidFormatException e) {
+        OpenAPIUtils.throwIfInvalidDateTime(e);
+        throw e;
+      }
       {{#useBeanValidation}}
       if (configuration.getBoolean("useInputBeanValidation")) {
         {{#isArray}}
