@@ -51,6 +51,10 @@ YbBitmapIndexScanState
 YbBitmapTablePath
 YbBitmapTableScan
 YbBitmapTableScanState
+YbBnlBatchEntry
+YbBnlSortClause
+YbBnlSortKey
+YbBnlSortedArrayState
 YbBound
 YbBucketTupleInfo
 YbBundleInfo

@@ -2416,7 +2416,7 @@ typedef void (*YbResetBatchFn_t) (struct YbBatchedNestLoopState *node,
 								  ExprContext *econtext);
 typedef void (*YbRegisterOuterMatchFn_t) (struct YbBatchedNestLoopState *node,
 										  ExprContext *econtext);
-typedef void (*YbAddTupleToOuterBatchFn_t) (struct YbBatchedNestLoopState *node,
+typedef bool (*YbAddTupleToOuterBatchFn_t) (struct YbBatchedNestLoopState *node,
 											TupleTableSlot *slot);
 
 typedef void (*YbFreeBatchFn_t) (struct YbBatchedNestLoopState *node);
@@ -2454,12 +2454,11 @@ typedef struct YbBatchedNestLoopState
 	Tuplesortstate *bnl_tuple_sort;
 	int64		bound;
 
-	/* State for tuplestore batch strategy */
-	Tuplestorestate *bnl_tupleStoreState;
-	List	   *bnl_batchMatchedInfo;
-	int			bnl_batchTupNo;
-	/* The batch's by-reference inner scan params; NULL for the hash strategy */
-	MemoryContext bnl_batchcxt;
+	/*
+	 * State for the sorted array batch strategy, used when hashing is not.
+	 * Private to nodeYbBatchedNestloop.c.
+	 */
+	struct YbBnlSortedArrayState *bnl_sarray;
 
 	/* State for hashing batch strategy */
 
