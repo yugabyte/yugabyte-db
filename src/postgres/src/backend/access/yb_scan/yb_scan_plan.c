@@ -30,6 +30,7 @@
 
 #include "access/yb_scan_plan.h"
 #include "catalog/pg_type.h"
+#include "utils/lsyscache.h"
 
 /* Return true if typid is one of the Object Identifier Types */
 static bool
@@ -120,6 +121,14 @@ YbIsIntegerInRange(Datum value, Oid value_typid, int min, int max)
 bool
 YbShouldRecheckEquality(Oid column_typid, Oid value_typid)
 {
+	/*
+	 * Treat a domain column as its base type: a domain over int2 is narrower
+	 * than int4 just as int2 is.  Without this, row IN would keep a tuple
+	 * whose value does not fit the column.
+	 */
+	column_typid = getBaseType(column_typid);
+	value_typid = getBaseType(value_typid);
+
 	switch (column_typid)
 	{
 		case INT2OID:
@@ -140,6 +149,10 @@ YbShouldRecheckEquality(Oid column_typid, Oid value_typid)
 bool
 YbIsValueOutOfRange(Oid col_typid, Oid val_typid, Datum val)
 {
+	/* Resolved for YbIsIntegerInRange below, not just for the callee. */
+	col_typid = getBaseType(col_typid);
+	val_typid = getBaseType(val_typid);
+
 	return (YbShouldRecheckEquality(col_typid, val_typid) &&
 			!YbIsIntegerInRange(val, val_typid,
 								col_typid == INT2OID ? SHRT_MIN : INT_MIN,
@@ -158,6 +171,10 @@ YbIsScanCompatible(Oid column_typid,
 				   bool is_value_scalar,
 				   Datum value)
 {
+	/* So that a domain takes its base type's case in the switch below. */
+	column_typid = getBaseType(column_typid);
+	value_typid = getBaseType(value_typid);
+
 	if (column_typid == value_typid)
 		return true;
 
