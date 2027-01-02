@@ -310,6 +310,10 @@ If you have [tablet limits](../../../../architecture/docdb-sharding/tablet-split
 
 ## Limitations
 
+{{< warning title="xCluster failover" >}}
+After a failover, do not rewind or clone the promoted database to a time before the failover. The promoted database starts a new timeline at the failover, so a rewind or clone to an earlier time is rejected and the operation fails.
+{{< /warning >}}
+
 - Cloning as of a time close to the limit of the history retention period may fail. For example, if you have a history retention period of 10 minutes and you create a clone as of 9 minutes ago, the clone operation may fail. Use a slightly larger history retention period than you think you need.
 - Cloning to a point in time during which a DDL was running may fail. See issue {{<issue 28814>}}.
 - Cloning is not supported for databases with [vector indexes](../../../../additional-features/pg-extensions/extension-pgvector/#vector-indexing).

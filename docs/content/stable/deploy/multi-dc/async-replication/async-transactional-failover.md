@@ -19,6 +19,8 @@ Unplanned failover is the process of promoting the Standby universe and switchin
 {{< warning title="Warning" >}}
 Failover has a non-zero RPO, meaning it can result in the loss of committed data.
 
+After a failover, do not rewind or clone the promoted database to a time before the failover. The promoted database starts a new timeline at the failover, so a rewind or clone to an earlier time is rejected and the operation fails.
+
 Failover should only be performed when you are certain the Primary universe will not recover soon, and the data loss is acceptable.
 {{< /warning >}}
 

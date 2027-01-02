@@ -101,6 +101,10 @@ See issue {{<issue 12940>}} for details.
 
 ## Limitations
 
+{{< warning title="xCluster failover" >}}
+After a failover, do not rewind or clone the promoted database to a time before the failover. The promoted database starts a new timeline at the failover, so a rewind or clone to an earlier time is rejected and the operation fails.
+{{< /warning >}}
+
 Rewind has several limitations, primarily related to interactions with other YugabyteDB features. Most of these limitations will be addressed in upcoming releases; refer to each limitation's corresponding tracking issue for details.
 
 ### CDC
