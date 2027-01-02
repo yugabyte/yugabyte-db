@@ -123,6 +123,11 @@ def is_local_nvme_shape(shape):
     return bool(shape) and ("DenseIO" in shape or "HPC" in shape)
 
 
+def get_data_volume_letter(index):
+    """The device letter of the data volume at index. The boot volume is a, so they start at b."""
+    return chr(ord("b") + index)
+
+
 OCI_TENANCY_ID_ENV = "OCI_TENANCY_ID"
 OCI_USER_ID_ENV = "OCI_USER_ID"
 OCI_FINGERPRINT_ENV = "OCI_FINGERPRINT"
@@ -159,6 +164,10 @@ OCI_WORK_REQUEST_TERMINAL_STATES = ("SUCCEEDED", "FAILED", "CANCELED")
 NODE_TAG_KEYS = ("universe-uuid", "node-uuid")
 # VPUs/GB OCI gives a boot volume when none is set, as on a replacement.
 OCI_DEFAULT_BOOT_VOLUME_VPUS_PER_GB = 10
+
+# A volume attached with this path gets the SCSI LUN matching its letter: a, the boot volume, is
+# LUN 1 and b is LUN 2. YNP's oci_disk_utils.sh.j2 finds the disk for sdb, sdc, ... by that LUN.
+OCI_DEVICE_PATH_FORMAT = "/dev/oracleoci/oraclevd{}"
 
 AARCH64_ARCHITECTURES = ("aarch64", "arm64")
 
@@ -793,6 +802,10 @@ class OciCloudAdmin:
 
             if num_volumes and num_volumes > 0 and not is_local_nvme_shape(shape):
                 volume_tags = dict(freeform_tags) if freeform_tags else {}
+                # The image decides this. OCI doesn't allow setting it at launch.
+                supports_device_paths = bool(
+                    instance.launch_options and
+                    instance.launch_options.is_consistent_volume_naming_enabled)
                 for i in range(num_volumes):
                     volume = self.create_volume(
                         availability_domain=availability_domain,
@@ -802,7 +815,10 @@ class OciCloudAdmin:
                         tags=volume_tags
                     )
                     created_volume_ids.append(volume.id)
-                    self.attach_volume(instance.id, volume.id)
+                    device_path = None
+                    if supports_device_paths:
+                        device_path = OCI_DEVICE_PATH_FORMAT.format(get_data_volume_letter(i))
+                    self.attach_volume(instance.id, volume.id, device_path=device_path)
 
             host_info = self._wait_for_instance_network(instance.id, instance_name, region)
             return host_info
