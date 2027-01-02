@@ -84,6 +84,7 @@
 #include "sources/server.h"
 
 /* client */
+#include "sources/yb_tcp_settings.h"
 #include "sources/client.h"
 
 #ifdef LDAP_FOUND

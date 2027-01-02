@@ -143,6 +143,13 @@ struct od_client {
 	int yb_client_cert_der_len;
 
 	/*
+	 * YB: Values set on the client's socket, in the units of the Postgres
+	 * settings.
+	 */
+	int yb_tcp_settings[YB_TCP_SETTING_COUNT];
+	bool yb_tcp_keepalive_enabled;
+
+	/*
 	 * YB: Set once the client was sent the reason its login failed, by
 	 * yb_check_startup_packet_size() or by forwarding the error from Postgres in
 	 * auth backend mode, so that no further error is sent for the same login.
@@ -222,6 +229,8 @@ static inline void od_client_init(od_client_t *client)
 	client->yb_ycm_client_port[0] = '\0';
 	client->yb_ycm_server_addr[0] = '\0';
 	client->yb_ycm_server_port[0] = '\0';
+	memset(client->yb_tcp_settings, 0, sizeof(client->yb_tcp_settings));
+	client->yb_tcp_keepalive_enabled = false;
 }
 
 static inline od_client_t *od_client_allocate(void)

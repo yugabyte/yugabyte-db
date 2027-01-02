@@ -2959,14 +2959,9 @@ BeginReportingGUCOptions(void)
 	{
 		struct config_generic *conf = hentry->gucvar;
 
-		/*
-		 * YB: Connection Manager enforces idle_session_timeout on the logical
-		 * client, so tell it the value at login whatever its source. A default
-		 * of the role, database or server goes with no source flag.
-		 */
 		if (yb_should_report_guc(conf) ||
 			(YbIsClientYsqlConnMgr() &&
-			 strcmp(conf->name, "idle_session_timeout") == 0))
+			 (conf->flags & GUC_YB_CONN_MGR_REPORT_AT_LOGIN)))
 		{
 			ReportGUCOption(conf);
 

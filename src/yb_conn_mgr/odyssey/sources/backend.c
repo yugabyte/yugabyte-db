@@ -1163,6 +1163,10 @@ static inline int od_backend_startup(od_server_t *server,
 				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 				}
 
+				yb_client_apply_tcp_setting(
+					instance, client->yb_external_client,
+					name, value);
+
 				/*
 				 * A startup value, or with no flags a default of the
 				 * role, database or server.
@@ -1789,6 +1793,12 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 				yb_client_set_idle_session_timeout(client,
 								   value);
 		}
+
+		/* After a RESET or rollback, value is the one restored. */
+		if (flags & (YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION |
+			     YB_PARAM_STATUS_SESSION_VAL_RESET))
+			yb_client_apply_tcp_setting(instance, client, name,
+						    value);
 	}
 
 	return 0;

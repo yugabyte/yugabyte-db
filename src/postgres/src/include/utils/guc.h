@@ -258,6 +258,9 @@ typedef enum
 													 * builds no extra; needed
 													 * if the check depends on
 													 * the backend's state */
+#define GUC_YB_CONN_MGR_REPORT_AT_LOGIN	0x00080000	/* YB: report to Connection
+													 * Manager at login
+													 * whatever the source */
 
 
 /* GUC vars that are actually defined in guc_tables.c, rather than elsewhere */

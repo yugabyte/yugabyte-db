@@ -878,6 +878,9 @@ int yb_auth_frontend_passthrough(od_client_t *client, od_server_t *server)
 				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
 				}
 
+				yb_client_apply_tcp_setting(instance, client,
+							    name, value);
+
 				/*
 				 * A startup value, or with no flags a default of the
 				 * role, database or server.
