@@ -21,6 +21,8 @@ struct od_instance {
 	char *orig_argv_ptr;
 	int64_t shutdown_worker_id;
 	struct ConnectionStats *yb_stats;
+	/* YB: The result of yb_host_server_password(), fixed after startup */
+	char *yb_server_password;
 };
 
 void od_instance_init(od_instance_t *);

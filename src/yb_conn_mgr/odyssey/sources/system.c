@@ -723,8 +723,9 @@ void od_system_config_reload(od_system_t *system)
 		return;
 	}
 
-	/* YB: Set tserver key auth method on all rules on config reload */
-	yb_read_conf_from_env_var(&rules, &config, &instance->logger);
+	/* YB: Set the server password on all rules on config reload */
+	yb_read_conf_from_env_var(&rules, &config, &instance->logger,
+				  instance->yb_server_password);
 
 	od_config_reload(&instance->config, &config);
 	/* YB: Update log_debug variable in logger as well */
