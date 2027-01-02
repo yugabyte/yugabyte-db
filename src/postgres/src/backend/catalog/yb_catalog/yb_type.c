@@ -67,6 +67,7 @@
 #include "catalog/pg_enum.h"
 #include "catalog/pg_type.h"
 #include "catalog/yb_type.h"
+#include "common/string.h"
 #include "fmgr.h"
 #include "mb/pg_wchar.h"
 #include "parser/parse_type.h"
@@ -378,6 +379,23 @@ YbBPCharToDatum(const char *data, int64 bytes, const YbcPgTypeAttrs *type_attrs)
 	{
 		ereport(ERROR, (errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
 						errmsg("invalid data size")));
+	}
+
+	/*
+	 * Values are stored without trailing spaces, so pad them here.  An ASCII
+	 * value has one byte per character in every server encoding, so skip
+	 * bpcharin, which counts characters one by one.
+	 */
+	const int64 max_chars = (int64) type_attrs->typmod - VARHDRSZ;
+
+	if (bytes <= max_chars && pg_is_ascii(data))
+	{
+		BpChar	   *result = (BpChar *) palloc(max_chars + VARHDRSZ);
+
+		SET_VARSIZE(result, max_chars + VARHDRSZ);
+		memcpy(VARDATA(result), data, bytes);
+		memset(VARDATA(result) + bytes, ' ', max_chars - bytes);
+		return PointerGetDatum(result);
 	}
 
 	LOCAL_FCINFO(fcinfo, 3);
