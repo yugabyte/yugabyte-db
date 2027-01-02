@@ -4,10 +4,12 @@ project(odyssey C)
 
 # YB: The interface between the pooler and whoever builds it.
 #
-# With none of these set, as when this directory is the top-level project, the
-# pooler is built standalone against the PostgreSQL of YB_OD_PG_CONFIG. A project
-# that embeds this directory sets them before its add_subdirectory(), see
-# yb_setup_odyssey() in yugabyte-db's cmake_modules/YugabyteFunctions.cmake.
+# Only YB_OD_PG_TLS_BACKEND_SOURCE and what that file needs to compile have to be
+# set. With the defaults for the rest, as when this directory is the top-level
+# project, the pooler is built standalone against the PostgreSQL of YB_OD_PG_CONFIG;
+# scripts/build-standalone.sh does that. A project that embeds this directory sets
+# them before its add_subdirectory(), see yb_setup_odyssey() in yugabyte-db's
+# cmake_modules/YugabyteFunctions.cmake.
 #
 # The headers shared with PostgreSQL and the tserver always come from the sibling
 # directory ../protocol, which therefore has to be there in a standalone build too.
@@ -31,11 +33,13 @@ project(odyssey C)
 #   YB_OD_PLATFORM_LIBRARIES   libraries these sources need
 #
 # PostgreSQL's TLS backend, which builds the client-facing SSL_CTX. Required. It
-# takes a be-secure-openssl.c that supports YB_CONN_MGR, which only YugabyteDB's
-# has. The be-secure-common.c in the same directory is compiled too, with the same
+# takes a be-secure-openssl.c that supports YB_CONN_MGR: YugabyteDB's, or a stock
+# one with the patch in ../core-api, which build-standalone.sh --pg-source applies.
+# The be-secure-common.c in the same directory is compiled too, with the same
 # settings.
 #   YB_OD_PG_TLS_BACKEND_SOURCE        path of be-secure-openssl.c
-#   YB_OD_PG_TLS_BACKEND_DEFINITIONS   compile definitions, for these files only
+#   YB_OD_PG_TLS_BACKEND_DEFINITIONS   compile definitions, for these files only.
+#                                      Has to include YB_CONN_MGR=1.
 #   YB_OD_PG_TLS_BACKEND_COMPILE_FLAGS compiler flags (a string), likewise
 #   YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS  include directories, likewise
 #
@@ -65,7 +69,7 @@ project(odyssey C)
 #   YB_OD_TEST_DEPENDENCIES       targets to build before the test binary
 
 if("${YB_OD_PG_TLS_BACKEND_SOURCE}" STREQUAL "")
-    message(FATAL_ERROR "YB_OD_PG_TLS_BACKEND_SOURCE is not set, the pooler needs the be-secure-openssl.c of yugabyte-db's PostgreSQL")
+    message(FATAL_ERROR "YB_OD_PG_TLS_BACKEND_SOURCE is not set, the pooler needs a be-secure-openssl.c that supports YB_CONN_MGR. scripts/build-standalone.sh --pg-source makes one from a stock PostgreSQL source tree.")
 endif()
 
 # YB: Compiler flags of the pooler, machinarium and kiwi, whoever builds them.

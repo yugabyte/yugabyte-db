@@ -14,9 +14,8 @@
 
 # Checks that a standalone build of the pooler refuses to start when it has to:
 # - default: built with the default yb_host_platform.c, which provides no server password.
-# - test-host-platform: built with yb_test_host_platform.c, and without Postgres' TLS backend. TLS
-#   settings that it cannot honour. The password is checked first, so a default build does not get
-#   this far.
+# - test-host-platform: built with yb_test_host_platform.c. A TLS setting that Postgres' TLS code
+#   rejects. The password is checked first, so a default build does not get this far.
 
 set -euo pipefail
 
@@ -72,18 +71,7 @@ if [[ $build_kind == "default" ]]; then
   exit
 fi
 
-for option in \
-    tls_protocols \
-    yb_tls_max_protocol_version \
-    yb_tls_cipher_list \
-    yb_tls_ecdh_curve \
-    yb_tls_dh_params_file \
-    yb_tls_crl_file \
-    yb_tls_crl_dir \
-    yb_tls_passphrase_command; do
-  expect_refusal "listen option \"$option\" is not supported" "tls \"require\" $option \"x\""
-done
-
-# An empty option counts as unset, so this gets as far as loading the certificate.
-expect_refusal "could not create SSL context: SSL_CTX_use_certificate_chain_file()" \
-  'tls "require" yb_tls_crl_file "" tls_cert_file "/nonexistent/server.crt"'
+# The part after "could not create SSL context" comes from be_tls_init().
+expect_refusal \
+  'could not create SSL context: could not load server certificate file "/nonexistent/server.crt"' \
+  'tls "require" tls_cert_file "/nonexistent/server.crt"'

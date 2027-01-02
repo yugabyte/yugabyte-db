@@ -9,9 +9,11 @@ provide. YugabyteDB, which runs it as YSQL Connection Manager, is the one existi
   parameters.
 - `protocol/ysql_conn_mgr_stats.h`: names of some environment variables, and the layout of the
   shared memory segment through which the pooler publishes connection statistics.
+- `core-api/`: the changes to PostgreSQL core that the pooler needs, as patches against stock
+  PostgreSQL.
 
-The CMake files under `odyssey/` work only as part of the YugabyteDB build: they call one of its
-macros and compile a source file from `src/postgres`.
+The CMake files under `odyssey/` build the pooler as part of YugabyteDB, or on its own against an
+installed PostgreSQL with `odyssey/scripts/build-standalone.sh`.
 
 ## What the host must provide
 
