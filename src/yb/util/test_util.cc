@@ -149,7 +149,9 @@ void YBTest::SetUp() {
   InitGoogleLoggingSafeBasic("yb_test");
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tracing) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_memory_limit_hard_bytes) = 8 * 1024 * 1024 * 1024L;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_never_fsync) = true;
+  // PgWrapper skips fsync in initdb and postgres only when never_fsync is set explicitly. gflags
+  // counts a direct write as a setting only if it differs from the default, which is true on macOS.
+  CHECK_OK(SET_FLAG(never_fsync, true));
 
   for (const char* env_var_name : {
       "ASAN_OPTIONS",
