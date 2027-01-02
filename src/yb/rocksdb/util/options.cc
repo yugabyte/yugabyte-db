@@ -194,6 +194,7 @@ ColumnFamilyOptions::ColumnFamilyOptions(const Options& options)
           options.rate_limit_delay_max_milliseconds),
       arena_block_size(options.arena_block_size),
       disable_auto_compactions(options.disable_auto_compactions),
+      target_path_id(options.target_path_id),
       purge_redundant_kvs_while_flush(options.purge_redundant_kvs_while_flush),
       compaction_style(options.compaction_style),
       compaction_pri(options.compaction_pri),

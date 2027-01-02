@@ -1036,6 +1036,25 @@ TEST_F(TierMigrationTest, ReconcilePassConvergesReopenedTablet) {
   ASSERT_EQ(ASSERT_RESULT(tablet()->GetTierInfo()).current_tier, "hdd");
 }
 
+// The regular DB opens with the target from the superblock, so the first flush after a restart
+// lands on the target disk instead of on home for the reconciler to move.
+TEST_F(TierMigrationTest, ReopenedTabletFlushesToTarget) {
+  ASSERT_OK(tablet()->SetTierMigrationTarget("hdd", kTargetPathId));
+  WriteFileWithKey(1);
+
+  tablet()->StartShutdown(DisableFlushOnShutdown::kFalse, AbortOps::kFalse);
+  tablet()->CompleteShutdown();
+  // The writer holds a ref to the old tablet; drop it so the reopen fully replaces the tablet.
+  writer_.reset();
+  ASSERT_NO_FATALS(TabletReOpen());
+  writer_ = std::make_unique<LocalTabletWriter>(tablet());
+
+  WriteFileWithKey(2);
+  const auto info = ASSERT_RESULT(tablet()->GetTierInfo());
+  ASSERT_EQ(SstCountOnPath(info, kTargetPathId), 2u);
+  ASSERT_EQ(SstCountOnPath(info, kHomePathId), 0u);
+}
+
 // A split child inherits its parent's SSTs by hard link, on whatever disk they were on. Its
 // post-split compaction only compacts the files numbered below the bound the split recorded, and
 // a move gives its copy a fresh, higher number, so a parent file moved before that compaction runs
