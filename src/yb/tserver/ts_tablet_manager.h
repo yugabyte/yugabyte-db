@@ -159,6 +159,12 @@ struct AdminCompactionOptions {
         vector_index_only(vector_index_only_) {}
 };
 
+// See DeleteTabletRequestPB.master_last_known_current_term.
+struct MasterKnownConsensusState {
+  int64_t current_term;
+  std::optional<int64_t> committed_config_op_index;
+};
+
 // Keeps track of the tablets hosted on the tablet server side.
 //
 // TODO: will also be responsible for keeping the local metadata about
@@ -260,12 +266,15 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   // returned.
   // If `hide_only` is true, then just hide tablet instead of deleting it.
   // If `keep_data` is true, then on disk data is not deleted.
+  // If 'master_known_cstate' is specified and a pending Raft config op may still add the replica,
+  // 'error_code' is set to REPLICA_IN_PENDING_RAFT_CONFIG, see DeleteTabletRequestPB.
   // If `resp` is non-null, it is populated with metadata about the deleted
   // tablet (directories involved in the delete)
   Status DeleteTablet(
       const TabletId& tablet_id, tablet::TabletDataState delete_type,
       tablet::ShouldAbortActiveTransactions should_abort_active_txns,
-      const std::optional<int64_t>& cas_config_opid_index_less_or_equal, bool hide_only,
+      const std::optional<int64_t>& cas_config_opid_index_less_or_equal,
+      const std::optional<MasterKnownConsensusState>& master_known_cstate, bool hide_only,
       bool keep_data, std::optional<TabletServerErrorPB::Code>* error_code,
       std::optional<TransactionId>&& exclude_aborting_txn_id = std::nullopt,
       DeleteTabletResponsePB* resp = nullptr);
@@ -318,8 +327,9 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   // MarkTabletReportAcknowledged() to clear the incremental state. Otherwise, the
   // next tablet report will continue to include the same tablets until one
   // is acknowleged.
-  // 'include_bootstrap' flag indicates whether to include bootstrapped tablets that have not
-  // changed.  Normal reports include bootstrap information on every HB, but full reports do not.
+  // 'include_bootstrap' flag indicates whether to include bootstrapped tablets and
+  // replicas_in_pending_config_ that have not changed.  Normal reports include them on every
+  // heartbeat, but full reports do not.
   //
   // This is thread-safe to call along with tablet modification, but not safe
   // to call from multiple threads at the same time.
@@ -881,7 +891,8 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
       TabletId, std::shared_ptr<tablet::TabletPeer>, StringHash, std::equal_to<void>>;
 
   // Lock protecting tablet_map_, dirty_tablets_, state_, tablets_blocked_from_lb_,
-  // tablets_being_remote_bootstrapped_, remote_bootstrap_clients_ and snapshot_transfer_clients_.
+  // tablets_being_remote_bootstrapped_, replicas_in_pending_config_, remote_bootstrap_clients_ and
+  // snapshot_transfer_clients_.
   mutable RWMutex mutex_;
 
   // Map from tablet ID to tablet
@@ -917,6 +928,11 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   typedef std::set<TabletId> TabletIdSet;
 
   TabletIdSet tablets_being_remote_bootstrapped_ GUARDED_BY(mutex_);
+
+  // Replicas to report with every heartbeat until their pending Raft config op id is cleared. If
+  // the op is aborted, the new leader doesn't send updates to the replica that the op was adding.
+  // So nothing else would make the master decide again whether to delete it.
+  DirtyMap replicas_in_pending_config_ GUARDED_BY(mutex_);
 
   TabletIdSet tablets_blocked_from_lb_ GUARDED_BY(mutex_);
 

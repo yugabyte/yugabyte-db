@@ -32,10 +32,12 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 
 #include "yb/common/common_types.pb.h"
 #include "yb/common/common_consensus_util.h"
+#include "yb/common/opid.h"
 
 #include "yb/consensus/consensus_fwd.h"
 #include "yb/consensus/metadata.pb.h"
@@ -112,6 +114,14 @@ Status VerifyRaftConfig(const RaftConfigPB& config, RaftConfigState type);
 // Superset of checks performed by VerifyRaftConfig. Also ensures that the
 // leader is a configuration voter, if it is set, and that a valid term is set.
 Status VerifyConsensusState(const ConsensusStatePB& cstate, RaftConfigState type);
+
+// Returns whether a Raft config op that a replica has as pending may really be pending, based on
+// the last known current term and committed Raft config op index of the tablet. The replica can't
+// tell that itself, because it doesn't get updates from the leader after it is removed.
+// Returns false for an op of an older term, although a new leader can still commit it.
+bool MayConfigOpBePending(
+    const OpId& config_op_id, int64_t last_known_current_term,
+    std::optional<int64_t> last_known_committed_config_op_index);
 
 }  // namespace consensus
 }  // namespace yb

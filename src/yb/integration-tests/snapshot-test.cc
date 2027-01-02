@@ -1032,7 +1032,7 @@ TEST_F(SnapshotTest, MissingFollowerTabletIsRetryable) {
   std::optional<tserver::TabletServerErrorPB::Code> error;
   ASSERT_OK(follower->server()->tablet_manager()->DeleteTablet(
       tablet_id, tablet::TABLET_DATA_DELETED, tablet::ShouldAbortActiveTransactions::kFalse,
-      std::nullopt, false, false, &error));
+      std::nullopt, std::nullopt, false, false, &error));
   // Verify the follower's actual wire response, rather than simulating a transport failure.
   tserver::TabletServerAdminServiceProxy proxy(
       &client_->proxy_cache(), HostPort::FromBoundEndpoint(follower->bound_rpc_addr()));

@@ -2117,6 +2117,16 @@ void TabletServiceAdminImpl::DeleteTablet(const DeleteTabletRequestPB* req,
   if (req->has_cas_config_opid_index_less_or_equal()) {
     cas_config_opid_index_less_or_equal = req->cas_config_opid_index_less_or_equal();
   }
+  std::optional<MasterKnownConsensusState> master_known_cstate;
+  if (req->has_master_last_known_current_term()) {
+    master_known_cstate.emplace(MasterKnownConsensusState{
+        .current_term = req->master_last_known_current_term(),
+        .committed_config_op_index =
+            req->has_master_last_known_committed_config_op_index()
+                ? std::optional(req->master_last_known_committed_config_op_index())
+                : std::nullopt,
+    });
+  }
   std::optional<TabletServerErrorPB::Code> error_code;
   std::optional<TransactionId> txn_id;
   if (req->has_transaction_id()) {
@@ -2125,8 +2135,8 @@ void TabletServiceAdminImpl::DeleteTablet(const DeleteTabletRequestPB* req,
   Status s = server_->tablet_manager()->DeleteTablet(
       req->tablet_id(), delete_type,
       tablet::ShouldAbortActiveTransactions(req->should_abort_active_txns()),
-      cas_config_opid_index_less_or_equal, req->hide_only(), req->keep_data(), &error_code,
-      std::move(txn_id), resp);
+      cas_config_opid_index_less_or_equal, master_known_cstate, req->hide_only(),
+      req->keep_data(), &error_code, std::move(txn_id), resp);
   if (PREDICT_FALSE(!s.ok())) {
     HandleErrorResponse(resp, &context, s, error_code);
     return;

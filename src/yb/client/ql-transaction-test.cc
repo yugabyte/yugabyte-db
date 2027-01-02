@@ -2229,7 +2229,8 @@ TEST_F(QLTransactionTest, YB_DEBUG_ONLY_TEST(StatusTabletDeletedDuringApplyingRe
     delete_status = status_tablet_manager->DeleteTablet(
         paused_coordinator_tablet, tablet::TABLET_DATA_TOMBSTONED,
         tablet::ShouldAbortActiveTransactions::kFalse,
-        /* cas_config_opid_index_less_or_equal= */ std::nullopt, /* hide_only= */ false,
+        /* cas_config_opid_index_less_or_equal= */ std::nullopt,
+        /* master_known_cstate= */ std::nullopt, /* hide_only= */ false,
         /* keep_data= */ true, &error_code);
     delete_returned.store(true);
   });
