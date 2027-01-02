@@ -654,4 +654,31 @@ TEST_F(CdcMajorUpgradeTest, ImplicitSlotStreamsAfterPrepare) {
       ExpectedRows(32, 32, WithNewCol::kTrue)));
 }
 
+TEST_F(CdcMajorUpgradeTest, ImplicitSlotStreamsAfterRollback) {
+  constexpr auto kSlot = "implicit_slot";
+  ASSERT_OK(StartClusterInOldVersion());
+  ASSERT_OK(PrepareTableWithData());
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    // pgoutput doesn't support YB's default replica identity, CHANGE.
+    ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", kTableName));
+    ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR TABLE $1", kPubName, kTableName));
+  }
+  ASSERT_RESULT(CreateReplicationSlotWithExportSnapshot(kSlot));
+  ASSERT_TRUE(ASSERT_RESULT(GetSlotStream(kSlot)).second);
+  ASSERT_OK(InsertRows(11, 20));
+  ASSERT_OK(CheckNoRowsLost(
+      ASSERT_RESULT(StreamRows(kSlot, 20, IgnoreReadTime::kFalse)),
+      ExpectedRows(11, 20, WithNewCol::kFalse)));
+
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes, /*auto_finalize=*/false));
+  ASSERT_OK(InsertRows(21, 25));
+  ASSERT_OK(RollbackClusterToOldVersion());
+
+  ASSERT_OK(InsertRows(26, 30));
+  ASSERT_OK(CheckNoRowsLost(
+      ASSERT_RESULT(StreamRows(kSlot, 30, IgnoreReadTime::kFalse)),
+      ExpectedRows(21, 30, WithNewCol::kFalse)));
+}
+
 }  // namespace yb

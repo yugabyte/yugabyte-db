@@ -321,7 +321,6 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     table_list.emplace(pg_class_table_id_);
     table_list.emplace(pg_publication_rel_table_id_);
     table_list.emplace(pg_replication_origin_table_id_);
-    table_list.emplace(pg_publication_table_id_);
     if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
       pg_attribute_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgAttributeTableOid);
       table_list.emplace(pg_attribute_table_id_);
@@ -330,13 +329,14 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
       pg_publication_rel_prpubid_index_table_id_ =
           GetPgsqlTableId(pg_database_oid_, kPgPublicationRelPrpubidIndexOid);
       table_list.emplace(pg_publication_rel_prpubid_index_table_id_);
+      table_list.emplace(pg_publication_table_id_);
     }
     VLOG_WITH_PREFIX(1) << "Successfully added the catalog tables pg_class"
                         << (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
-                                ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index"
+                                ? ", pg_attribute, pg_namespace, pg_publication_rel_prpubid_index, "
+                                  "pg_publication"
                                 : "")
-                        << ", pg_publication_rel, pg_replication_origin and pg_publication to the "
-                           "polling list.";
+                        << ", pg_publication_rel and pg_replication_origin to the polling list.";
   }
 
   if (FLAGS_enable_table_rewrite_for_cdcsdk_table) {
