@@ -1,0 +1,39 @@
+--
+-- Primary key tracking when relations are built by the catalog preload path
+--
+-- A column under a primary key cannot lose its NOT NULL, with or without
+-- yb_test_preload_catalog_tables.
+-- Deferrable primary key
+CREATE TEMP TABLE tdef (a int PRIMARY KEY DEFERRABLE, b int);
+ALTER TABLE tdef ALTER COLUMN a DROP NOT NULL;
+ERROR:  column "a" is in a primary key
+SET yb_test_preload_catalog_tables = on;
+ALTER TABLE tdef ALTER COLUMN a DROP NOT NULL;
+ERROR:  column "a" is in a primary key
+RESET yb_test_preload_catalog_tables;
+INSERT INTO tdef VALUES (NULL, 1);
+ERROR:  null value in column "a" of relation "tdef" violates not-null constraint
+DETAIL:  Failing row contains (null, 1).
+-- Invalid primary key on a partitioned table
+CREATE TABLE pp (a int NOT NULL) PARTITION BY RANGE (a);
+CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (10);
+ALTER TABLE ONLY pp ADD PRIMARY KEY (a);
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+SELECT indisvalid FROM pg_index WHERE indrelid = 'pp'::regclass;
+ indisvalid 
+------------
+ f
+(1 row)
+
+ALTER TABLE pp ALTER COLUMN a DROP NOT NULL;
+ERROR:  column "a" is in a primary key
+SET yb_test_preload_catalog_tables = on;
+ALTER TABLE pp ALTER COLUMN a DROP NOT NULL;
+ERROR:  column "a" is in a primary key
+RESET yb_test_preload_catalog_tables;
+DROP TABLE pp;
