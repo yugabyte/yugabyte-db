@@ -550,9 +550,12 @@ TEST_P(PgIndexBackfillTest, WaitForSplitsToComplete) {
   // Flush the data to generate SST files that can be split.
   const std::string table_id = ASSERT_RESULT(GetTableIdByTableName(
       client.get(), kDatabaseName, kTableName));
-  // A replica whose apply lands in the regular DB after the admin flush switched its memtable
-  // defers the intents flush by intents_flush_max_delay_ms (2s), then forces a regular DB flush.
-  // The rest is headroom for that flush, which has stalled for an unexplained ~3s on that replica.
+  // The split key comes from regular DB SST files, so the rows must be applied before the flush.
+  ASSERT_OK(cluster_->WaitForAllIntentsApplied(30s * kTimeMultiplier));
+  // A lagging follower can pass the wait above before it receives the rows.  If its apply lands in
+  // the regular DB after the admin flush switched its memtable, it defers the intents flush by
+  // intents_flush_max_delay_ms (2s), then forces a regular DB flush.  The rest is headroom for that
+  // flush, which has stalled for an unexplained ~3s on such a replica.
   ASSERT_OK(client->FlushTables({table_id}, 10s * kTimeMultiplier));
 
   // Create a split that will not complete until we set the test flag to true.
@@ -3546,6 +3549,8 @@ TEST_P(PgIndexBackfillBlockDoBackfill, DuplicatesFoundAfterIndexTabletSplit) {
         kTableName, 10 * kNumRows + 1, 11 * kNumRows));
     const auto index_id = ASSERT_RESULT(GetTableIdByTableName(
         client.get(), kDatabaseName, kIndexName));
+    // The split key comes from regular DB SST files, so the rows must be applied before the flush.
+    ASSERT_OK(cluster_->WaitForAllIntentsApplied(30s * kTimeMultiplier));
     ASSERT_OK(client->FlushTables({index_id}, 30s * kTimeMultiplier));
 
     const auto index_tablet = ASSERT_RESULT(GetSingleTabletId(kIndexName));
