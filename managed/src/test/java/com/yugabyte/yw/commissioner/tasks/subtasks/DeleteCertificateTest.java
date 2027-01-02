@@ -1,6 +1,7 @@
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
 import static com.yugabyte.yw.common.TestHelper.createTempFile;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import com.yugabyte.yw.commissioner.AbstractTaskBase;
@@ -15,9 +16,13 @@ import com.yugabyte.yw.models.Universe;
 import java.io.File;
 import java.io.IOException;
 import java.security.NoSuchAlgorithmException;
+import java.util.Date;
+import java.util.UUID;
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
@@ -27,7 +32,9 @@ public class DeleteCertificateTest extends FakeDBApplication {
   private Customer defaultCustomer;
   private CertificateInfo usedCertificateInfo, unusedCertificateInfo;
   private Universe universe;
-  private File certFolder;
+  private File usedCertFolder, unusedCertFolder;
+
+  @Rule public TemporaryFolder tempFolder = new TemporaryFolder();
 
   @Mock private BaseTaskDependencies baseTaskDependencies;
   @Mock private RuntimeConfigFactory runtimeConfigFactory;
@@ -37,22 +44,32 @@ public class DeleteCertificateTest extends FakeDBApplication {
 
   @Before
   public void setUp() throws IOException, NoSuchAlgorithmException {
-    String certificate = createTempFile("delete_certificate_test", "ca.crt", "test data");
-
-    certFolder = new File(certificate).getParentFile();
     defaultCustomer = ModelFactory.testCustomer();
-    usedCertificateInfo =
-        ModelFactory.createCertificateInfo(
-            defaultCustomer.getUuid(), certificate, CertConfigType.SelfSigned);
+    usedCertificateInfo = createCertificateInfo("used");
+    usedCertFolder = new File(usedCertificateInfo.getCertificate()).getParentFile();
     universe = ModelFactory.createUniverse(defaultCustomer.getId(), usedCertificateInfo.getUuid());
 
-    unusedCertificateInfo =
-        ModelFactory.createCertificateInfo(
-            defaultCustomer.getUuid(), certificate, CertConfigType.SelfSigned);
+    unusedCertificateInfo = createCertificateInfo("unused");
+    unusedCertFolder = new File(unusedCertificateInfo.getCertificate()).getParentFile();
 
     params = new DeleteCertificate.Params();
     params.customerUUID = defaultCustomer.getUuid();
     task = AbstractTaskBase.createTask(DeleteCertificate.class);
+  }
+
+  private CertificateInfo createCertificateInfo(String label)
+      throws IOException, NoSuchAlgorithmException {
+    UUID certUuid = UUID.randomUUID();
+    File certFolder = tempFolder.newFolder(certUuid.toString());
+    return CertificateInfo.create(
+        certUuid,
+        defaultCustomer.getUuid(),
+        label,
+        new Date(),
+        new Date(),
+        "",
+        createTempFile(certFolder.getPath(), "ca.crt", "test data"),
+        CertConfigType.SelfSigned);
   }
 
   @After
@@ -68,7 +85,7 @@ public class DeleteCertificateTest extends FakeDBApplication {
     params.certUUID = usedCertificateInfo.getUuid();
     task.initialize(params);
     task.run();
-    assertTrue(certFolder.exists());
+    assertTrue(usedCertFolder.exists());
   }
 
   @Test
@@ -76,6 +93,7 @@ public class DeleteCertificateTest extends FakeDBApplication {
     params.certUUID = unusedCertificateInfo.getUuid();
     task.initialize(params);
     task.run();
-    assertTrue(!certFolder.exists());
+    assertFalse(unusedCertFolder.exists());
+    assertTrue(usedCertFolder.exists());
   }
 }

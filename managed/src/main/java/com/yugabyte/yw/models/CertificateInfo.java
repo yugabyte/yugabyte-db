@@ -39,6 +39,7 @@ import jakarta.persistence.Transient;
 import jakarta.persistence.UniqueConstraint;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Date;
@@ -50,8 +51,10 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import lombok.Getter;
 import lombok.Setter;
+import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import play.data.validation.Constraints;
@@ -545,23 +548,11 @@ public class CertificateInfo extends Model {
     Map<UUID, Set<Universe>> certificateUniverseMap = new HashMap<>();
     universes.forEach(
         universe -> {
-          UUID rootCA = universe.getUniverseDetails().rootCA;
-          UUID clientRootCA = universe.getUniverseDetails().getClientRootCA();
-          if (rootCA != null) {
-            if (certificateInfoSet.contains(rootCA)) {
-              certificateUniverseMap.putIfAbsent(rootCA, new HashSet<>());
-              certificateUniverseMap.get(rootCA).add(universe);
+          for (UUID certUuid : universe.getCertificateUuidsInUse()) {
+            if (certificateInfoSet.contains(certUuid)) {
+              certificateUniverseMap.computeIfAbsent(certUuid, k -> new HashSet<>()).add(universe);
             } else {
-              LOG.error("Universe: {} has unknown rootCA: {}", universe.getUniverseUUID(), rootCA);
-            }
-          }
-          if (clientRootCA != null && !clientRootCA.equals(rootCA)) {
-            if (certificateInfoSet.contains(clientRootCA)) {
-              certificateUniverseMap.putIfAbsent(clientRootCA, new HashSet<>());
-              certificateUniverseMap.get(clientRootCA).add(universe);
-            } else {
-              LOG.error(
-                  "Universe: {} has unknown clientRootCA: {}", universe.getUniverseUUID(), rootCA);
+              LOG.error("Universe: {} has unknown CA: {}", universe.getUniverseUUID(), certUuid);
             }
           }
         });
@@ -604,8 +595,39 @@ public class CertificateInfo extends Model {
                   referencingTable));
     }
     File certDirectory = new File(certificate.getCertificate()).getParentFile();
-    FileData.deleteFiles(certDirectory.getAbsolutePath(), true);
+    if (certDirectory.getName().equals(certUUID.toString())) {
+      FileData.deleteFiles(certDirectory.getAbsolutePath(), true);
+    } else {
+      certificate.deleteUnsharedFiles();
+    }
     LOG.info("Successfully deleted the certificate: {}", certUUID);
+  }
+
+  // A root CA rotation keeps its temporary copies of a CA in that CA's directory. A copy can use
+  // the same files as the CA or as another copy, so only the files that no other cert uses can go.
+  private void deleteUnsharedFiles() {
+    Set<File> sharedFiles =
+        getAll().stream()
+            .filter(cert -> !cert.getUuid().equals(getUuid()))
+            .flatMap(CertificateInfo::streamFiles)
+            .collect(Collectors.toSet());
+    streamFiles(this)
+        .filter(file -> !sharedFiles.contains(file))
+        .forEach(
+            file -> {
+              FileData.deleteFileFromDB(file.getPath());
+              try {
+                Files.deleteIfExists(file.toPath());
+              } catch (IOException e) {
+                LOG.error("Failed to delete cert file {}", file, e);
+              }
+            });
+  }
+
+  private static Stream<File> streamFiles(CertificateInfo cert) {
+    return Stream.of(cert.getCertificate(), cert.getPrivateKey())
+        .filter(StringUtils::isNotEmpty)
+        .map(File::new);
   }
 
   public void checkEditable(UUID certUUID, UUID customerUUID) {

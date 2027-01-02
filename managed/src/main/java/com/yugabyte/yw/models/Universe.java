@@ -16,6 +16,7 @@ import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.UniverseDefinitionTaskBase.PortType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.commissioner.tasks.subtasks.UniverseUpdateRootCert;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
@@ -74,6 +75,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import lombok.Builder;
 import lombok.Data;
@@ -1476,13 +1478,32 @@ public class Universe extends Model {
 
   public static Set<Universe> universeDetailsIfCertsExists(UUID certUUID, UUID customerUUID) {
     return Customer.get(customerUUID).getUniverses().stream()
-        .filter(
-            s ->
-                (s.getUniverseDetails().rootCA != null
-                        && s.getUniverseDetails().rootCA.equals(certUUID))
-                    || (s.getUniverseDetails().getClientRootCA() != null
-                        && s.getUniverseDetails().getClientRootCA().equals(certUUID)))
+        .filter(u -> u.getCertificateUuidsInUse().contains(certUUID))
         .collect(Collectors.toSet());
+  }
+
+  /**
+   * The CAs this universe needs: its current ones, and those of the task holding its checkpoint.
+   * During a root CA rotation the current one is a temporary cert, but a retry still needs the new
+   * CA, and the old CA's directory holds the temporary cert's file.
+   */
+  @JsonIgnore
+  public Set<UUID> getCertificateUuidsInUse() {
+    Set<UUID> certUuids = new HashSet<>();
+    if (stateTransitionDetails != null) {
+      certUuids.addAll(stateTransitionDetails.getCertificateUuids());
+    }
+    UniverseDefinitionTaskParams details = getUniverseDetails();
+    Stream.of(details.rootCA, details.getClientRootCA())
+        .filter(Objects::nonNull)
+        .forEach(certUuids::add);
+    // A rotation that failed on a YBA older than the checkpoint has none, and a retry doesn't add
+    // one. The temporary cert still names the old CA.
+    CertificateInfo rootCert = details.rootCA == null ? null : CertificateInfo.get(details.rootCA);
+    if (rootCert != null && CertificateInfo.isTemporary(rootCert)) {
+      certUuids.add(UniverseUpdateRootCert.getOriginalRootCA(rootCert));
+    }
+    return certUuids;
   }
 
   public static Set<Universe> universeDetailsIfReleaseExists(String ybSoftwareVersion) {
