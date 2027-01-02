@@ -50,11 +50,11 @@ Without INHERIT, membership in another role only grants the ability to SET ROLE 
 - `[ENCRYPTED] PASSWORD` sets the password for the role. This only applies to roles that can log in.
 If no password is specified, the password will be set to null and password authentication will always fail for that user.
 Note that password is always stored encrypted in system catalogs and the optional keyword ENCRYPTED is only present for compatibility with PostgreSQL.
-- `VALID UNTIL` sets a date and time after which the role's password is no longer valid.
+- `VALID UNTIL` sets a date and time after which the role's password is no longer valid. If a password is set without `VALID UNTIL` and [`yb_password_validity`](../../../../../secure/enable-authentication/ysql-password-policy/#password-expiry) is set, a new expiry time is calculated from it.
 
 - `config_param` and `config_value` are the name and value of configuration parameters being set.
 
-`ALTER ROLE role_name RENAME TO` can be used to change the name of the role. Note that current session role cannot be renamed.
+`ALTER ROLE role_name RENAME TO` can be used to change the name of the role. Note that current session role cannot be renamed. Renaming a role also deletes its [password history](../../../../../secure/enable-authentication/ysql-password-policy/#password-reuse-prevention).
 Because MD5-encrypted passwords use the role name as cryptographic salt, renaming a role clears its password if the password is MD5-encrypted.
 
 `ALTER ROLE SET | RESET config_param` is used to change role's session default for a configuration variable, either for all databases or, when the IN DATABASE clause is specified, only for sessions in the named database. If ALL is specified instead of a role name, this changes the setting for all roles.
