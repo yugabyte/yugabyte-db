@@ -61,6 +61,7 @@ public class HealthCheckMetrics {
   public static final String UNEXPECTED_PROCESSES_CHECK = "Check unexpected masters/tservers";
   public static final String YNP_VERSION_CHECK = "YNP Version";
   private static final String PROCESS_LIMITS_CHECK = "Per-process limits check";
+  public static final String BALLAST_CHECK = "Ballast";
 
   public static final String CUSTOM_NODE_METRICS_COLLECTION_METRIC = "yb_node_custom_node_metrics";
   public static final String DDL_ATOMICITY_CHECK_METRIC = "yb_ddl_atomicity_check";

@@ -65,6 +65,7 @@ import com.yugabyte.yw.models.XClusterConfig.ConfigType;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.filters.MetricFilter;
 import com.yugabyte.yw.models.helpers.CommonUtils;
+import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
@@ -84,6 +85,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -108,6 +110,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
@@ -396,7 +399,8 @@ public class HealthChecker {
             || checkName.equals(UNEXPECTED_PROCESSES_CHECK)
             || checkName.equals(CLOCK_SYNC_CHECK)
             || checkName.equals(DDL_ATOMICITY_CHECK)
-            || checkName.equals(YNP_VERSION_CHECK)) {
+            || checkName.equals(YNP_VERSION_CHECK)
+            || checkName.equals(BALLAST_CHECK)) {
           if (checkName.equals(DDL_ATOMICITY_CHECK) && !checkResult) {
             ddlAtomicitySuccessfulCheckTimestamp.put(
                 u.getUniverseUUID(), report.getTimestampIso().toInstant());
@@ -993,6 +997,9 @@ public class HealthChecker {
         }
         if (provider.getCloudCode() == Common.CloudType.kubernetes) {
           nodeInfo.setK8s(true);
+        } else {
+          nodeInfo.setDataMountPoints(
+              getDataMountPoints(userIntent, nodeDetails, provider.getCloudCode()));
         }
         Map<String, String> tserverGflags =
             GFlagsUtil.getGFlagsForNode(
@@ -1739,6 +1746,7 @@ public class HealthChecker {
     private boolean ybdbInbuiltYbc = false;
     @JsonIgnore @EqualsAndHashCode.Exclude private NodeDetails nodeDetails;
     private boolean earlyoomEnabled = false;
+    private List<String> dataMountPoints = new ArrayList<>();
   }
 
   @Data
@@ -1753,6 +1761,30 @@ public class HealthChecker {
     private int nodeAgentCheckerIdleTimeoutSecs;
     private long nodeAgentCheckerMinResultEpochSecs;
     private boolean runImmediately;
+  }
+
+  // Parses like NodeAgentRpcPayload.getMountPoints: a blank or untrimmed entry would be read as a
+  // relative path on the node, and its ballast reported as missing.
+  @VisibleForTesting
+  static List<String> getDataMountPoints(
+      UserIntent userIntent, NodeDetails node, CloudType cloudType) {
+    DeviceInfo deviceInfo = userIntent.evaluateDeviceInfoForNode(node);
+    if (deviceInfo == null) {
+      return Collections.emptyList();
+    }
+    if (StringUtils.isNotBlank(deviceInfo.mountPoints)) {
+      return Arrays.stream(deviceInfo.mountPoints.split(","))
+          .map(String::trim)
+          .filter(s -> !s.isEmpty())
+          .collect(Collectors.toList());
+    }
+    // On-prem disks are wherever the provider says, so there is nothing to guess from a count.
+    if (deviceInfo.numVolumes == null || cloudType == CloudType.onprem) {
+      return Collections.emptyList();
+    }
+    return IntStream.range(0, deviceInfo.numVolumes)
+        .mapToObj(i -> "/mnt/d" + i)
+        .collect(Collectors.toList());
   }
 
   private Details removeMetricOnlyChecks(Details details) {
