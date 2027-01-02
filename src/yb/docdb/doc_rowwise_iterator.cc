@@ -220,7 +220,8 @@ Status DocRowwiseIterator::Init(
       scan_choices_->BloomFilterOptions(), avoid_useless_next_instead_of_seek, doc_spec.QueryId(),
       CreateFileFilter(doc_spec)));
 
-  if (!skip_seek) {
+  // A finished scan ignores the row found here, so this row must not cause a read restart.
+  if (!skip_seek && !scan_choices_->Finished()) {
     if (is_forward_scan_) {
       Seek(bounds.lower);
     } else {

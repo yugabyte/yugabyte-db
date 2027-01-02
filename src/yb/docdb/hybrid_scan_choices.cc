@@ -896,6 +896,15 @@ Result<bool> HybridScanChoices::PrepareIterator(IntentAwareIterator& iter, Slice
   if (bloom_filter_options_.mode() != BloomFilterMode::kVariable) {
     return false;
   }
+  if (!upper_doc_key_.empty()) {
+    scan_target_.Reset();
+    for (size_t i = 0; i != num_bloom_filter_cols_; ++i) {
+      scan_target_.Append(scan_options_[i].back());
+    }
+    const KeyBytes past_last_option(scan_target_.AsSlice(), dockv::KeyEntryTypeAsChar::kHighest);
+    options_exceed_upper_bound_ = past_last_option.CompareTo(upper_doc_key_) > 0;
+  }
+
   // When lower doc key is specified, use it for initial position.
   // Otherwise, use min target provided by options.
   if (!lower_doc_key_.empty()) {
@@ -939,17 +948,14 @@ Result<bool> HybridScanChoices::InterestedInRow(
     return false;
   }
 
-  if (finished_) {
-    return false;
-  }
-
   // We updated scan target above, if it goes past the row_key_ we will seek again, and
   // process the found key in the next loop.
-  if (CurrentTargetMatchesKey(row)) {
+  if (!finished_ && CurrentTargetMatchesKey(row)) {
     return true;
   }
 
-  // Not interested in the row => Rollback to last seen ht checkpoint.
+  // Not interested in the row => Rollback to last seen ht checkpoint, also when it ends the scan.
+  // Otherwise, this row could cause a read restart.
   iter.RollbackMaxSeenHt(max_seen_ht_checkpoint);
 
   SeekToCurrentTarget(iter);
@@ -1007,6 +1013,13 @@ Status HybridScanChoices::SyncIteratorToScanTarget(IntentAwareIterator* iter) {
       !iterator_bound_scope_ ||
       bloom_filter_start_ != scan_target_.AsSlice().cdata() ||
       bloom_filter_key != upper_bound_.AsSlice().WithoutSuffix(1);
+
+  // DocRowwiseIterator ignores rows at or after upper_doc_key_, so further options can't match.
+  if (need_update && options_exceed_upper_bound_ &&
+      scan_target_.AsSlice().compare(upper_doc_key_) >= 0) {
+    finished_ = true;
+    return Status::OK();
+  }
 
   VLOG_WITH_FUNC(4)
       << "has iter: " << (iter != nullptr) << ", current_scan_target: "

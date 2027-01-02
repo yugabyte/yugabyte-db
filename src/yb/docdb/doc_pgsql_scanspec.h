@@ -81,6 +81,9 @@ class DocPgsqlScanSpec : public qlexpr::YQLScanSpec {
   DocPgsqlScanSpec(const Schema& schema,
                    const PgsqlConditionPB* condition);
 
+  // Limits the scan to encoded keys in [start, end). An empty key means no limit on that side.
+  void LimitBounds(Slice start, Slice end);
+
   // Returns the lower/upper range components of the key.
   dockv::KeyEntryValues RangeComponents(
       qlexpr::BoundType bound_type,

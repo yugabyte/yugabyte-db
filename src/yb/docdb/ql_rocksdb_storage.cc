@@ -280,25 +280,30 @@ Status QLRocksDBStorage::GetIterator(
     hash_key_options = VERIFY_RESULT(HashKeyOptions::Decode(
         request.encoded_hash_keys(), schema, request.is_forward_scan()));
   }
-  RETURN_NOT_OK(doc_iter->Init(
-      DocPgsqlScanSpec(
-          schema,
-          request.stmt_id(),
-          arena,
-          hashed_components,
-          range_components,
-          PgsqlConditionPBPtr(
-                request.has_condition_expr() ? &request.condition_expr().condition() : nullptr),
-          request.hash_code(),
-          request.has_max_hash_code() ? std::make_optional<int32_t>(request.max_hash_code())
-                                      : std::nullopt,
-          start_doc_key,
-          request.is_forward_scan(),
-          lower_doc_key,
-          upper_doc_key,
-          request.prefix_length(),
-          hash_key_options ? &*hash_key_options : nullptr),
-      skip_seek));
+  DocPgsqlScanSpec scan_spec(
+      schema,
+      request.stmt_id(),
+      arena,
+      hashed_components,
+      range_components,
+      PgsqlConditionPBPtr(
+            request.has_condition_expr() ? &request.condition_expr().condition() : nullptr),
+      request.hash_code(),
+      request.has_max_hash_code() ? std::make_optional<int32_t>(request.max_hash_code())
+                                  : std::nullopt,
+      start_doc_key,
+      request.is_forward_scan(),
+      lower_doc_key,
+      upper_doc_key,
+      request.prefix_length(),
+      hash_key_options ? &*hash_key_options : nullptr);
+  // pggate sends the tablet range only for unordered scans. Backward ones skip by found rows.
+  if (request.is_forward_scan() && request.has_condition_expr() &&
+      schema.num_hash_key_columns() == 0 && !schema.is_colocated()) {
+    scan_spec.LimitBounds(
+        encoded_partition_bounds_.start_key.AsSlice(), encoded_partition_bounds_.end_key.AsSlice());
+  }
+  RETURN_NOT_OK(doc_iter->Init(scan_spec, skip_seek));
 
   *iter = std::move(doc_iter);
   return Status::OK();

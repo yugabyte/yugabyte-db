@@ -315,6 +315,7 @@ class HybridScanChoices : public ScanChoices {
   // Publishes the current scan_target_ to the iterator by updating its bloom filter key and
   // upper bound. No-op outside of variable bloom filter mode. Should be called after any
   // mutation of scan_target_ that leaves it in a valid state.
+  // May set finished_ instead if scan_target_ reached upper_doc_key_, so check it after the call.
   Status SyncIteratorToScanTarget(IntentAwareIterator* iterator);
 
   const bool is_forward_scan_;
@@ -343,6 +344,10 @@ class HybridScanChoices : public ScanChoices {
 
   const dockv::KeyBytes lower_doc_key_;
   const dockv::KeyBytes upper_doc_key_;
+
+  // False if no option can reach upper_doc_key_, so comparing scan_target_ with it is not needed.
+  // Used only in variable bloom filter mode.
+  bool options_exceed_upper_bound_ = false;
 
   // When we have tuple IN filters such as (r1,r3) IN ((1,3), (2,5) ...) where
   // (r1,r2,r3) is the index key, we cannot simply just populate
