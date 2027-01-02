@@ -457,9 +457,21 @@ Status PgDocOp::SendRequestImpl(ForceNonBufferable force_non_bufferable) {
   const auto fetch_row_limit = make_unsigned(exec_params_.yb_fetch_row_limit);
   const auto req_size_limit =
       (!fetch_size_limit || max_size < fetch_size_limit) ? max_size : fetch_size_limit;
-  const auto req_row_limit =
+  auto req_row_limit =
       (remain_plan_limit_ && (!fetch_row_limit || *remain_plan_limit_ < fetch_row_limit))
       ? *remain_plan_limit_ : fetch_row_limit;
+  // A short send of a parallel select splits the byte cap across fewer ops, but each op would
+  // still page at yb_fetch_row_limit. With yb_scale_fetch_row_limit, give the send the row budget
+  // of a full fan-out instead, which is what the byte cap is sized for. A plan LIMIT still caps
+  // it. Off by default: it changes what yb_fetch_row_limit means for every scan of a few tablets.
+  if (yb_scale_fetch_row_limit && scale_fetch_row_limit_ && fetch_row_limit &&
+      req_row_limit == fetch_row_limit &&
+      send_count < parallelism_level_) {
+    req_row_limit = fetch_row_limit * parallelism_level_ / send_count;
+    if (remain_plan_limit_) {
+      req_row_limit = std::min<uint64_t>(req_row_limit, *remain_plan_limit_);
+    }
+  }
 
   for (auto& read_req : active_ops |
                         std::views::filter(&IsReadOp) |
@@ -1008,6 +1020,7 @@ Status InitHashColumnLists(
 }
 
 Result<bool> PgDocReadOp::DoCreateRequests() {
+  scale_fetch_row_limit_ = false;
   // All information from the SQL request has been collected and setup. This code populates
   // Protobuf requests before sending them to DocDB. For performance reasons, requests are
   // constructed differently for different statements.
@@ -1661,6 +1674,7 @@ Result<bool> PgDocReadOp::PopulateParallelSelectOps() {
   } else {
     parallelism_level_ = parallelism_level;
   }
+  scale_fetch_row_limit_ = true;
 
   // Clone an operator only for a partition whose boundaries intersect the request's. A PG parallel
   // worker's request covers one parallel range, usually within one or two of the table's tablets.

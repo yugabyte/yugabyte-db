@@ -87,6 +87,8 @@ int yb_fetch_row_limit = 0;
 
 int yb_fetch_size_limit = 0;
 
+bool yb_scale_fetch_row_limit = false;
+
 int yb_locks_min_txn_age = 1000;
 
 int yb_locks_max_transactions = 16;

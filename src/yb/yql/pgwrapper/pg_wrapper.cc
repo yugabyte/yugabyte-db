@@ -318,6 +318,10 @@ DEFINE_RUNTIME_PG_FLAG(uint64, yb_fetch_row_limit, 1024,
 DEFINE_RUNTIME_PG_FLAG(uint64, yb_fetch_size_limit, 0,
     "Maximum size of a fetch response.");
 
+DEFINE_RUNTIME_PG_FLAG(bool, yb_scale_fetch_row_limit, false,
+    "When a parallel scan sends fewer requests than its parallelism, raise each request's "
+    "row limit so the batch fetches as many rows as a full fan-out would.");
+
 DEFINE_NON_RUNTIME_bool(enable_ysql_conn_mgr_stats, true,
   "Enable stats collection from Ysql Connection Manager. These stats will be "
   "displayed at the endpoint '<ip_address_of_cluster>:13000/connections'");

@@ -443,6 +443,10 @@ class PgDocOp {
   // - When it is 1, there's no optimization. Available requests is executed one at a time.
   size_t parallelism_level_ = 1;
 
+  // Set by a parallel select, where parallelism_level_ is the configured select parallelism and
+  // not the op count. A send of fewer ops then raises their row limit; see SendRequestImpl.
+  bool scale_fetch_row_limit_ = false;
+
   // Output parameter of the execution.
   std::string out_param_backfill_spec_;
 
