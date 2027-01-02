@@ -9,6 +9,8 @@ import com.google.inject.Singleton;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.NodeAgentPoller;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.concurrent.KeyLock;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -68,6 +70,17 @@ public class NodeUniverseManager extends DevopsBase {
   public static final String NODE_ACTION_SSH_SCRIPT = "bin/run_node_action.py";
   public static final String CERTS_DIR = "/yugabyte-tls-config";
   public static final String K8S_CERTS_DIR = "/opt/certs/yugabyte";
+
+  // tserver ssl_protocols to ycqlsh SSL_VERSION, as in node_health.py.template.
+  private static final Map<String, String> SSL_PROTOCOL_TO_YCQLSH_SSL_VERSION =
+      Map.of(
+          "ssl2", "SSLv2",
+          "ssl3", "SSLv3",
+          "tls10", "TLSv1",
+          "tls11", "TLSv1_1",
+          "tls12", "TLSv1_2",
+          // Python's ssl has no TLS 1.3-only constant; PROTOCOL_TLS negotiates the highest.
+          "tls13", "TLS");
   public static final String NODE_UTILS_SCRIPT = "bin/node_utils.sh";
 
   /** Forces support bundle ysqlsh sessions read-only, independent of the statement allow list. */
@@ -897,6 +910,10 @@ public class NodeUniverseManager extends DevopsBase {
       NodeDetails node, Universe universe, String keyspace, List<String> ycqlCommands) {
     String ycqlshPrefix = String.join(" ", buildYcqlshBaseArgs(node, universe, keyspace));
     StringBuilder script = new StringBuilder();
+    // ycqlsh --ssl verifies the server cert and refuses to start without a CA file.
+    if (universe.getUniverseDetails().getPrimaryCluster().userIntent.enableClientToNodeEncrypt) {
+      script.append(buildYcqlshSslEnv(node, universe));
+    }
     for (String ycqlCommand : ycqlCommands) {
       String escapedQuery = escapeYcqlQueryForShell(ensureYcqlSemicolon(ycqlCommand));
       script
@@ -928,6 +945,45 @@ public class NodeUniverseManager extends DevopsBase {
       bashCommand.add(shellQuote(keyspace));
     }
     return bashCommand;
+  }
+
+  /**
+   * Exports ycqlsh's TLS version and the CA of the node's client-facing cert. A Kubernetes pod has
+   * a single CA. A VM has it in certs_for_client_dir, unless its certs were last deployed before
+   * Nov 2022 with one CA for both kinds of TLS: then only the node-to-node dir has it.
+   */
+  private String buildYcqlshSslEnv(NodeDetails node, Universe universe) {
+    String sslProtocols =
+        GFlagsUtil.getGFlagsForNode(
+                node,
+                ServerType.TSERVER,
+                universe.getCluster(node.placementUuid),
+                universe.getUniverseDetails().clusters)
+            .get("ssl_protocols");
+    String env =
+        "export SSL_VERSION=" + shellQuote(toYcqlshSslVersion(sslProtocols)) + " SSL_CERTFILE=";
+    if (universe.getNodeDeploymentMode(node) == CloudType.kubernetes) {
+      return env + shellQuote(K8S_CERTS_DIR + "/ca.crt") + "; ";
+    }
+    String ybHomeDir = getYbHomeDir(node, universe);
+    return env
+        + shellQuote(CertificateHelper.getCertsForClientDir(ybHomeDir) + "/ca.crt")
+        + "; [ -f \"$SSL_CERTFILE\" ] || SSL_CERTFILE="
+        + shellQuote(CertificateHelper.getCertsNodeDir(ybHomeDir) + "/ca.crt")
+        + "; ";
+  }
+
+  /** The health check's cqlsh rule: the first listed protocol with a mapping, else TLSv1_2. */
+  static String toYcqlshSslVersion(String sslProtocols) {
+    if (sslProtocols != null) {
+      for (String protocol : sslProtocols.split("\\W+")) {
+        String version = SSL_PROTOCOL_TO_YCQLSH_SSL_VERSION.get(protocol);
+        if (version != null) {
+          return version;
+        }
+      }
+    }
+    return "TLSv1_2";
   }
 
   private static String ensureYcqlSemicolon(String ycqlCommand) {
