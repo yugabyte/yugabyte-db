@@ -16,6 +16,9 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #include <atomic>
@@ -102,6 +105,25 @@ size_t ASANMemorySizeToShadowSize(size_t size) {
   return round_up_multiple_of(size >> shadow_scale, page_size);
 }
 
+void* RawMmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) {
+  return reinterpret_cast<void*>(syscall(
+      SYS_mmap, addr, length, static_cast<long>(prot), static_cast<long>(flags),
+      static_cast<long>(fd), static_cast<long>(offset)));
+}
+
+Result<void*> MapShadowSegment(
+    const std::string& log_prefix, void* base_address, size_t size, int fd) {
+  // mmap() for mapping over ASAN shadow memory. Starting with LLVM 23, ASAN intercepts mmap() so it
+  // fails with EINVAL for MAP_FIXED mappings that intersect shadow memory. Bypass the intercepted
+  // mmap() call by issuing the syscall directly.
+  base_address = VERIFY_ERRNO_FN_CALL(
+      RawMmap, base_address, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
+      /*offset=*/0);
+  VLOG(3) << log_prefix << "mmap from " << base_address << " to "
+          << (pointer_cast<std::byte*>(base_address) + size);
+  return base_address;
+}
+
 #endif
 
 } // namespace
@@ -156,8 +178,8 @@ class SharedMemSegment::Impl {
     // before on Liux as well.
     RETURN_NOT_OK(DoGrow(block_size_));
 
-    // This address is probably not aligned for ASAN, so we don't map ASAN here.
-    base_address_ = VERIFY_RESULT(SetupSegment(fd_, name_, nullptr /* address */, max_size_));
+    // This address is probably not aligned for ASAN, so we don't map shadow here.
+    base_address_ = VERIFY_RESULT(SetupSegment(name_, /*address=*/nullptr, max_size_));
     return Status::OK();
   }
 
@@ -166,22 +188,7 @@ class SharedMemSegment::Impl {
       old_base_address_ = base_address_;
     }
     base_address_ = base_address;
-
-    RETURN_NOT_OK(SetupSegment(fd_, name_, base_address_, max_size_));
-#ifdef YB_ADDRESS_SANITIZER
-    // For ASAN, we need to do a bit more work: ASAN has metadata in shadow memory corresponding to
-    // each address, and this shadow memory needs to be shared by all processes accessing shared
-    // memory, so that poisoning a range of addresses in one process and unpoisoining in another
-    // process works.
-    //
-    // Note: this is must be done after the main memory is mmap()-ed, because ASAN will
-    // automatically mmap() private anonymous memory to the shadow region on mmap(). ASAN will also
-    // perform mmap() over the shadow region automatically when the main data region is mmap()-ed to
-    // reserved again, so no need to unmap.
-    RETURN_NOT_OK(SetupSegment(
-        asan_fd_, ASANMakeShadowSegmentName(name_), ASANMemoryToShadow(base_address_),
-        ASANMemorySizeToShadowSize(max_size_)));
-#endif
+    RETURN_NOT_OK(SetupSegment(name_, base_address_, max_size_));
     return Status::OK();
   }
 
@@ -208,16 +215,48 @@ class SharedMemSegment::Impl {
     return log_prefix_;
   }
 
-  Result<void*> SetupSegment(
-      int& fd, const std::string& name, void* base_address, size_t max_size) {
-    if (fd == -1) {
-      fd = VERIFY_RESULT(OpenSegment(name));
+  Result<void*> SetupSegment(const std::string& name, void* base_address, size_t max_size) {
+    if (fd_ == -1) {
+      fd_ = VERIFY_RESULT(OpenSegment(name));
     }
     int prot = PROT_READ | PROT_WRITE;
-    base_address = VERIFY_RESULT(MapSegment(LogPrefix(), base_address, max_size, prot, fd));
-    VLOG_WITH_PREFIX(2) << "Mapped segment " << name << " to " << base_address;
-    return base_address;
+    void* mapped_address = VERIFY_RESULT(MapSegment(
+        LogPrefix(), base_address, max_size, prot, fd_));
+    VLOG_WITH_PREFIX(2) << "Mapped segment " << name << " to " << mapped_address;
+
+#ifdef YB_ADDRESS_SANITIZER
+    if (base_address) {
+      // For ASAN, we need to do a bit more work: ASAN has metadata in shadow memory corresponding
+      // to each address, and this shadow memory needs to be shared by all processes accessing
+      // shared memory, so that poisoning a range of addresses in one process and unpoisoining in
+      // another process works.
+      //
+      // Note: this is must be done after the main memory is mmap()-ed, because ASAN will
+      // automatically mmap() private anonymous memory to the shadow region on mmap(). ASAN will
+      // also perform mmap() over the shadow region automatically when the main data region is
+      // mmap()-ed to reserved again, so no need to unmap.
+      //
+      // We skip mapping the shadow segment if base_address = nullptr, since this is unlikely to be
+      // aligned, and base_address unset means this is not the final mapping.
+      RETURN_NOT_OK(SetupShadowSegment(name_, base_address_, max_size_));
+    }
+#endif
+    return mapped_address;
   }
+
+#ifdef YB_ADDRESS_SANITIZER
+  Status SetupShadowSegment(const std::string& name, void* base_address, size_t max_size) {
+    auto shadow_name = ASANMakeShadowSegmentName(name);
+    if (asan_fd_ == -1) {
+      asan_fd_ = VERIFY_RESULT(OpenSegment(shadow_name));
+    }
+    base_address = VERIFY_RESULT(MapShadowSegment(
+        LogPrefix(), ASANMemoryToShadow(base_address), ASANMemorySizeToShadowSize(max_size),
+        asan_fd_));
+    VLOG_WITH_PREFIX(2) << "Mapped shadow segment " << shadow_name << " to " << base_address;
+    return Status::OK();
+  }
+#endif // YB_ADDRESS_SANITIZER
 
   Result<int> OpenSegment(const std::string& name) {
 #ifdef __APPLE__

@@ -239,6 +239,7 @@ readonly -a VALID_COMPILER_TYPES=(
   clang18
   clang19
   clang21
+  clang23
 )
 make_regex_from_list VALID_COMPILER_TYPES "${VALID_COMPILER_TYPES[@]}"
 
@@ -290,7 +291,7 @@ declare -i -r MAX_ATTEMPTS_TO_GET_BUILD_WORKER=10
 
 readonly YB_VIRTUALENV_BASENAME=venv
 
-readonly YB_LLVM_MAJOR_VERSION_FOR_GCC=21
+readonly YB_LLVM_MAJOR_VERSION_FOR_GCC=23
 
 # -------------------------------------------------------------------------------------------------
 # Maven related constants
@@ -542,7 +543,7 @@ set_build_type_based_on_jenkins_job_name() {
 set_default_compiler_type() {
   expect_vars_to_be_set build_type
   if [[ -z ${YB_COMPILER_TYPE:-} ]] || [[ "${YB_COMPILER_TYPE}" == "clang" ]]; then
-    YB_COMPILER_TYPE=clang21
+    YB_COMPILER_TYPE=clang23
     export YB_COMPILER_TYPE
     readonly YB_COMPILER_TYPE
   elif [[ "${YB_COMPILER_TYPE}" == "gcc" ]] ; then

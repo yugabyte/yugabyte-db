@@ -25,6 +25,7 @@
 #include "yb/qlexpr/ql_rowblock.h"
 #include "yb/common/schema.h"
 #include "yb/util/debug-util.h"
+#include "yb/util/logging.h"
 #include "yb/util/status_log.h"
 #include "yb/yql/cql/ql/ptree/list_node.h"
 #include "yb/yql/cql/ql/ptree/pt_dml.h"
@@ -61,7 +62,7 @@ void GetBindVariableSchemasFromDmlStmt(const PTDmlStmt& stmt,
     }
 
     for (const PTBindVar *var : stmt.bind_variables()) {
-      DCHECK_NOTNULL(var->name().get());
+      DCHECK_ONLY_NOTNULL(var->name().get());
       schemas->emplace_back(var->name() ? string(var->name()->c_str()) : string(), var->ql_type());
       if (table_names != nullptr) {
         table_names->emplace_back(stmt.bind_table()->name());

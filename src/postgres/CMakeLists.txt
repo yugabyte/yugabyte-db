@@ -167,6 +167,12 @@ if(IS_GCC AND "${COMPILER_VERSION}" VERSION_GREATER_EQUAL "15.0.0")
   add_pg_c_cxx_flags(-Wno-clobbered)
 endif()
 
+if(IS_CLANG AND "${COMPILER_VERSION}" MATCHES "^23[.].*$")
+  # This warning can be silenced for a single variable with __attribute__((__used__)), but not in
+  # clang 23 (LLVM commit: ac5184d9b98e0fb3134b81a40dfb5b1cd1b42d3d).
+  add_pg_c_cxx_flags(-Wno-error=unused-but-set-global)
+endif()
+
 if(APPLE AND NOT IS_APPLE_CLANG)
   add_pg_ld_flags("-L${CMAKE_OSX_SYSROOT}/usr/lib")
   add_pg_c_cxx_flags("-isysroot ${CMAKE_OSX_SYSROOT}")

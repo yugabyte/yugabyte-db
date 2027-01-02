@@ -2317,13 +2317,13 @@ def make_archive_conf(tmp_path: Any, sha: str = ARCHIVE_SHA) -> yb_dist_tests.Te
     archive = tmp_path / 'archive_for_tests_on_spark.tar.gz.spark-no-extract'
     archive.write_bytes(b'archive')
     return yb_dist_tests.TestConfig(
-        build_root=str(tmp_path / 'src' / 'build' / 'debug-clang21-dynamic-ninja'),
+        build_root=str(tmp_path / 'src' / 'build' / 'debug-clang23-dynamic-ninja'),
         build_type='debug',
         yb_src_root=str(tmp_path / 'src'),
         archive_for_workers=str(archive),
-        rel_build_root='build/debug-clang21-dynamic-ninja',
+        rel_build_root='build/debug-clang23-dynamic-ninja',
         archive_sha256sum=sha,
-        compiler_type='clang21')
+        compiler_type='clang23')
 
 
 GCS_PREFIX = 'gs://a-bucket/spark-archives/'

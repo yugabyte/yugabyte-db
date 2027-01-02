@@ -31,8 +31,9 @@
 
 #pragma once
 
-#include <memory>
 #include <atomic>
+#include <memory>
+#include <vector>
 
 #include "yb/util/status.h"
 #include "yb/util/source_location.h"

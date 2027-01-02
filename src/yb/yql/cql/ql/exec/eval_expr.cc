@@ -18,6 +18,7 @@
 #include "yb/common/ql_protocol.messages.h"
 #include "yb/common/ql_value.h"
 
+#include "yb/util/logging.h"
 #include "yb/util/net/inetaddress.h"
 
 #include "yb/yql/cql/ql/exec/exec_context.h"
@@ -118,7 +119,7 @@ Status Executor::PTExprToPB(const PTBindVar *bind_pt, QLExpressionMsg *expr_pb) 
   }
 
   QLValue ql_bind;
-  DCHECK_NOTNULL(bind_pt->name().get());
+  DCHECK_ONLY_NOTNULL(bind_pt->name().get());
   auto status_primary_bindvar = exec_context_->params().GetBindVariable(
       bind_pt->name()->c_str(), bind_pt->pos(), bind_pt->ql_type(), &ql_bind);
 

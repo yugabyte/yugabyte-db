@@ -1,107 +1,129 @@
-sha: 7890b3fbb2dc11596df82cf443aeac6fe94e4b97
+# This file was generated from a thirdparty PR, not a release. DO NOT LAND.
+
+sha: 5b2791a1d1e0721980ff54d80f95b755e558ccea
 archives:
 
-
   - os_type: almalinux8
     architecture: aarch64
-    compiler_type: clang19
-    tag: v20261204151401-7890b3fbb2-almalinux8-aarch64-clang19
-
-  - os_type: almalinux8
-    architecture: aarch64
-    compiler_type: clang19
+    compiler_type: clang21
+    release_artifact_id: 17069549287
+    checksum_artifact_id: 17069709094
     lto_type: full
-    tag: v20261204151410-7890b3fbb2-almalinux8-aarch64-clang19-full-lto
 
   - os_type: almalinux8
     architecture: aarch64
     compiler_type: clang21
-    tag: v20261204151415-7890b3fbb2-almalinux8-aarch64-clang21
+    release_artifact_id: 17066772604
+    checksum_artifact_id: 17065779137
 
   - os_type: almalinux8
     architecture: aarch64
-    compiler_type: clang21
+    compiler_type: clang23
+    release_artifact_id: 17069473504
+    checksum_artifact_id: 17069044139
     lto_type: full
-    tag: v20261204151430-7890b3fbb2-almalinux8-aarch64-clang21-full-lto
 
   - os_type: almalinux8
-    architecture: x86_64
-    compiler_type: clang19
-    tag: v20261204151349-7890b3fbb2-almalinux8-x86_64-clang19
-
-  - os_type: almalinux8
-    architecture: x86_64
-    compiler_type: clang19
-    lto_type: full
-    tag: v20261204151435-7890b3fbb2-almalinux8-x86_64-clang19-full-lto
+    architecture: aarch64
+    compiler_type: clang23
+    release_artifact_id: 17066477740
+    checksum_artifact_id: 17067241949
 
   - os_type: almalinux8
     architecture: x86_64
     compiler_type: clang21
-    tag: v20261204151325-7890b3fbb2-almalinux8-x86_64-clang21
+    release_artifact_id: 17074622056
+    checksum_artifact_id: 17074512199
+    lto_type: full
 
   - os_type: almalinux8
     architecture: x86_64
     compiler_type: clang21
+    release_artifact_id: 17074128394
+    checksum_artifact_id: 17074148544
+
+  - os_type: almalinux8
+    architecture: x86_64
+    compiler_type: clang23
+    release_artifact_id: 17078019015
+    checksum_artifact_id: 17079400429
     lto_type: full
-    tag: v20261204151410-7890b3fbb2-almalinux8-x86_64-clang21-full-lto
+
+  - os_type: almalinux8
+    architecture: x86_64
+    compiler_type: clang23
+    release_artifact_id: 17072265978
+    checksum_artifact_id: 17072490428
 
   - os_type: almalinux8
     architecture: x86_64
     compiler_type: gcc15
-    tag: v20261204151410-7890b3fbb2-almalinux8-x86_64-gcc15
-
-  - os_type: almalinux9
-    architecture: x86_64
-    compiler_type: clang19
-    tag: v20261204151429-7890b3fbb2-almalinux9-x86_64-clang19
+    release_artifact_id: 17068663740
+    checksum_artifact_id: 17068109788
 
   - os_type: almalinux9
     architecture: x86_64
     compiler_type: clang21
-    tag: v20261204151449-7890b3fbb2-almalinux9-x86_64-clang21
+    release_artifact_id: 17074706004
+    checksum_artifact_id: 17073878619
+
+  - os_type: almalinux9
+    architecture: x86_64
+    compiler_type: clang23
+    release_artifact_id: 17075637210
+    checksum_artifact_id: 17075906742
+    lto_type: full
+
+  - os_type: almalinux9
+    architecture: x86_64
+    compiler_type: clang23
+    release_artifact_id: 17073655468
+    checksum_artifact_id: 17073136814
 
   - os_type: almalinux9
     architecture: x86_64
     compiler_type: gcc15
-    tag: v20261204151407-7890b3fbb2-almalinux9-x86_64-gcc15
+    release_artifact_id: 17071523501
+    checksum_artifact_id: 17070744726
 
   - os_type: macos
     architecture: arm64
-    compiler_type: clang21
-    tag: v20261204151139-7890b3fbb2-macos-arm64-clang21
-
-  - os_type: macos
-    architecture: x86_64
-    compiler_type: clang21
-    tag: v20261204151333-7890b3fbb2-macos-x86_64-clang21
-
-  - os_type: ubuntu22.04
-    architecture: x86_64
-    compiler_type: clang19
-    tag: v20261204151409-7890b3fbb2-ubuntu2204-x86_64-clang19
+    compiler_type: clang23
+    release_artifact_id: 17066384508
+    checksum_artifact_id: 17068475782
 
   - os_type: ubuntu22.04
     architecture: x86_64
     compiler_type: clang21
-    tag: v20261204151352-7890b3fbb2-ubuntu2204-x86_64-clang21
+    release_artifact_id: 17077006109
+    checksum_artifact_id: 17076981301
+
+  - os_type: ubuntu22.04
+    architecture: x86_64
+    compiler_type: clang23
+    release_artifact_id: 17074331480
+    checksum_artifact_id: 17074555922
 
   - os_type: ubuntu22.04
     architecture: x86_64
     compiler_type: gcc15
-    tag: v20261204151424-7890b3fbb2-ubuntu2204-x86_64-gcc15
-
-  - os_type: ubuntu24.04
-    architecture: x86_64
-    compiler_type: clang19
-    tag: v20261204151349-7890b3fbb2-ubuntu2404-x86_64-clang19
+    release_artifact_id: 17069191278
+    checksum_artifact_id: 17068857941
 
   - os_type: ubuntu24.04
     architecture: x86_64
     compiler_type: clang21
-    tag: v20261204151426-7890b3fbb2-ubuntu2404-x86_64-clang21
+    release_artifact_id: 17075544871
+    checksum_artifact_id: 17075994125
+
+  - os_type: ubuntu24.04
+    architecture: x86_64
+    compiler_type: clang23
+    release_artifact_id: 17075592914
+    checksum_artifact_id: 17075368597
 
   - os_type: ubuntu24.04
     architecture: x86_64
     compiler_type: gcc15
-    tag: v20261204151508-7890b3fbb2-ubuntu2404-x86_64-gcc15
+    release_artifact_id: 17069573183
+    checksum_artifact_id: 17069173746
