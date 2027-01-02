@@ -65,6 +65,7 @@ import org.yb.YBTestRunner;
 import org.yb.client.LocatedTablet;
 import org.yb.client.TestUtils;
 import org.yb.client.YBClient;
+import org.yb.client.YBTable;
 import org.yb.master.MasterDdlOuterClass.ListTablesResponsePB.TableInfo;
 import org.yb.master.MasterTypes.RelationType;
 import org.yb.pgsql.PgOutputMessageDecoder.*;
@@ -9052,5 +9053,68 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     receiveUntilCommitOfInsert(stream, "3");
     stream.close();
     conn.close();
+  }
+
+  // A colocated tablet returns the rows of all its tables that are in the slot's stream, also of a
+  // table created after the walsender read the slot and not in the publication.
+  @Test
+  public void testColocatedTableCreatedOutsidePublicationWhileStreaming() throws Exception {
+    final String slotName = "test_slot";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE DATABASE col_db WITH colocation = true");
+    }
+    Connection colConn = getConnectionBuilder().withDatabase("col_db").connect();
+    Statement stmt = colConn.createStatement();
+    stmt.execute("CREATE TABLE t1 (id int PRIMARY KEY)");
+    stmt.execute("CREATE PUBLICATION pub FOR TABLE t1");
+
+    Connection conn =
+        getConnectionBuilder().withDatabase("col_db").withTServer(0).replicationConnect();
+    createSlot(conn.unwrap(PGConnection.class).getReplicationAPI(), slotName,
+        YB_OUTPUT_PLUGIN_NAME);
+    PGReplicationStream stream = openStream(conn, slotName, "pub", 0);
+    stmt.execute("INSERT INTO t1 VALUES (1)");
+    receiveUntilCommitOfInsert(stream, "1");
+
+    stmt.execute("CREATE TABLE t2 (id int PRIMARY KEY, v int)");
+    String streamId =
+        getSingleRow(stmt, "SELECT yb_stream_id FROM pg_replication_slots").getString(0);
+    String t2TableId = getTableUUID("t2");
+    TestUtils.waitFor(
+        () -> miniCluster.getClient().getDBStreamInfo(streamId).getTableInfoList().stream()
+            .anyMatch(table -> table.getTableId().toStringUtf8().equals(t2TableId)),
+        60000 * kMultiplier);
+
+    // A tserver caches the tables of the stream. The new leader has not served the stream yet, so
+    // it reads them now, and returns the rows of t2.
+    YBTable t2 = miniCluster.getClient().openTableByUUID(t2TableId);
+    List<LocatedTablet> tablets = t2.getTabletsLocations(10000);
+    assertEquals(1, tablets.size());
+    LocatedTablet tablet = tablets.get(0);
+    String oldLeader = tablet.getLeaderReplica().getTsUuid();
+    String newLeader = tablet.getReplicas().stream()
+        .map(LocatedTablet.Replica::getTsUuid)
+        .filter(uuid -> !uuid.equals(oldLeader))
+        .findFirst().get();
+    runProcess(TestUtils.findBinary("yb-admin"), "--master_addresses", masterAddresses,
+        "leader_stepdown", new String(tablet.getTabletId(), StandardCharsets.UTF_8), newLeader);
+    TestUtils.waitFor(() -> {
+      LocatedTablet.Replica leader = t2.getTabletsLocations(10000).get(0).getLeaderReplica();
+      return leader != null && leader.getTsUuid().equals(newLeader);
+    }, 30000 * kMultiplier);
+
+    stmt.execute("INSERT INTO t2 VALUES (101, 1)");
+    stmt.execute("UPDATE t2 SET v = 2 WHERE id = 101");
+    stmt.execute("DELETE FROM t2 WHERE id = 101");
+    stmt.execute("INSERT INTO t1 VALUES (2)");
+
+    for (PgOutputMessage message : receiveUntilCommitOfInsert(stream, "2")) {
+      assertFalse(message.toString(), message instanceof PgOutputRelationMessage
+          && ((PgOutputRelationMessage) message).name.equals("t2"));
+    }
+
+    stream.close();
+    conn.close();
+    colConn.close();
   }
 }

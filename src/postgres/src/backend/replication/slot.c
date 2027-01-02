@@ -4048,18 +4048,66 @@ WaitForStandbyConfirmation(XLogRecPtr wait_for_lsn)
 	ConditionVariableCancelSleep();
 }
 
+/*
+ * Read the slot again and add the replica identities of the tables that joined
+ * its stream since it was last read.  An identity already in use is kept.
+ */
+static void
+YbAddNewReplicaIdentities(void)
+{
+	YbcReplicationSlotDescriptor *yb_replication_slot;
+
+	YBCGetReplicationSlot(NameStr(MyReplicationSlot->data.name),
+						  &yb_replication_slot, /* if_exists */ false);
+
+	for (int i = 0; i < yb_replication_slot->replica_identities_count; i++)
+	{
+		YbcPgReplicaIdentityDescriptor *desc = &yb_replication_slot->replica_identities[i];
+		YbcPgReplicaIdentityDescriptor *value;
+		bool		found;
+
+		value = hash_search(MyReplicationSlot->data.yb_replica_identities,
+							&desc->table_oid, HASH_ENTER, &found);
+		if (!found)
+			value->identity_type = desc->identity_type;
+	}
+
+	pfree(yb_replication_slot);
+}
+
+/*
+ * Get the replica identity that the slot's stream uses for the table, which can
+ * differ from the one in pg_class.
+ *
+ * The master adds every new table of the database to the stream, but the
+ * identities in MyReplicationSlot are read only when the slot is acquired and
+ * when the publication's table list is refreshed.  Neither has to happen before
+ * the rows of a new table arrive: a colocated tablet returns the rows of all
+ * its tables in the stream, including those outside the publication.  So a
+ * table that is not found is looked up in the current state of the slot.
+ */
 char
 YBCGetReplicaIdentityForRelation(Oid relid)
 {
 	Assert(MyReplicationSlot);
 	Assert(MyReplicationSlot->data.yb_replica_identities);
 
-	bool		found;
 	YbcPgReplicaIdentityDescriptor *value;
 
 	value = hash_search(MyReplicationSlot->data.yb_replica_identities, &relid,
-						HASH_FIND, &found);
+						HASH_FIND, NULL);
+	if (!value)
+	{
+		YbAddNewReplicaIdentities();
+		value = hash_search(MyReplicationSlot->data.yb_replica_identities,
+							&relid, HASH_FIND, NULL);
+	}
 
-	Assert(found);
+	if (!value)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("replication slot \"%s\" has no replica identity for table %u",
+						NameStr(MyReplicationSlot->data.name), relid)));
+
 	return value->identity_type;
 }
