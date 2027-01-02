@@ -240,6 +240,13 @@ message GetConsistentChangesResponsePB {
   // Aborted subtransactions of the transactions whose BEGIN records the virtual WAL read for this
   // response, keyed by DocDB transaction id.
   map<string, CDCSDKAbortedSubtxnsPB> aborted_subtxns = 8;
+
+  // The virtual WAL's safe time after this response: every transaction committing below it is in
+  // this response or an earlier one, and the virtual WAL drops any record arriving later that
+  // commits below it.  It moves with every poll of the tablets, whether or not anything was
+  // written.  Set only with cdcsdk_update_restart_time_when_nothing_to_stream on, which the
+  // dropping depends on.
+  optional uint64 safe_time = 9;
 }
 
 message CDCSDKAbortedSubtxnsPB {
