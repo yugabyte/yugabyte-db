@@ -8192,14 +8192,19 @@
     "id" : 28,
     "targets" : [ {
       "hide" : false,
+      "legendFormat" : "Instance baseline",
+      "expr" : "avg(avg_over_time({node_prefix=~\"$dbcluster\", saved_name=\"universe_node_disk_baseline_throughput\"}[300s])) by (saved_name)",
+      "refId" : "A"
+    }, {
+      "hide" : false,
       "legendFormat" : "Read",
       "expr" : "avg(avg_over_time({node_prefix=~\"$dbcluster\", saved_name=\"node_disk_read_bytes_irate\"}[300s])) by (saved_name)",
-      "refId" : "A"
+      "refId" : "B"
     }, {
       "hide" : false,
       "legendFormat" : "Write",
       "expr" : "avg(avg_over_time({node_prefix=~\"$dbcluster\", saved_name=\"node_disk_write_bytes_irate\"}[300s])) by (saved_name)",
-      "refId" : "B"
+      "refId" : "C"
     } ],
     "gridPos" : {
       "w" : 12,
@@ -8670,6 +8675,11 @@
       "legendFormat" : "Provisioned",
       "expr" : "avg(avg_over_time({node_prefix=~\"$dbcluster\", saved_name=\"ybp_universe_node_provisioned_iops\"}[300s])) by (saved_name)",
       "refId" : "C"
+    }, {
+      "hide" : false,
+      "legendFormat" : "Instance baseline",
+      "expr" : "avg(avg_over_time({node_prefix=~\"$dbcluster\", saved_name=\"universe_node_disk_baseline_iops\"}[300s])) by (saved_name)",
+      "refId" : "D"
     } ],
     "gridPos" : {
       "w" : 12,

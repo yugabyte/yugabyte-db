@@ -25,6 +25,7 @@ import com.yugabyte.yw.common.AccessKeyRotationUtil;
 import com.yugabyte.yw.common.AccessManager;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.KubernetesUtil;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ReleaseContainer;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.Util;
@@ -40,11 +41,15 @@ import com.yugabyte.yw.models.AccessKeyId;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.ImageBundle;
 import com.yugabyte.yw.models.ImageBundle.ImageBundleType;
+import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
+import com.yugabyte.yw.models.InstanceTypeKey;
 import com.yugabyte.yw.models.KmsConfig;
 import com.yugabyte.yw.models.KmsHistory;
 import com.yugabyte.yw.models.KmsHistoryId.TargetType;
 import com.yugabyte.yw.models.Metric;
 import com.yugabyte.yw.models.NodeInstance;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.filters.MetricFilter;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
@@ -54,6 +59,7 @@ import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -84,6 +90,8 @@ public class UniverseMetricProvider implements MetricsProvider {
 
   @Inject ReleaseManager releaseManager;
 
+  @VisibleForTesting static final String INSTANCE_TYPE_LABEL = "instance_type";
+
   private static final List<PlatformMetrics> UNIVERSE_METRICS =
       ImmutableList.of(
           PlatformMetrics.UNIVERSE_EXISTS,
@@ -97,6 +105,8 @@ public class UniverseMetricProvider implements MetricsProvider {
           PlatformMetrics.UNIVERSE_REPLICATION_FACTOR,
           PlatformMetrics.UNIVERSE_NODE_PROVISIONED_IOPS,
           PlatformMetrics.UNIVERSE_NODE_PROVISIONED_THROUGHPUT,
+          PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_THROUGHPUT,
+          PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS,
           PlatformMetrics.UNIVERSE_RELEASE_FILES_STATUS,
           PlatformMetrics.UNIVERSE_ACTIVE_TASK_CODE,
           PlatformMetrics.UNIVERSE_MOUNT_POINT,
@@ -117,6 +127,8 @@ public class UniverseMetricProvider implements MetricsProvider {
     boolean vmOsPatchingEnabled = confGetter.getGlobalConf(GlobalConfKeys.enableVMOSPatching);
     // Image bundles of the universes seen so far, fetched once per run. Null for a missing one.
     Map<UUID, ImageBundle> imageBundleMap = new HashMap<>();
+    // Instance types of the nodes seen so far, fetched once per run. Null for a missing one.
+    Map<InstanceTypeKey, InstanceType> instanceTypeMap = new HashMap<>();
 
     String ybaVersion = ConfigHelper.getCurrentVersion(environment);
     Map<String, ReleaseContainer> releaseContainers =
@@ -289,6 +301,7 @@ public class UniverseMetricProvider implements MetricsProvider {
             boolean isK8SUniverse = Util.isKubernetesBasedUniverse(universe);
             Map<UUID, Map<String, Object>> finalUniverseOverridesAZMap =
                 isK8SUniverse ? getFinalOverridesForAllZones(universe, primaryUserIntent) : null;
+            Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(universe);
             for (NodeDetails nodeDetails : universe.getUniverseDetails().nodeDetailsSet) {
               if (nodeDetails.cloudInfo == null || nodeDetails.cloudInfo.private_ip == null) {
                 // Node IP is missing - node is being created
@@ -427,6 +440,16 @@ public class UniverseMetricProvider implements MetricsProvider {
                             "node_export",
                             throughput));
                   }
+                  if (!isK8SUniverse) {
+                    createBaselineDiskMetrics(
+                            customer,
+                            universe,
+                            nodeDetails,
+                            nodeInstance,
+                            providerGetter,
+                            instanceTypeMap)
+                        .forEach(universeGroup::metric);
+                  }
                   if (isK8SUniverse) {
                     double cpuCoreCount =
                         KubernetesUtil.getCoreCountForUniverseForServer(
@@ -554,6 +577,84 @@ public class UniverseMetricProvider implements MetricsProvider {
           metrics.add(mountPointMetric(customer, universe, otherMount.trim(), "other"));
         }
       }
+    }
+    return metrics;
+  }
+
+  /**
+   * Baseline disk throughput (in bytes/s) and IOPS of the node's instance type, for the node's
+   * storage type. A value is left out when its limit is unknown or not positive, so the node never
+   * alerts on it.
+   */
+  @VisibleForTesting
+  List<Metric> createBaselineDiskMetrics(
+      Customer customer,
+      Universe universe,
+      NodeDetails nodeDetails,
+      NodeInstance nodeInstance,
+      Function<NodeDetails, Provider> providerGetter,
+      Map<InstanceTypeKey, InstanceType> instanceTypeMap) {
+    UserIntent userIntent = universe.getUserIntentForNode(nodeDetails);
+    String instanceTypeCode = userIntent.getInstanceTypeForNode(nodeDetails);
+    DeviceInfo deviceInfo = userIntent.evaluateDeviceInfoForNode(nodeDetails);
+    if (instanceTypeCode == null || deviceInfo == null) {
+      return Collections.emptyList();
+    }
+    Provider provider;
+    try {
+      provider = providerGetter.apply(nodeDetails);
+    } catch (PlatformServiceException e) {
+      log.warn("Cannot resolve the provider of node {}", nodeDetails.nodeName, e);
+      return Collections.emptyList();
+    }
+    UUID providerUuid = provider.getUuid();
+    // Instance-store data disks have no storage type, so the lookup below would fall back to the
+    // AWS entry with no storage type, which is the EBS-optimized baseline. That baseline doesn't
+    // limit local NVMe, and the alerts sum I/O across every device, so leave these nodes out.
+    if (deviceInfo.storageType == null
+        && UniverseDefinitionTaskParams.hasEphemeralStorage(
+            provider.getCloudCode(), instanceTypeCode, deviceInfo)) {
+      return Collections.emptyList();
+    }
+    InstanceTypeKey key = InstanceTypeKey.create(instanceTypeCode, providerUuid);
+    if (!instanceTypeMap.containsKey(key)) {
+      instanceTypeMap.put(key, InstanceType.get(providerUuid, instanceTypeCode));
+    }
+    InstanceType instanceType = instanceTypeMap.get(key);
+    if (instanceType == null || instanceType.getInstanceTypeDetails() == null) {
+      return Collections.emptyList();
+    }
+    BaselineDiskLimit baseline =
+        instanceType.getInstanceTypeDetails().getBaselineDiskLimit(deviceInfo.storageType);
+    if (baseline == null) {
+      return Collections.emptyList();
+    }
+    List<Metric> metrics = new ArrayList<>();
+    if (baseline.throughputMBps != null && baseline.throughputMBps > 0) {
+      metrics.add(
+          createNodeMetric(
+                  customer,
+                  universe,
+                  PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_THROUGHPUT,
+                  nodeDetails,
+                  nodeInstance,
+                  nodeDetails.nodeExporterPort,
+                  "node_export",
+                  baseline.throughputMBps * 1_000_000)
+              .setLabel(INSTANCE_TYPE_LABEL, instanceTypeCode));
+    }
+    if (baseline.iops != null && baseline.iops > 0) {
+      metrics.add(
+          createNodeMetric(
+                  customer,
+                  universe,
+                  PlatformMetrics.UNIVERSE_NODE_DISK_BASELINE_IOPS,
+                  nodeDetails,
+                  nodeInstance,
+                  nodeDetails.nodeExporterPort,
+                  "node_export",
+                  baseline.iops)
+              .setLabel(INSTANCE_TYPE_LABEL, instanceTypeCode));
     }
     return metrics;
   }

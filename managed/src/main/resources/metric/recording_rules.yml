@@ -42,6 +42,22 @@ groups:
         labels:
           saved_name: node_disk_write_bytes_irate
 
+      # The YBA scrape sets exported_instance to <ip>:<port>; the panels' node filter and split by
+      # node expect the node name there, as on the node_exporter series.
+      - record: universe_node_disk_baseline_iops
+        expr:
+          "label_replace(ybp_universe_node_disk_baseline_iops,
+          'exported_instance', '$1', 'node_name', '(.*)')"
+        labels:
+          saved_name: universe_node_disk_baseline_iops
+
+      - record: universe_node_disk_baseline_throughput
+        expr:
+          "label_replace(ybp_universe_node_disk_baseline_throughput,
+          'exported_instance', '$1', 'node_name', '(.*)')"
+        labels:
+          saved_name: universe_node_disk_baseline_throughput
+
       - record: container_cpu_usage
         expr:
           "avg(irate(container_cpu_usage_seconds_total[{{ range }}])) by (container_name, pod_name, namespace) /
