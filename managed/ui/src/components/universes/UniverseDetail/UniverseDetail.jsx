@@ -53,6 +53,7 @@ import {
   SupportBundleReadyWatcher
 } from '../../../redesign/features/universe/universe-actions/support-bundle';
 import { XClusterReplication } from '../../xcluster/XClusterReplication';
+import { UniverseOverviewRedesign } from '../../../redesign/features/universe/universe-overview/UniverseOverviewRedesign';
 import { EnablePerfAdvisorModal } from '../../../redesign/features/universe/universe-actions/enable-perf-advisor/EnablePerfAdvisorModal';
 import { PaRegistrationMode } from '../../../redesign/features/PerfAdvisor/api';
 import { EncryptionAtRest } from '../../../redesign/features/universe/universe-actions/encryption-at-rest/EncryptionAtRest';
@@ -320,6 +321,10 @@ class UniverseDetail extends Component {
       !isUpdateInProgress &&
         !universePaused &&
         this.props.getUniverseLbState(this.props.params.uuid);
+      const { features } = this.props.customer.currentCustomer.data;
+      if (!isDisabled(features, 'universes.details.health')) {
+        this.props.getHealthCheck(this.props.params.uuid);
+      }
     }
     if (
       getPromiseState(currentUniverse).isSuccess() &&
@@ -921,13 +926,34 @@ class UniverseDetail extends Component {
             unmountOnExit={true}
             disabled={isDisabled(currentCustomer.data.features, 'universes.details.overview')}
           >
-            <UniverseOverviewContainerNew
-              width={width}
-              universe={universe}
-              updateAvailable={updateAvailable}
-              showSoftwareUpgradesModal={showSoftwareUpgradesModal}
-              universeLbState={universeLbState}
-            />
+            {runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_MULTI_PROVIDER_UI) ? (
+              <>
+                <UniverseOverviewContainerNew
+                  bannersOnly
+                  universe={universe}
+                  updateAvailable={updateAvailable}
+                  showSoftwareUpgradesModal={showSoftwareUpgradesModal}
+                />
+                <UniverseOverviewRedesign
+                  universeUUID={universe.currentUniverse.data.universeUUID}
+                  universeLbState={universeLbState}
+                  healthCheck={universe.healthCheck}
+                  hasSettingsTab={!!isV2EditUniverseUIEnabled && !isReadOnlyUniverse}
+                  hasHealthTab={
+                    !isReadOnlyUniverse &&
+                    isNotHidden(currentCustomer.data.features, 'universes.details.health')
+                  }
+                />
+              </>
+            ) : (
+              <UniverseOverviewContainerNew
+                width={width}
+                universe={universe}
+                updateAvailable={updateAvailable}
+                showSoftwareUpgradesModal={showSoftwareUpgradesModal}
+                universeLbState={universeLbState}
+              />
+            )}
           </Tab.Pane>
         ),
 

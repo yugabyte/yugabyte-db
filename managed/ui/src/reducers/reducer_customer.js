@@ -399,7 +399,8 @@ export default function (state = INITIAL_STATE, action) {
         ...state,
         alerts: {
           alertsList: [],
-          updated: Date.now()
+          // Null lets the redesigned Health Check card tell a failed fetch from "no alerts".
+          updated: null
         }
       };
     case GET_ALERT_CHANNELS:

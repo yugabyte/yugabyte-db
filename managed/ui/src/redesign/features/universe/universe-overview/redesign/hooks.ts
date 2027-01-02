@@ -1,0 +1,26 @@
+// Copyright YugabyteDB, Inc.
+
+import { useQueries, useQuery } from 'react-query';
+import { api, instanceTypeQueryKey, providerQueryKey } from '../../../../helpers/api';
+import { NodeType } from './utils';
+
+export const useProviders = () => {
+  const { data } = useQuery(providerQueryKey.ALL, () => api.fetchProviderList());
+  return (data ?? []) as any[];
+};
+
+// Looks up numCores/memSizeGB for each node's instance type; react-query dedupes per provider.
+export const useInstanceSpecs = (nodeTypes: NodeType[], arch?: string) => {
+  const providerUUIDs = Array.from(new Set(nodeTypes.map((n) => n.providerUUID)));
+  const results = useQueries(
+    providerUUIDs.map((uuid) => ({
+      queryKey: [...instanceTypeQueryKey.provider(uuid), arch],
+      queryFn: () => api.fetchInstanceTypes(uuid, arch)
+    }))
+  );
+  const specOf = (n: NodeType) =>
+    results[providerUUIDs.indexOf(n.providerUUID)]?.data?.find(
+      (t) => t.instanceTypeCode === n.instanceType
+    );
+  return { specOf };
+};

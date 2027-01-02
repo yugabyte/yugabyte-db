@@ -22,7 +22,7 @@ import { getFeatureState } from '../../../utils/LayoutUtils';
 import './OverviewMetrics.scss';
 
 // TODO set predefined defaults another way not to share defaults this way
-const OVERVIEW_METRICS_INTERVAL_MS = 15000;
+export const OVERVIEW_METRICS_INTERVAL_MS = 15000;
 
 const panelTypes = {
   overview: {

@@ -598,10 +598,15 @@ class ApiService {
     return axios.post<InstanceType>(requestUrl, instanceType).then((response) => response.data);
   };
 
-  fetchInstanceTypes = (providerUUID: string | undefined): Promise<InstanceType[]> => {
+  fetchInstanceTypes = (
+    providerUUID: string | undefined,
+    arch?: string
+  ): Promise<InstanceType[]> => {
     if (providerUUID) {
       const requestUrl = `${ROOT_URL}/customers/${this.getCustomerId()}/providers/${providerUUID}/instance_types`;
-      return axios.get<InstanceType[]>(requestUrl).then((response) => response.data);
+      return axios
+        .get<InstanceType[]>(requestUrl, { params: { arch } })
+        .then((response) => response.data);
     } else {
       return Promise.reject('Failed to fetch instance types. No provider UUID provided.');
     }
