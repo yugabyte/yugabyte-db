@@ -1275,6 +1275,9 @@ public enum TaskType {
   PGUpgradeTServerCheck(
       com.yugabyte.yw.commissioner.tasks.subtasks.check.PGUpgradeTServerCheck.class),
 
+  ValidateGFlagsOnTargetVersion(
+      com.yugabyte.yw.commissioner.tasks.subtasks.check.ValidateGFlagsOnTargetVersion.class),
+
   CleanUpPGUpgradeDataDir(
       com.yugabyte.yw.commissioner.tasks.subtasks.CleanUpPGUpgradeDataDir.class),
 

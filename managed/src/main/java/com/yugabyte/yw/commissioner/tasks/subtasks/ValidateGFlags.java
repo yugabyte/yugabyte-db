@@ -213,10 +213,17 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
     }
     errors.addAll(clusterFailures);
     if (!errors.isEmpty()) {
-      String errorMsg = String.join("; ", errors);
-      log.error(errorMsg);
-      throw new PlatformServiceException(BAD_REQUEST, errorMsg);
+      onValidationFailure(hasRejections, String.join("; ", errors));
     }
+  }
+
+  /**
+   * @param hasRejections true if the DB rejected the flags in some AZ, false if they could not be
+   *     validated.
+   */
+  protected void onValidationFailure(boolean hasRejections, String errorMsg) {
+    log.error(errorMsg);
+    throw new PlatformServiceException(BAD_REQUEST, errorMsg);
   }
 
   /** Returns the cluster's AZ failures as one message, or null if every AZ was validated. */
@@ -510,7 +517,8 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
     return gflags;
   }
 
-  private Map<String, String> filterUndefokFlags(Map<String, String> gflags) {
+  /** Drops flags listed in undefok, as the running version may not know them. */
+  protected Map<String, String> filterUndefokFlags(Map<String, String> gflags) {
     Set<String> undefokFlags = GFlagsUtil.extractUndefokFlags(gflags);
 
     if (undefokFlags.isEmpty()) {
@@ -570,7 +578,7 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
     }
   }
 
-  private Map<String, String> validateGFlagsWithYBServerBinary(
+  protected Map<String, String> validateGFlagsWithYBServerBinary(
       Map<String, String> gflags,
       Universe universe,
       ServerType serverType,
@@ -578,29 +586,7 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
       Map<String, GFlagDetails> gflagMeta) {
     Map<String, String> serverGFlagsValidationErrors = new HashMap<>();
 
-    Provider provider = Util.getProviderForNode(node, universe);
-
-    String cliPath;
-    if (provider.getCloudCode() == CloudType.local) {
-      LocalCloudInfo localCloudInfo = CloudInfoInterface.get(provider);
-      String yugabyteBinDir = localCloudInfo.getYugabyteBinDir();
-      if (serverType == ServerType.MASTER) {
-        cliPath = yugabyteBinDir + "/yb-master";
-      } else if (serverType == ServerType.TSERVER) {
-        cliPath = yugabyteBinDir + "/yb-tserver";
-      } else {
-        return serverGFlagsValidationErrors;
-      }
-    } else {
-      String ybHomeDir = nodeUniverseManager.getYbHomeDir(node, universe);
-      if (serverType == ServerType.MASTER) {
-        cliPath = ybHomeDir + "/master/bin/yb-master";
-      } else if (serverType == ServerType.TSERVER) {
-        cliPath = ybHomeDir + "/tserver/bin/yb-tserver";
-      } else {
-        return serverGFlagsValidationErrors;
-      }
-    }
+    String cliPath = getYbServerBinaryPath(universe, serverType, node);
 
     ShellProcessContext shellContext =
         ShellProcessContext.builder()
@@ -692,6 +678,18 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
       }
     }
     return serverGFlagsValidationErrors;
+  }
+
+  protected String getYbServerBinaryPath(
+      Universe universe, ServerType serverType, NodeDetails node) {
+    String binary = serverType == ServerType.MASTER ? "yb-master" : "yb-tserver";
+    Provider provider = Util.getProviderForNode(node, universe);
+    if (provider.getCloudCode() == CloudType.local) {
+      LocalCloudInfo localCloudInfo = CloudInfoInterface.get(provider);
+      return localCloudInfo.getYugabyteBinDir() + "/" + binary;
+    }
+    String processDir = serverType == ServerType.MASTER ? "/master" : "/tserver";
+    return nodeUniverseManager.getYbHomeDir(node, universe) + processDir + "/bin/" + binary;
   }
 
   // gflags prints its errors at the start of a line ("ERROR: failed validation ..."). Anywhere

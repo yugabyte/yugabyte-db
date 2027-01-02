@@ -65,6 +65,11 @@ public class PGUpgradeTServerCheckTest extends CommissionerBaseTest {
   public void setUp() {
     mockClient = mock(YBClientApi.class);
     when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
+    lenient()
+        .when(
+            mockNodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class), anyList(), eq(false)))
+        .thenReturn(ShellResponse.create(0, "Command output:\nnot-usable"));
   }
 
   @Test

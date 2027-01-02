@@ -8,6 +8,7 @@ import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.NodeUniverseContext;
+import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
@@ -75,7 +76,7 @@ public class CheckNodeDataDirDiskSpace extends NodeTaskBase {
     if (providerType == CloudType.kubernetes) {
       throw new RuntimeException("Kubernetes provider not supported");
     }
-    availableBytes = getAvailableSpaceVM(universe, node, dataDir);
+    availableBytes = getAvailableBytes(nodeUniverseManager, universe, node, dataDir);
 
     if (availableBytes < requiredBytes) {
       String message =
@@ -95,12 +96,18 @@ public class CheckNodeDataDirDiskSpace extends NodeTaskBase {
         requiredBytes);
   }
 
-  private long getAvailableSpaceVM(Universe universe, NodeDetails node, String dataDir) {
+  /** Free bytes on the disk that holds {@code dataDir}, on a VM or a pod. */
+  public static long getAvailableBytes(
+      NodeUniverseManager nodeUniverseManager,
+      Universe universe,
+      NodeDetails node,
+      String dataDir) {
+    // -P keeps each filesystem on one line, however long the device name is.
     // Use double quotes for awk script so single-quote stripping (e.g. by node-agent) doesn't break
     // it
     List<String> command =
         ImmutableList.of(
-            "/bin/bash", "-c", "df -k " + dataDir + " 2>/dev/null | awk \"FNR==2 {print \\$4}\"");
+            "/bin/bash", "-c", "df -Pk " + dataDir + " 2>/dev/null | awk \"FNR==2 {print \\$4}\"");
     ShellProcessContext context =
         ShellProcessContext.builder().logCmdOutput(true).timeoutSecs(DF_TIMEOUT_SECS).build();
 
@@ -119,7 +126,7 @@ public class CheckNodeDataDirDiskSpace extends NodeTaskBase {
     return parseAvailableKbToBytes(node.nodeName, dataDir, output);
   }
 
-  private long parseAvailableKbToBytes(String nodeName, String dataDir, String output) {
+  private static long parseAvailableKbToBytes(String nodeName, String dataDir, String output) {
     // Command outputs only awk 'FNR==2 {print $4}' = single number (available KB)
     String line = StringUtils.strip(output);
     if (StringUtils.isBlank(line)) {
