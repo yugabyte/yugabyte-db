@@ -20,4 +20,4 @@ YugabyteDB implements **admission control** to ensure that a heavily loaded clus
 | :--- | :--- | :--- |
 | [Connection management](limiting-connections) | `CLUSTER WIDE`<br/>`PER USER`<br/>`PER DATABASE` | Limit the number of connections that can be established in a cluster. |
 | [Write-heavy workloads](write-heavy-workloads) | `CLUSTER WIDE` | In scenarios where the write throughput can be very high, ensure that the cluster does not get overloaded, resulting in an outage. |
-| [Transaction priorities](transaction-priority) | `CLUSTER WIDE` | Enables fine-grained control over which transactions should be given higher priority. |
+| [Transaction priorities](transaction-priority) | `CLUSTER WIDE` | Deprecated. Enables fine-grained control over which transactions should be given higher priority. |

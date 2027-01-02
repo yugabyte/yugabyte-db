@@ -211,9 +211,17 @@ Set this to a duration (for example, `'10s or 1000'`) to limit delays in transac
 
 ##### yb_transaction_priority_lower_bound
 
+{{<tags/feature/deprecated>}}
+
+Deprecated. In a future release, this parameter will have no effect.
+
 Set this to values in the range `[0.0 - 1.0]` to set the lower bound of the dynamic priority assignment. See [Optimistic concurrency control](../transactions-performance-ysql/#optimistic-concurrency-control).
 
 ##### yb_transaction_priority_upper_bound
+
+{{<tags/feature/deprecated>}}
+
+Deprecated. In a future release, this parameter will have no effect.
 
 Set this to values in the range `[0.0 - 1.0]` to set the upper bound of the dynamic priority assignment. See [Optimistic concurrency control](../transactions-performance-ysql/#optimistic-concurrency-control).
 

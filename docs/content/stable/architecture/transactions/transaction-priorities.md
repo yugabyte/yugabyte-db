@@ -22,6 +22,10 @@ type: docs
 
 </ul>
 
+{{< warning title="Deprecated" >}}
+The `yb_transaction_priority_lower_bound` and `yb_transaction_priority_upper_bound` parameters are deprecated. Do not use them in new applications. In a future release, all YSQL transactions will have the same priority, and setting these parameters will have no effect. With the default [Wait-on-Conflict](../concurrency-control/#wait-on-conflict) policy, conflicting transactions wait for each other instead of being aborted based on priority.
+{{< /warning >}}
+
 When using the [Fail-on-Conflict](../concurrency-control/#fail-on-conflict) concurrency control policy, transactions are assigned priorities that help decide which transactions should be aborted in case of conflict.
 
 There are two priority buckets, each having a priority range of [reals](https://www.postgresql.org/docs/15/datatype.html) in [0, 1] as follows:

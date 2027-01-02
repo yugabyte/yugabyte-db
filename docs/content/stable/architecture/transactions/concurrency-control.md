@@ -28,7 +28,7 @@ If a conflict occurs, a transaction with the lower priority is aborted. There ar
 - **Wound:** If T1 has a higher priority than all the other conflicting transactions, T1 will abort them and make progress.
 - **Die:** If any other conflicting transaction has an equal or higher priority than T1, T1 will abort itself.
 
-Suppose you have a table with some data in it. The following examples describe the wound and die approaches when a conflict occurs. To run them, set the YB-TServer flag `enable_wait_queues=false`; with the default (`true`), YSQL uses [Wait-on-Conflict](#wait-on-conflict) and the transactions wait instead.
+Suppose you have a table with some data in it. The following examples describe the wound and die approaches when a conflict occurs. To run them, set the YB-TServer flag `enable_wait_queues=false`; with the default (`true`), YSQL uses [Wait-on-Conflict](#wait-on-conflict) and the transactions wait instead. The examples use the [deprecated](../transaction-priorities/) `yb_transaction_priority_lower_bound` and `yb_transaction_priority_upper_bound` parameters to make the outcome predictable.
 
 ```sql
 create table test (k int primary key, v int);
