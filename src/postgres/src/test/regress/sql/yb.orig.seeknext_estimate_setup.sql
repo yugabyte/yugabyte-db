@@ -12,9 +12,9 @@ set client_min_messages to 'warning';
 -- Colocation IDs are random, and the relation that holds the highest ID
 -- ends the tablet: a backward scan's bound seek lands past the last key and
 -- PreparePrev falls back to SeekToLast, one seek more and one prev fewer
--- than between other relations, which moves 27010/28010 inside their
--- tolerance.  tablet_last takes the highest ID so that no measured relation
--- ends the tablet; tablet_first takes the lowest, where no count moved.
+-- than between other relations, so the counts would depend on the IDs.
+-- tablet_last takes the highest ID so that no measured relation ends the
+-- tablet, and tablet_first takes the lowest so that none starts it.
 create table tablet_first (k int primary key) with (colocation_id = 16384);
 create table tablet_last (k int primary key) with (colocation_id = 4294967295);
 insert into tablet_first values (1);
@@ -324,6 +324,26 @@ create table ptC (like pt including constraints including indexes including stat
 alter table ptC alter column c set statistics 200;
 insert into ptC select * from pt;
 analyze ptC;
+
+-- A two-column prefix (a, b) where nine of ten groups hold one row and the
+-- tenth holds two.  pu_ab has the same purpose as pt_ab.
+create table pu (
+    a int,
+    b int,
+    c int,
+    primary key (a asc, b asc, c asc)
+) with (colocation = off);
+
+insert into pu select i / 50, i % 50, c from generate_series(0, 9999) i, generate_series(1, 2) c where c = 1 or i % 10 = 0;
+
+create statistics pu_ab (ndistinct) on a, b from pu;
+
+analyze pu;
+
+create table puC (like pu including constraints including indexes including statistics)
+    with (colocation = on);
+insert into puC select * from pu;
+analyze puC;
 
 -- Hash-sharded primary key: the hash code leads the prefix, so a distinct scan
 -- on h skips from hash group to hash group inside each tablet.  Hash-sharded

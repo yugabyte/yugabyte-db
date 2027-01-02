@@ -15,10 +15,10 @@ delete from queries;
 --   8xxxx: distinct index scans (groups per page): 801xx/802xx forward and
 --          backward Distinct Index Only Scans over the seeknext-style
 --          columns, 803xx/804xx Distinct Index Scans on a composite primary
---          key's prefix, 805xx-808xx the same scans without DISTINCT; +1000
---          for the colocated tables.  Scan kind 6 in 1xxxx and 4 in
---          3xxxx/4xxxx are Distinct Index Only Scans on ce.r(a); kinds 7 and
---          5 are the same scans without DISTINCT.
+--          key's prefix, 805xx-808xx scans without DISTINCT; +1000 for the
+--          colocated tables.  Scan kind 6 in 1xxxx and 4 in 3xxxx/4xxxx are
+--          Distinct Index Only Scans on ce.r(a), kinds 8 and 6 the same scans
+--          backward, and kinds 7 and 5 the forward scans without DISTINCT.
 --   9xxxx: filters on dependent columns under dependency statistics (PK
 --          Index Scan, non-PK Index Scan, Index Only Scan); +1000 for the
 --          colocated table.
@@ -43,23 +43,30 @@ scans(qidoff, target, predicol) as (
            (4, 'ybctid, *',  'pk'),  -- Index Scan using PK index
            (5, 'ybctid, v',  'b'),   -- Index Scan using non-PK index
            (6, 'distinct a', 'a'),   -- Distinct Index Only Scan on non-PK index
-           (7, 'a', 'a')             -- the same scan without DISTINCT
+           (7, 'a', 'a'),            -- the same scan without DISTINCT
+           (8, 'distinct a', 'a')    -- scan 6 backward
 )
 select
     10000 + r.qidrel + rng.qidbase + s.qidoff as qid,
     'select ' || s.target || ' from ' || r.rel || ' where ' ||
-    replace(rng.predicate, '##COL##', s.predicol) as query
-from relations r, ranges rng, scans s;
+    replace(rng.predicate, '##COL##', s.predicol) ||
+    case when s.qidoff = 8 then ' order by a desc' else '' end as query
+from relations r, ranges rng, scans s
+-- an equality makes the ORDER BY redundant, so scan 8 would repeat scan 6
+where not (s.qidoff = 8 and rng.qidbase = 100);
 
--- Distinct Index Only Scans over bl: two groups of about 6000 rows, and the
--- same scans without DISTINCT.  Column c is unique, and a one-row-per-group
--- distinct scan ties with the plain scan, which the Unique above the distinct
--- path then loses; it is not listed.
+-- Distinct Index Only Scans over bl, forward and backward: two groups of about
+-- 6000 rows, and the forward scans without DISTINCT.  Column c is unique and is
+-- not listed: a forward one-row-per-group distinct scan ties with the plain
+-- scan and then loses by the cost of the Unique that a distinct plan adds, and
+-- a backward one costs more.
 insert into queries values
     (10902, $$select distinct bl from ce.r$$),
     (10903, $$select bl from ce.r$$),
+    (10904, $$select distinct bl from ce.r order by bl desc$$),
     (11902, $$select distinct bl from ce.rC$$),
-    (11903, $$select bl from ce.rC$$);
+    (11903, $$select bl from ce.rC$$),
+    (11904, $$select distinct bl from ce.rC order by bl desc$$);
 
 -- generate colocation x scan kind x filter combination queries:
 -- (index cond, +storage [index] filter, +storage table filter, +local filter)
@@ -108,12 +115,15 @@ in_list(qidoff, target, predicol, items) as (
            (4, 'distinct a', 'a',
             '1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345'),
            (5, 'a', 'a',
+            '1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345'),
+           (6, 'distinct a', 'a',    -- scan 4 backward
             '1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345')
 )
 select
     30000 + r.qidrel + il.qidoff as qid,
     'select ' || il.target || ' from ' || r.rel
-    || ' where ' || il.predicol || ' in (' || il.items || ')' as query
+    || ' where ' || il.predicol || ' in (' || il.items || ')'
+    || case when il.qidoff = 6 then ' order by a desc' else '' end as query
 from relations r, in_list il;
 
 -- IN-list queries with tightly clustered first-key matches (single scan page).
@@ -127,12 +137,14 @@ in_list(qidoff, target, predicol, items) as (
            (2, 'v', 'b',  '1, 2, 3, 4, 5, 6, 7, 8'),
            (3, 'b', 'b', '1, 2, 3, 4, 5, 6, 7, 8'),
            (4, 'distinct a', 'a', '1, 2, 3, 4, 5, 6, 7, 8'),
-           (5, 'a', 'a', '1, 2, 3, 4, 5, 6, 7, 8')
+           (5, 'a', 'a', '1, 2, 3, 4, 5, 6, 7, 8'),
+           (6, 'distinct a', 'a', '1, 2, 3, 4, 5, 6, 7, 8')  -- scan 4 backward
 )
 select
     40000 + r.qidrel + il.qidoff as qid,
     'select ' || il.target || ' from ' || r.rel
-    || ' where ' || il.predicol || ' in (' || il.items || ')' as query
+    || ' where ' || il.predicol || ' in (' || il.items || ')'
+    || case when il.qidoff = 6 then ' order by a desc' else '' end as query
 from relations r, in_list il;
 
 -- queries from yb.orig.cardinality_estimate_consistency (single index scan only).
@@ -182,12 +194,17 @@ from colocations c_colo,
      columns c
 where not (s.is_only_scan and c.col = 'pk');
 
--- distinct index scans over the seeknext-style columns: f3 skips with nexts
--- (group size at the forward seek-forward threshold), the rest with a seek
--- per group; dv1 is a single group.  f1's one-row groups tie with the plain
--- scan and are left out, and so is backward f3, whose plan changes with the
--- fetch limit while the fetch-limit variants below require it to stay fixed.
--- 805xx/806xx are the same scans without DISTINCT.
+-- distinct index scans over the seeknext-style columns: forward f3 skips with
+-- nexts (group size at the seek-forward threshold), backward f3 and the rest
+-- with a seek per group; dv1 is a single group.  f1's one-row groups are left
+-- out: the forward distinct scan ties with the plain scan, and the backward
+-- one costs more.  Without a hint, the plans of backward f3 and of f4 in both
+-- directions change with the fetch limit, while the fetch-limit variants below
+-- require them to stay fixed.  The hint on 80103, 80202, 80203 and their
+-- colocated twins makes DocDB's seeks, nexts and prevs free for the planner.
+-- The distinct scan, which returns fewer rows, then costs less under every
+-- fetch limit.
+-- 805xx/806xx are the scans of all five columns without DISTINCT.
 insert into queries (qid, query)
 with colocations(colo, qidcolo) as (
     values ('',  0),
@@ -204,13 +221,14 @@ scans(qidbase, is_backward, is_distinct) as (
 )
 select
     80000 + c_colo.qidcolo + s.qidbase + c.col_id as qid,
+    case when s.is_distinct and (c.col = 'f4' or (c.col = 'f3' and s.is_backward))
+        then '/*+Set(cpu_operator_cost 0)*/ ' else '' end ||
     'select ' || case when s.is_distinct then 'distinct ' else '' end || c.col ||
     ' from sn.r' || c_colo.colo ||
     case when s.is_backward then ' order by ' || c.col || ' desc' else '' end as query
 from colocations c_colo,
      scans s,
-     columns c
-where not (s.is_backward and s.is_distinct and c.col = 'f3');
+     columns c;
 
 -- distinct scans on the composite primary key's prefix read the base table
 -- itself (Distinct Index Scan rather than Distinct Index Only Scan).
@@ -219,12 +237,17 @@ insert into queries values
     (80302, $$select distinct g from sn.rp where g <= 100$$),
     (80303, $$select distinct g from sn.rp where g in (1, 100, 1000)$$),
     (80401, $$select distinct g from sn.rp order by g desc$$),
+    (80402, $$select distinct g from sn.rp where g <= 100 order by g desc$$),
+    (80403, $$select distinct g from sn.rp where g in (1, 100, 1000) order by g desc$$),
     (81301, $$select distinct g from sn.rpC$$),
     (81302, $$select distinct g from sn.rpC where g <= 100$$),
     (81303, $$select distinct g from sn.rpC where g in (1, 100, 1000)$$),
-    (81401, $$select distinct g from sn.rpC order by g desc$$);
+    (81401, $$select distinct g from sn.rpC order by g desc$$),
+    (81402, $$select distinct g from sn.rpC where g <= 100 order by g desc$$),
+    (81403, $$select distinct g from sn.rpC where g in (1, 100, 1000) order by g desc$$);
 
--- the same scans without DISTINCT: plain Index Scans on the primary key.
+-- 803xx, 80401 and their colocated twins without DISTINCT: plain Index Scans
+-- on the primary key.
 -- The unbounded ones keep the index's order, since without it they would be
 -- Seq Scans.
 insert into queries values
