@@ -669,3 +669,149 @@ RESET plan_cache_mode;
 \set query ':P /*+ IndexScan(xint_bk xint_bk_idx) */ WITH d AS (DELETE FROM xint_bk WHERE c = 9::bigint RETURNING id) SELECT count(*) FROM d;'
 \i :run_query
 DROP TABLE xint_i2, xint_i4, xint_i8, xint_ref, xint_bk;
+
+-- Values of the column's type that are equal but not identical (GH#40556).
+-- The value must be identical to every stored value it equals, or the
+-- generation expression can tell them apart.  The btree equalimage support
+-- function certifies that for a type's default equality; numeric, float,
+-- interval and bpchar lack it.  The one exception is yb_hash_code(...) or
+-- yb_hash_code(...) % n over plain columns: yb_hash_code hashes the DocDB key
+-- encoding, which drops numeric display scale and bpchar padding.
+SET enable_seqscan = off;
+
+-- Stored generated columns, as in the GH#36121 report.  An expression that
+-- sees numeric display scale (scale, a cast to text before hashing) or
+-- interval units does not derive, and every row is returned.
+-- :Q is the table and the value.
+CREATE TABLE same_num (id int PRIMARY KEY, k numeric,
+    g int GENERATED ALWAYS AS (scale(k)) STORED);
+CREATE TABLE same_numt (id int PRIMARY KEY, k numeric,
+    g int GENERATED ALWAYS AS (yb_hash_code(k::text) % 5) STORED);
+CREATE TABLE same_ivl (id int PRIMARY KEY, k interval,
+    g numeric GENERATED ALWAYS AS (extract(day FROM k)) STORED);
+CREATE INDEX NONCONCURRENTLY ON same_num (g ASC);
+CREATE INDEX NONCONCURRENTLY ON same_numt (g ASC);
+CREATE INDEX NONCONCURRENTLY ON same_ivl (g ASC);
+INSERT INTO same_num VALUES (1, 1), (2, 1.0), (3, 1.00);
+INSERT INTO same_numt VALUES (1, 1), (2, 1.0), (3, 1.00);
+INSERT INTO same_ivl VALUES (1, '1 day'), (2, '24 hours');
+ANALYZE same_num, same_numt, same_ivl;
+\set Q1 'same_num WHERE k = 1'
+\set Q2 'same_numt WHERE k = 1'
+\set Q3 'same_ivl WHERE k = ''1 day'''
+\set query ':P SELECT id FROM :Q ORDER BY id;'
+\i :run_query
+DROP TABLE same_num, same_numt, same_ivl;
+
+-- yb_hash_code(k) % 5 on numeric, bpchar and float columns still derives.
+-- numeric and bpchar return every row.  float returns only the 0 row: the
+-- DocDB encoding keeps the sign of zero, so -0 hashes differently (GH#23815).
+-- :Q is the table and the value.
+CREATE TABLE same_hnum (id int PRIMARY KEY, k numeric,
+    g int GENERATED ALWAYS AS (yb_hash_code(k) % 5) STORED);
+CREATE TABLE same_hbpc (id int PRIMARY KEY, k bpchar,
+    g int GENERATED ALWAYS AS (yb_hash_code(k) % 5) STORED);
+CREATE TABLE same_hflt (id int PRIMARY KEY, k float8,
+    g int GENERATED ALWAYS AS (yb_hash_code(k) % 5) STORED);
+CREATE INDEX NONCONCURRENTLY ON same_hnum (g ASC, k ASC);
+CREATE INDEX NONCONCURRENTLY ON same_hbpc (g ASC, k ASC);
+CREATE INDEX NONCONCURRENTLY ON same_hflt (g ASC, k ASC);
+INSERT INTO same_hnum VALUES (1, 1), (2, 1.0), (3, 1.00);
+INSERT INTO same_hbpc VALUES (1, 'a'), (2, 'a  ');
+INSERT INTO same_hflt VALUES (1, 0), (2, '-0');
+ANALYZE same_hnum, same_hbpc, same_hflt;
+\set Q1 'same_hnum WHERE k = 1'
+\set Q2 'same_hbpc WHERE k = ''a'''
+\set Q3 'same_hflt WHERE k = 0'
+\set query ':P SELECT id FROM :Q ORDER BY id;'
+\i :run_query
+\unset Q3
+
+-- The numeric case from a parameter, a join value and an OR arm.
+SET plan_cache_mode = force_generic_plan;
+PREPARE same_hnum_p(numeric) AS SELECT id FROM same_hnum WHERE k = $1 ORDER BY id;
+\set query ':P EXECUTE same_hnum_p(1.00);'
+\i :run_query
+DEALLOCATE same_hnum_p;
+RESET plan_cache_mode;
+CREATE TABLE same_hnum_ref (id int PRIMARY KEY, r numeric);
+INSERT INTO same_hnum_ref VALUES (1, 1.00);
+ANALYZE same_hnum_ref;
+\set hint '/*+ Leading((r t)) NestLoop(r t) IndexScan(t same_hnum_g_k_idx) */'
+\set query ':P :hint SELECT t.id FROM same_hnum_ref r JOIN same_hnum t ON t.k = r.r ORDER BY t.id;'
+\i :run_query
+SET yb_enable_bitmapscan = true;
+SET enable_bitmapscan = true;
+\set hint '/*+ BitmapScan(same_hnum same_hnum_g_k_idx) */'
+\set query ':P :hint SELECT id FROM same_hnum WHERE k = 1.0 OR (k = 5 AND id = 3) ORDER BY id;'
+\i :run_query
+RESET yb_enable_bitmapscan;
+RESET enable_bitmapscan;
+DROP TABLE same_hnum, same_hnum_ref, same_hbpc, same_hflt;
+
+-- Expression indexes: bpchar padding does not derive.  text is a positive
+-- control: its equality is byte equality, so it derives.  :Q is the
+-- condition.
+CREATE TABLE same_expr (id int PRIMARY KEY, b bpchar, t text);
+CREATE INDEX same_expr_b ON same_expr ((octet_length(b)));
+CREATE INDEX same_expr_t ON same_expr ((octet_length(t)));
+INSERT INTO same_expr VALUES (1, 'a  ', 'ab');
+ANALYZE same_expr;
+\set Q1 'b = ''a'''
+\set Q2 't = ''ab'''
+\set query ':P SELECT id FROM same_expr WHERE :Q;'
+\i :run_query
+DROP TABLE same_expr;
+
+-- A coarser user-defined equality on int4 (absolute value) binds x =# 5 to a
+-- stored -5.  int4's default equalimage holds, but the binding equality is
+-- not the default one, so neither the EC nor the OR-arm path derives.
+CREATE SCHEMA yb_abs;
+SET search_path = yb_abs, public;
+CREATE FUNCTION abs_lt(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) < abs($2); END';
+CREATE FUNCTION abs_le(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) <= abs($2); END';
+CREATE FUNCTION abs_eq(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) = abs($2); END';
+CREATE FUNCTION abs_ge(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) >= abs($2); END';
+CREATE FUNCTION abs_gt(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) > abs($2); END';
+CREATE FUNCTION abs_cmp(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN btint4cmp(abs($1), abs($2)); END';
+CREATE OPERATOR <# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_lt);
+CREATE OPERATOR <=# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_le);
+CREATE OPERATOR =# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_eq,
+    COMMUTATOR = =#, RESTRICT = eqsel, JOIN = eqjoinsel, MERGES);
+CREATE OPERATOR >=# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_ge);
+CREATE OPERATOR ># (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_gt);
+CREATE OPERATOR CLASS abs_int4_ops FOR TYPE int4 USING btree AS
+    OPERATOR 1 <#, OPERATOR 2 <=#, OPERATOR 3 =#, OPERATOR 4 >=#,
+    OPERATOR 5 >#, FUNCTION 1 abs_cmp(int4, int4);
+-- EC path
+CREATE TABLE t_abs (id int PRIMARY KEY, x int);
+CREATE INDEX t_abs_idx ON t_abs ((x * 10));
+INSERT INTO t_abs VALUES (1, -5), (2, 7);
+ANALYZE t_abs;
+\set query ':P SELECT id FROM t_abs WHERE x =# 5;'
+\i :run_query
+-- OR-arm path; the built-in = derives in the same query shape
+CREATE TABLE t_abs_or (k int PRIMARY KEY, id int, x int);
+CREATE INDEX t_abs_or_idx ON t_abs_or ((yb_hash_code(x) % 5) ASC, id ASC);
+INSERT INTO t_abs_or VALUES (1, 1, -5), (2, 2, 7);
+ANALYZE t_abs_or;
+SET yb_enable_bitmapscan = true;
+SET enable_bitmapscan = true;
+\set hint '/*+ BitmapScan(t_abs_or t_abs_or_idx) */'
+\set query ':P :hint SELECT id FROM t_abs_or WHERE (x = -5 AND id = 1) OR (x = 7 AND id = 2) ORDER BY id;'
+\i :run_query
+\set query ':P :hint SELECT id FROM t_abs_or WHERE (x =# 5 AND id = 1) OR (x =# -7 AND id = 2) ORDER BY id;'
+\i :run_query
+RESET yb_enable_bitmapscan;
+RESET enable_bitmapscan;
+RESET search_path;
+SET client_min_messages = warning;
+DROP SCHEMA yb_abs CASCADE;
+RESET client_min_messages;
+RESET enable_seqscan;
