@@ -250,6 +250,7 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
           // Set master to true.
           TaskType.UpdateNodeProcess,
           TaskType.WaitForServer,
+          TaskType.MarkRollbackUnsafe,
           TaskType.ChangeMasterConfig,
           TaskType.CheckFollowerLag,
           // Start of master address update subtasks from MasterInfoUpdateTask.
@@ -280,6 +281,7 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
           Json.toJson(ImmutableMap.of("process", "master", "command", "start")),
           Json.toJson(ImmutableMap.of("processType", "MASTER", "isAdd", true)),
           Json.toJson(ImmutableMap.of("serverType", "MASTER")),
+          Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of("opType", "AddMaster")),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),

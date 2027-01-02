@@ -116,6 +116,7 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
           TaskType.ReadOnlyClusterDelete,
           TaskType.AddNodeToUniverse,
           TaskType.RollbackAddNodeToUniverse,
+          TaskType.RollbackStartNodeInUniverse,
           TaskType.RemoveNodeFromUniverse,
           TaskType.DeleteNodeFromUniverse,
           TaskType.ReleaseInstanceFromUniverse,

@@ -8,6 +8,7 @@ import static com.yugabyte.yw.forms.UniverseConfigureTaskParams.ClusterOperation
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static play.test.Helpers.contentAsString;
 
@@ -21,6 +22,7 @@ import com.yugabyte.yw.common.NodeActionType;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TableSpaceStructures;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.controllers.UniverseControllerRequestBinder;
 import com.yugabyte.yw.forms.NodeActionFormData;
@@ -103,6 +105,74 @@ public class NodeOperationsLocalTest extends LocalProviderUniverseTestBase {
       assertEquals(NodeDetails.NodeState.Live, details.state);
     }
     verifyUniverseState(universe);
+  }
+
+  @Test
+  public void testStartNodeRollback() throws InterruptedException {
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.allowStartNodeRollback.getKey(), "true");
+    // Every node hosts a master, so the start brings up a master.
+    Universe universe = createUniverse(3, 3);
+    String nodeName = universe.getNodes().iterator().next().nodeName;
+    NodeActionFormData formData = new NodeActionFormData();
+    formData.nodeAction = NodeActionType.STOP;
+    checkAndWaitForTask(nodeOperationInUniverse(universe.getUniverseUUID(), nodeName, formData));
+
+    TaskInfo failedStart = abortStartBeforeMasterJoins(universe.getUniverseUUID(), nodeName);
+    assertEquals(TaskInfo.State.Aborted, failedStart.getTaskState());
+    assertTrue(localNodeManager.isProcessRunning(nodeName, UniverseTaskBase.ServerType.MASTER));
+
+    CustomerTask rollback =
+        customerTaskManager.rollbackCustomerTask(customer.getUuid(), failedStart.getUuid());
+    TaskInfo rollbackInfo = waitForTask(rollback.getTaskUUID(), universe);
+    assertEquals(TaskInfo.State.Success, rollbackInfo.getTaskState());
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    NodeDetails node = universe.getNode(nodeName);
+    assertEquals(NodeDetails.NodeState.Stopped, node.state);
+    assertFalse(node.isMaster || node.isTserver);
+    assertNull(node.masterState);
+    assertFalse(localNodeManager.isProcessRunning(nodeName, UniverseTaskBase.ServerType.MASTER));
+    verifyUniverseState(universe);
+
+    formData.nodeAction = NodeActionType.START;
+    checkAndWaitForTask(nodeOperationInUniverse(universe.getUniverseUUID(), nodeName, formData));
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    node = universe.getNode(nodeName);
+    assertEquals(NodeDetails.NodeState.Live, node.state);
+    assertTrue(node.isMaster && node.isTserver);
+    verifyUniverseState(universe);
+  }
+
+  private TaskInfo abortStartBeforeMasterJoins(UUID universeUUID, String nodeName)
+      throws InterruptedException {
+    NodeTaskParams params =
+        UniverseControllerRequestBinder.deepCopy(
+            Universe.getOrBadRequest(universeUUID).getUniverseDetails(), NodeTaskParams.class);
+    params.setUniverseUUID(universeUUID);
+    params.expectedUniverseVersion = -1;
+    params.nodeName = nodeName;
+    try {
+      setPausePosition(0);
+      UUID taskUUID = commissioner.submit(TaskType.StartNodeInUniverse, params);
+      CustomerTask.create(
+          customer,
+          universeUUID,
+          taskUUID,
+          CustomerTask.TargetType.Node,
+          CustomerTask.TaskType.Start,
+          nodeName);
+      waitForTaskPaused(taskUUID);
+      // Subtasks after FreezeUniverse are only created once the freeze has run.
+      setPausePosition(firstSubTaskPosition(taskUUID, TaskType.FreezeUniverse) + 1);
+      commissioner.resumeTask(taskUUID);
+      waitForTaskPaused(taskUUID);
+      setAbortPosition(firstSubTaskPosition(taskUUID, TaskType.MarkRollbackUnsafe));
+      commissioner.resumeTask(taskUUID);
+      return waitForTask(taskUUID);
+    } finally {
+      clearAbortOrPausePositions();
+    }
   }
 
   @Test

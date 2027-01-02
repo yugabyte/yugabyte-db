@@ -15,6 +15,8 @@ import static com.yugabyte.yw.common.Util.areMastersUnderReplicated;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
@@ -28,18 +30,22 @@ import com.yugabyte.yw.models.helpers.NodeDetails.MasterState;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.NodeStatus;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
+import play.libs.Json;
 
 /**
  * Class contains the tasks to start a node in a given universe. It starts the tserver process and
  * the master process if needed.
  */
 @Slf4j
+@Abortable
 @Retryable
+@CanRollback
 public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
 
   @Inject
@@ -93,6 +99,33 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
     if (startsMaster(universe, currentNode) && checksUniverseKeyOnThisTry(universe)) {
       createCheckUniverseKeyInKmsTask(universe);
     }
+  }
+
+  /** The params are a copy of the universe plus a node name, so mark the change on that node. */
+  @Override
+  protected UniverseDefinitionTaskParams getTargetUniverseDetails() {
+    Universe universe = getUniverse();
+    NodeDetails currentNode = universe.getNode(taskParams().nodeName);
+    boolean startMaster = startsMaster(universe, currentNode);
+    boolean startTserver = startsTserver(universe, currentNode);
+    UniverseDefinitionTaskParams target =
+        Json.fromJson(
+            Json.toJson(universe.getUniverseDetails()), UniverseDefinitionTaskParams.class);
+    for (NodeDetails node : target.nodeDetailsSet) {
+      if (taskParams().nodeName.equals(node.getNodeName())) {
+        node.state = NodeState.Live;
+        node.isMaster = startMaster;
+        node.isTserver = startTserver;
+        node.masterState = null;
+      }
+    }
+    target.updateInProgress = false;
+    return target;
+  }
+
+  private static boolean startsTserver(Universe universe, NodeDetails currentNode) {
+    return !universe.getCluster(currentNode.placementUuid).userIntent.dedicatedNodes
+        || currentNode.dedicatedTo == ServerType.TSERVER;
   }
 
   /** Whether starting the node starts a master on it. */
@@ -158,8 +191,10 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
           .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
 
       boolean startMaster = startsMaster(universe, currentNode);
-      boolean startTserver =
-          !cluster.userIntent.dedicatedNodes || currentNode.dedicatedTo == ServerType.TSERVER;
+      boolean startTserver = startsTserver(universe, currentNode);
+      boolean canHaveMaster =
+          cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.PRIMARY
+              && currentNode.dedicatedTo != ServerType.TSERVER;
 
       final Set<NodeDetails> nodeCollection = ImmutableSet.of(currentNode);
 
@@ -167,11 +202,19 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
       createWaitForClockSyncTasks(universe, nodeCollection)
           .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
 
+      if (startMaster && currentNode.masterState == null) {
+        saveNodeStatus(
+            taskParams().nodeName, NodeStatus.builder().masterState(MasterState.ToStart).build());
+      }
+      if (canHaveMaster && (!startMaster || currentNode.masterState != MasterState.Configured)) {
+        // A rollback of an earlier start that couldn't reach the node leaves its master enabled,
+        // and the node agent refuses to reset the state of such a master. That would fail the
+        // master start below or, if another node has taken over the master since, a later one.
+        // Skipped if yb.universe.allow_disable_master_on_non_master_node_subtask is off.
+        createDisableMasterOnNonMasterNodesTasks(
+            List.of(currentNode), SubTaskGroupType.StartingNodeProcesses);
+      }
       if (startMaster) {
-        if (currentNode.masterState == null) {
-          saveNodeStatus(
-              taskParams().nodeName, NodeStatus.builder().masterState(MasterState.ToStart).build());
-        }
         createStartMasterOnNodeTasks(
             universe, currentNode, null, false /* stoppable */, false /* ignoreStopError */);
       }
@@ -222,9 +265,7 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
       createSwamperTargetUpdateTask(false /* removeFile */);
 
       // The node may have lost its master while stopped; a master start rewrites it on its own.
-      if (!startMaster
-          && cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.PRIMARY
-          && currentNode.dedicatedTo != ServerType.TSERVER) {
+      if (!startMaster && canHaveMaster) {
         queueOtelCollectorConfigRewrite(nodeCollection, false /* ignoreErrors */);
       }
 
