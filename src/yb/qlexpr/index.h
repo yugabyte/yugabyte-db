@@ -144,6 +144,10 @@ class IndexInfo {
     return birth_time_pending_txn_id_;
   }
 
+  HybridTime birth_time_check_start() const {
+    return birth_time_check_start_;
+  }
+
   std::string ToString() const;
 
   // Same as "IsExprCovered" but only search the key columns.
@@ -188,6 +192,7 @@ class IndexInfo {
   const HybridTime birth_time_ = HybridTime::kInvalid;
   const IndexInfoPB::BirthTimeState birth_time_state_ = IndexInfoPB::BIRTH_TIME_FINAL;
   const std::string birth_time_pending_txn_id_;
+  const HybridTime birth_time_check_start_ = HybridTime::kInvalid;
 
   // Column ids covered by the index (include indexed columns).
   std::unordered_set<ColumnId, boost::hash<ColumnIdRep>> covered_column_ids_;
