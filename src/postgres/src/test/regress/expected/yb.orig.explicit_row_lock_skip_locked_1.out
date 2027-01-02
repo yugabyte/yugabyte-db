@@ -1118,36 +1118,16 @@ SELECT l.locktype, l.relation::regclass::text AS relation, l.mode, l.hash_cols, 
  locktype | relation  |            mode            | hash_cols | range_cols 
 ----------+-----------+----------------------------+-----------+------------
  row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {10}      | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {10}      | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {10}      | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {6}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {6}       | 
  row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {6}       | 
  row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {7}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {7}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {7}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {8}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {8}       | 
  row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {8}       | 
  row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {9}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {9}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {9}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
-(30 rows)
+(10 rows)
 
 EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part ORDER BY a FOR UPDATE SKIP LOCKED;
                                  QUERY PLAN                                  
@@ -1166,7 +1146,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part ORDER BY a FOR UPD
                      Storage Table Read Ops: 3
                      Storage Table Rows Scanned: 5
  Storage Read Requests: 12
- Storage Read Ops: 36
+ Storage Read Ops: 16
  Storage Rows Scanned: 20
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -3189,15 +3169,9 @@ SELECT l.locktype, l.relation::regclass::text AS relation, l.mode, l.hash_cols, 
  locktype | relation  |            mode            | hash_cols | range_cols 
 ----------+-----------+----------------------------+-----------+------------
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
-(9 rows)
+(3 rows)
 
 EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part ORDER BY a LIMIT 3 FOR UPDATE SKIP LOCKED;
                                     QUERY PLAN                                     
@@ -3217,7 +3191,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part ORDER BY a LIMIT 3
                            Storage Table Read Ops: 3
                            Storage Table Rows Scanned: 5
  Storage Read Requests: 5
- Storage Read Ops: 15
+ Storage Read Ops: 9
  Storage Rows Scanned: 13
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -3247,27 +3221,13 @@ SELECT l.locktype, l.relation::regclass::text AS relation, l.mode, l.hash_cols, 
  locktype | relation  |            mode            | hash_cols | range_cols 
 ----------+-----------+----------------------------+-----------+------------
  row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {6}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {6}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {6}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {7}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {7}       | 
  row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {7}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
-(21 rows)
+(7 rows)
 
 EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part ORDER BY a LIMIT 7 FOR UPDATE SKIP LOCKED;
                                     QUERY PLAN                                     
@@ -3287,7 +3247,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part ORDER BY a LIMIT 7
                            Storage Table Read Ops: 3
                            Storage Table Rows Scanned: 5
  Storage Read Requests: 9
- Storage Read Ops: 27
+ Storage Read Ops: 13
  Storage Rows Scanned: 17
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -3315,21 +3275,11 @@ SELECT l.locktype, l.relation::regclass::text AS relation, l.mode, l.hash_cols, 
  locktype | relation  |            mode            | hash_cols | range_cols 
 ----------+-----------+----------------------------+-----------+------------
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
-(15 rows)
+(5 rows)
 
 EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part WHERE a < 6 ORDER BY a FOR UPDATE SKIP LOCKED;
                               QUERY PLAN                               
@@ -3344,7 +3294,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part WHERE a < 6 ORDER 
                Storage Table Read Ops: 3
                Storage Table Rows Scanned: 5
  Storage Read Requests: 6
- Storage Read Ops: 18
+ Storage Read Ops: 8
  Storage Rows Scanned: 10
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -3370,15 +3320,9 @@ SELECT l.locktype, l.relation::regclass::text AS relation, l.mode, l.hash_cols, 
  locktype | relation  |            mode            | hash_cols | range_cols 
 ----------+-----------+----------------------------+-----------+------------
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
-(9 rows)
+(3 rows)
 
 EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part WHERE a < 6 ORDER BY a LIMIT 3 FOR UPDATE SKIP LOCKED;
                                  QUERY PLAN                                  
@@ -3394,7 +3338,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part WHERE a < 6 ORDER 
                      Storage Table Read Ops: 3
                      Storage Table Rows Scanned: 5
  Storage Read Requests: 4
- Storage Read Ops: 12
+ Storage Read Ops: 6
  Storage Rows Scanned: 8
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -3422,21 +3366,11 @@ SELECT l.locktype, l.relation::regclass::text AS relation, l.mode, l.hash_cols, 
  locktype | relation  |            mode            | hash_cols | range_cols 
 ----------+-----------+----------------------------+-----------+------------
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
-(15 rows)
+(5 rows)
 
 EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part_lo ORDER BY a FOR UPDATE SKIP LOCKED;
                           QUERY PLAN                          
@@ -3450,7 +3384,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part_lo ORDER BY a FOR 
                Storage Table Read Ops: 3
                Storage Table Rows Scanned: 5
  Storage Read Requests: 6
- Storage Read Ops: 18
+ Storage Read Ops: 8
  Storage Rows Scanned: 10
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -3477,27 +3411,13 @@ SELECT l.locktype, l.relation::regclass::text AS relation, l.mode, l.hash_cols, 
  locktype | relation  |            mode            | hash_cols | range_cols 
 ----------+-----------+----------------------------+-----------+------------
  row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {6}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {6}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {6}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {7}       | 
- row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {7}       | 
  row      | t_part_hi | {STRONG_READ,STRONG_WRITE} | {7}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
-(21 rows)
+(7 rows)
 
 EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part ORDER BY a OFFSET 3 LIMIT 4 FOR UPDATE SKIP LOCKED;
                                     QUERY PLAN                                     
@@ -3517,7 +3437,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM t_part ORDER BY a OFFSET 
                            Storage Table Read Ops: 3
                            Storage Table Rows Scanned: 5
  Storage Read Requests: 9
- Storage Read Ops: 27
+ Storage Read Ops: 13
  Storage Rows Scanned: 17
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -3545,21 +3465,11 @@ SELECT l.locktype, l.relation::regclass::text AS relation, l.mode, l.hash_cols, 
  locktype | relation  |            mode            | hash_cols | range_cols 
 ----------+-----------+----------------------------+-----------+------------
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {4}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {5}       | 
-(15 rows)
+(5 rows)
 
 EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT t_part.a FROM t_part JOIN t_asc ON t_part.a = t_asc.k ORDER BY t_part.a LIMIT 5 FOR UPDATE OF t_part SKIP LOCKED;
                                                    QUERY PLAN                                                   
@@ -3583,7 +3493,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT t_part.a FROM t_part JOIN t_asc 
                            ->  Index Scan using t_part_hi_pkey on t_part_hi t_part_2 (never executed)
                                  Index Cond: (a = ANY (ARRAY[t_asc.k, $3, $4, ..., $1025]))
  Storage Read Requests: 7
- Storage Read Ops: 19
+ Storage Read Ops: 9
  Storage Rows Scanned: 15
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -3848,17 +3758,11 @@ SELECT l.locktype, l.relation::regclass::text AS relation, l.mode, l.hash_cols, 
 ----------+-----------+----------------------------+-----------+------------
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {1}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {2}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
  row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
- row      | t_part_lo | {STRONG_READ,STRONG_WRITE} | {3}       | 
-(12 rows)
+(6 rows)
 
 ROLLBACK;
 BEGIN ISOLATION LEVEL REPEATABLE READ;
@@ -3898,7 +3802,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) WITH next AS (SELECT a FROM t_part ORDE
                ->  Index Scan using t_part_hi_pkey on t_part_hi t_part_5 (never executed)
                      Index Cond: (a = ANY (ARRAY[next.a, $4, $5, ..., $1026]))
  Storage Read Requests: 6
- Storage Read Ops: 17
+ Storage Read Ops: 11
  Storage Rows Scanned: 16
  Storage Write Requests: 3
  Storage Flush Requests: 1

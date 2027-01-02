@@ -2857,6 +2857,29 @@ class PgMiniTestAutoScanNextPartitions : public PgMiniTest {
         "INSERT INTO ref_t SELECT s, s, s FROM generate_series(1, $0) AS s", kNumRows);
   }
 
+  // The rows are updated by another transaction, so a row lock that does not reach the tablet
+  // holding the row misses the conflict.
+  Status SkipLocked(PGConn* conn, KeyColumnType key_type) {
+    RETURN_NOT_OK(conn->Execute("DROP TABLE IF EXISTS t"));
+    RETURN_NOT_OK(conn->ExecuteFormat(
+        "CREATE TABLE t (k INT, v INT, PRIMARY KEY (k $0)) $1",
+        ToPostgresKeyType(key_type), TableSplitOptions(key_type)));
+    constexpr int kNumRows = 100;
+    RETURN_NOT_OK(conn->ExecuteFormat(
+        "INSERT INTO t SELECT s, s FROM generate_series(1, $0) AS s", kNumRows));
+
+    auto update_conn = VERIFY_RESULT(Connect());
+    RETURN_NOT_OK(update_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    RETURN_NOT_OK(update_conn.Execute("UPDATE t SET v = 0 WHERE k % 2 = 0"));
+    const auto num_conflicting = VERIFY_RESULT(conn->FetchRow<PGUint64>(
+        "SELECT count(*) FROM (SELECT * FROM t WHERE k % 2 = 0 FOR UPDATE SKIP LOCKED) AS s"));
+    SCHECK_EQ(num_conflicting, 0, IllegalState, "Locked rows are not skipped");
+    const auto num_locked = VERIFY_RESULT(conn->FetchRow<PGUint64>(
+        "SELECT count(*) FROM (SELECT * FROM t FOR UPDATE SKIP LOCKED) AS s"));
+    SCHECK_EQ(num_locked, kNumRows / 2, IllegalState, "Unexpected number of locked rows");
+    return update_conn.RollbackTransaction();
+  }
+
  private:
   static std::string TableSplitOptions(KeyColumnType key_type) {
     switch(key_type) {
@@ -2932,6 +2955,18 @@ TEST_F_EX(
   auto conn = ASSERT_RESULT(Connect());
   for (auto table_key : kKeyColumnTypeArray) {
     ASSERT_OK_PREPEND(FKConstraint(&conn, table_key),
+                      Format("Bad status in test with table_key=$0", ToString(table_key)));
+  }
+}
+
+// The test checks that an unbatched row lock reaches the tablet holding the row in case the tablet
+// was split after the YSQL layer had cached the table partitions.
+TEST_F_EX(
+    PgMiniTest, YB_DISABLE_TEST_IN_SANITIZERS(AutoScanNextPartitionsSkipLocked),
+    PgMiniTestAutoScanNextPartitions) {
+  auto conn = ASSERT_RESULT(Connect());
+  for (auto table_key : kKeyColumnTypeArray) {
+    ASSERT_OK_PREPEND(SkipLocked(&conn, table_key),
                       Format("Bad status in test with table_key=$0", ToString(table_key)));
   }
 }

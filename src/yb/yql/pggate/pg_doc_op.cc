@@ -1047,7 +1047,9 @@ Result<bool> PgDocReadOp::DoCreateRequests() {
   // A scan limited to one tablet by exec_params.partition_key must not go parallel: the parallel
   // path ignores the partition boundary, so a backfill's resume key would fall outside its tablet
   // and the backfill would never finish.
-  } else if (!exec_params_.partition_key && CouldBeExecutedInParallel(req)) {
+  // A request with a ybctid reads a single row, so only the tablet holding that row needs it.
+  } else if (!exec_params_.partition_key && !req.has_ybctid_column_value() &&
+             CouldBeExecutedInParallel(req)) {
     return PopulateParallelSelectOps();
   } else {
     // No optimization.

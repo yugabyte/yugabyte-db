@@ -243,7 +243,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t FOR UPDATE SKI
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 15
  Storage Read Requests: 16
- Storage Read Ops: 48
+ Storage Read Ops: 18
  Storage Rows Scanned: 30
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -285,7 +285,7 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t FOR UPDATE;
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 15
  Storage Read Requests: 16
- Storage Read Ops: 48
+ Storage Read Ops: 18
  Storage Rows Scanned: 30
  Storage Write Requests: 0
  Storage Flush Requests: 0
