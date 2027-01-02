@@ -213,7 +213,8 @@ extern Bitmapset *pub_form_cols_map(Relation relation,
 
 /* YB */
 extern List *YBGetPublicationsByNames(List *pubnames, bool missing_ok);
-extern Oid *YBGetPublicationOidsByNames(List *pubnames);
+extern Oid *YBGetPublicationOidsByNames(List *pubnames, bool missing_ok,
+										size_t *num_oids);
 extern List *yb_pg_get_publications_tables(List *publications,
 										   bool *yb_is_pub_all_tables,
 										   bool yb_expand_all_tables_pub);

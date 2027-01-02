@@ -41,6 +41,7 @@ extern YbVirtualWalRecord *YBXLogReadRecord(XLogReaderState *state,
 											List *publication_names,
 											char **errormsg);
 extern YbVirtualWalRecord *YBCReadRecord(List *publication_names);
+extern bool YbLastResponseHasPublicationRefresh(void);
 
 extern XLogRecPtr YBCGetFlushRecPtr(void);
 

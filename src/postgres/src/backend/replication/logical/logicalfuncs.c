@@ -326,7 +326,16 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 
 			if (IsYugaByteEnabled())
 			{
-				if (yb_record == NULL)
+				if (yb_record == NULL && YbLastResponseHasPublicationRefresh())
+				{
+					/*
+					 * Each table of a new publication can cause such a
+					 * response. Counting them would end every call before it
+					 * reaches the changes.
+					 */
+					yb_num_consecutive_empty_records = 0;
+				}
+				else if (yb_record == NULL)
 				{
 					yb_num_consecutive_empty_records++;
 
