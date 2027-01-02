@@ -336,6 +336,12 @@ class ClusterLoadBalancer {
   const PlacementInfoPB& GetReadOnlyPlacementFromUuid(
       const ReplicationInfoPB& replication_info) const;
 
+  // Whether the table's read replica placements leave out this run's read replica cluster and
+  // name another read replica cluster of the cluster config.
+  bool TargetsOnlyOtherReadReplicaClusters(const ReplicationInfoPB& replication_info) const;
+
+  virtual ReplicationInfoPB GetClusterReplicationInfo() const;
+
   virtual const PlacementInfoPB& GetLiveClusterPlacementInfo() const;
 
   void AddTSIfBlacklisted(

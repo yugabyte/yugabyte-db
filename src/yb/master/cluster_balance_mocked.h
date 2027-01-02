@@ -51,6 +51,10 @@ class ClusterLoadBalancerMocked : public ClusterLoadBalancer {
     return replication_info_;
   }
 
+  ReplicationInfoPB GetClusterReplicationInfo() const override {
+    return replication_info_;
+  }
+
   const PerTableLoadState* GetTableState(const TableId& table_id) {
     return per_table_states_[table_id].get();
   }

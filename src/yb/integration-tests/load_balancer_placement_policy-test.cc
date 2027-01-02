@@ -168,9 +168,18 @@ class LoadBalancerPlacementPolicyTest : public YBTableTestBase {
         },  kDefaultTimeout * 2, "IsLoadBalancerActive"));
   }
 
+  Result<int64_t> NumLoadBalancerRuns() {
+    return external_mini_cluster()->GetLeaderMaster()->GetMetric<int64_t>(
+        "server", "yb.master", "load_balancer_duration", "total_count");
+  }
+
   void WaitForLoadBalancerToBeIdle() {
+    // The run in progress may predate the caller's change, so require two more runs before
+    // trusting the idle state.
+    const auto min_runs = ASSERT_RESULT(NumLoadBalancerRuns()) + 2;
     ASSERT_OK(WaitFor([&]() -> Result<bool> {
-      return client_->IsLoadBalancerIdle();
+      return VERIFY_RESULT(NumLoadBalancerRuns()) >= min_runs &&
+             VERIFY_RESULT(client_->IsLoadBalancerIdle());
       },  kDefaultTimeout * 4, "IsLoadBalancerIdle"));
   }
 
