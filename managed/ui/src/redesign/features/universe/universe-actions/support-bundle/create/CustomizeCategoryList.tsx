@@ -70,7 +70,12 @@ export const CustomizeCategoryList = ({
 }: CustomizeCategoryListProps) => {
   const { t } = useTranslation('translation', { keyPrefix: 'universeActions.supportBundleV2' });
   const [expanded, setExpanded] = useState<Set<SupportBundleCategoryId>>(new Set());
-  const selected = new Set(values.customComponents);
+  const alwaysIncluded = new Set(
+    categories.flatMap((category) =>
+      category.components.filter((def) => def.alwaysIncluded).map((def) => def.component)
+    )
+  );
+  const selected = new Set([...values.customComponents, ...alwaysIncluded]);
 
   const setExpandedFor = (categoryId: SupportBundleCategoryId, isExpanded: boolean) => {
     const next = new Set(expanded);
@@ -84,7 +89,9 @@ export const CustomizeCategoryList = ({
 
   const setComponents = (components: SupportBundleSelectableComponent[], include: boolean) => {
     const next = new Set(selected);
-    components.forEach((component) => (include ? next.add(component) : next.delete(component)));
+    components.forEach((component) =>
+      include || alwaysIncluded.has(component) ? next.add(component) : next.delete(component)
+    );
     onChange({ customComponents: Array.from(next) });
   };
 
@@ -94,7 +101,12 @@ export const CustomizeCategoryList = ({
       include
     );
     // Metrics are the one group that opens on select: most users change their time range.
-    if (include && category.id === SupportBundleCategoryId.PERFORMANCE_METRICS) {
+    // A group that can't be fully unchecked opens to show which component stayed and why.
+    if (
+      include
+        ? category.id === SupportBundleCategoryId.PERFORMANCE_METRICS
+        : category.components.some((def) => def.alwaysIncluded)
+    ) {
       setExpandedFor(category.id, true);
     }
   };
@@ -104,33 +116,41 @@ export const CustomizeCategoryList = ({
     return (
       <Box key={def.component} display="flex" flexDirection="column" gap={1}>
         <Box display="flex" alignItems="center" justifyContent="space-between" gap={2}>
-          <YBCheckbox
-            checked={isSelected}
-            onChange={(event) => setComponents([def.component], event.target.checked)}
-            dataTestId={`CustomizeComponent-${def.component}`}
-            label={
-              <Box display="flex" alignItems="center" gap={0.5}>
-                <Typography variant="body2" color="text.primary">
-                  {t(`component.${def.i18nKey}`)}
-                </Typography>
-                {def.sensitive && (
-                  <YBTooltip
-                    title={
-                      <Trans
-                        t={t}
-                        i18nKey={`sensitiveTooltip.${def.i18nKey}`}
-                        components={{ bold: <Box component="span" fontWeight={600} /> }}
-                      />
-                    }
-                  >
-                    <Box display="flex" color="warning.700">
-                      <InfoIcon width={16} height={16} />
-                    </Box>
-                  </YBTooltip>
-                )}
-              </Box>
-            }
-          />
+          <Box display="flex" alignItems="center" gap={2}>
+            <YBCheckbox
+              checked={isSelected}
+              disabled={def.alwaysIncluded}
+              onChange={(event) => setComponents([def.component], event.target.checked)}
+              dataTestId={`CustomizeComponent-${def.component}`}
+              label={
+                <Box display="flex" alignItems="center" gap={0.5}>
+                  <Typography variant="body2" color="text.primary">
+                    {t(`component.${def.i18nKey}`)}
+                  </Typography>
+                  {def.sensitive && (
+                    <YBTooltip
+                      title={
+                        <Trans
+                          t={t}
+                          i18nKey={`sensitiveTooltip.${def.i18nKey}`}
+                          components={{ bold: <Box component="span" fontWeight={600} /> }}
+                        />
+                      }
+                    >
+                      <Box display="flex" color="warning.700">
+                        <InfoIcon width={16} height={16} />
+                      </Box>
+                    </YBTooltip>
+                  )}
+                </Box>
+              }
+            />
+            {def.alwaysIncluded && (
+              <YBTag size="medium" variant="dark">
+                {t('create.alwaysIncluded')}
+              </YBTag>
+            )}
+          </Box>
           <SizeTag bytes={isSelected ? summary?.componentBytes[def.component] : undefined} />
         </Box>
         {isSelected && settings}
