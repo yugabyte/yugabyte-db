@@ -24,6 +24,7 @@ import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.net.HostAndPort;
 import com.yugabyte.jdbc.PgArray;
 import com.yugabyte.util.PGobject;
 import java.io.File;
@@ -908,6 +909,9 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     waitForListenNotifyBootstrap();
     String dbName = SHARED_ENTITY_PREFIX + "ahead_db";
     try (Connection conn = template1Cb.connect(); Statement stmt = conn.createStatement()) {
+      // The old snapshot already has V109 and V111. Make the upgrade run them again in template1
+      // and in the database created from it.
+      executeSystemTableDml(stmt, "UPDATE " + MIGRATIONS_TABLE + " SET major = 108");
       stmt.execute("CREATE DATABASE " + dbName);
     }
     // Move the database's system OIDs ahead of template1's, as ALTER EXTENSION pg_hint_plan UPDATE
@@ -918,11 +922,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
       stmt.execute("CREATE VIEW pg_catalog.test_oid_ahead_view"
           + " WITH (use_initdb_acl = true) AS SELECT 1 AS x");
       // Make V111, which comes after V109, assign an OID in the database: its ALTER EXTENSION
-      // pg_partman UPDATE recreates a procedure that the database lacks. pg_partman needs a
-      // function that V111 adds, so add it first.
-      stmt.execute("CREATE FUNCTION pg_catalog.yb_pg_partman_check_native_txn_ddl_and_locks()"
-          + " RETURNS boolean LANGUAGE internal"
-          + " AS 'yb_pg_partman_check_native_txn_ddl_and_locks'");
+      // pg_partman UPDATE recreates a procedure that the database lacks.
       stmt.execute("CREATE EXTENSION pg_partman");
       String proc = "run_analyze(boolean, boolean, text)";
       stmt.execute("ALTER EXTENSION pg_partman DROP PROCEDURE " + proc);
@@ -931,13 +931,27 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
       stmt.execute("UPDATE pg_extension SET extversion = '4.7.4' WHERE extname = 'pg_partman'");
     }
 
-    // The migrations include V109, which creates a shared relation with an array type and a
-    // primary key constraint, and V111.
+    // V109's shared relation already exists, so V109 no longer creates one. The upgrade runs this
+    // flag's SQL after each migration script, so V109 in template1, which runs first, creates
+    // another shared relation with an array type and a primary key constraint.
+    String createSharedRelSql = "SET LOCAL yb_test_system_catalogs_creation TO true;"
+        + " CREATE TABLE IF NOT EXISTS pg_catalog." + sharedRelName + " (id int"
+        + ", CONSTRAINT " + sharedRelName + "_pk PRIMARY KEY (id ASC)"
+        + " WITH (table_oid = " + newSysOid() + ")"
+        + ") WITH (table_oid = " + newSysOid() + ", row_type_oid = " + newSysOid()
+        + ") TABLESPACE pg_global; COMMIT;";
+    for (HostAndPort tserver : miniCluster.getTabletServers().keySet()) {
+      setServerFlag(tserver, "TEST_ysql_upgrade_fail_migration_sql", createSharedRelSql);
+      // More than ysql_upgrade_migration_max_retries, so that a retry runs the SQL too.
+      setServerFlag(tserver, "TEST_ysql_upgrade_fail_migration_attempts", "100");
+    }
     runMigrations(false /* useSingleConnection */);
 
     for (String db : Arrays.asList("template1", dbName)) {
       try (Connection conn = getConnectionBuilder().withDatabase(db).connect();
            Statement stmt = conn.createStatement()) {
+        assertOneRow(stmt, "SELECT count(*)::int FROM pg_constraint WHERE conname = '"
+            + sharedRelName + "_pk'", 1);
         // List each duplicate OID with the objects that share it, as catalog:name. Every view's
         // rule is named _RETURN, so name a rule's relation too.
         List<Row> duplicates = getRowList(stmt, "WITH o AS ("
