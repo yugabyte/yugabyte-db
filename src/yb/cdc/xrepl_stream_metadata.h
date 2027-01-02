@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <map>
 #include <shared_mutex>
 
 #include "yb/cdc/cdc_service.pb.h"
@@ -43,6 +44,11 @@ class StreamMetadata {
     int64_t apply_safe_time_checkpoint_op_id_ GUARDED_BY(mutex_) = 0;
     HybridTime last_apply_safe_time_ GUARDED_BY(mutex_);
     MonoTime last_apply_safe_time_update_time_ GUARDED_BY(mutex_);
+
+    // Replication drain target time -> WAL index covering everything committed by that time.
+    // Not guarded by mutex_, which GetChanges holds while it reads the WAL.
+    std::mutex drain_mutex_;
+    std::map<HybridTime, int64_t> drain_indexes_ GUARDED_BY(drain_mutex_);
 
     // Reset the cache if the term changes.
     void ResetOnTermChange(int64_t term) REQUIRES(mutex_);
