@@ -261,7 +261,7 @@ public class SoftwareKubernetesUpgradeYB extends KubernetesUpgradeTaskBase {
                 ysqlMajorVersionUpgrade,
                 requireAdditionalSuperUserForCatalogUpgrade,
                 false /* saveReadyState */,
-                true /* ignorePromoteAutoFlagsErrors */);
+                true /* finalizeInsideUpgrade */);
             endState = UniverseDefinitionTaskParams.SoftwareUpgradeState.Ready;
             isSoftwareRollbackAllowed = false;
           } else {

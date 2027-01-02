@@ -87,6 +87,20 @@ public class YsqlQueryExecutor {
   private static final String DEL_PG_ROLES_CMD_2 =
       "DROP ROLE IF EXISTS pg_execute_server_program, pg_read_server_files, "
           + "pg_write_server_files; ";
+  // From YSQL 15, built-in roles are pinned by OID range, so deleting their pg_shdepend rows no
+  // longer lets DROP ROLE through. The OIDs are those of pg_read_server_files,
+  // pg_write_server_files and pg_execute_server_program in pg_authid.dat. A DELETE does not
+  // invalidate catalog caches, hence the catalog version bump. It is a breaking one for every
+  // database, so skip it when the roles are already gone.
+  private static final String DEL_PG_ROLES_BY_OID_CMD =
+      "BEGIN; SET yb_non_ddl_txn_for_sys_tables_allowed = on; "
+          + "SELECT yb_increment_all_db_catalog_versions(true) WHERE EXISTS "
+          + "(SELECT 1 FROM pg_authid WHERE oid IN (4569, 4570, 4571)); "
+          + "DELETE FROM pg_auth_members WHERE roleid IN (4569, 4570, 4571) "
+          + "OR member IN (4569, 4570, 4571); "
+          + "DELETE FROM pg_authid WHERE oid IN (4569, 4570, 4571) AND rolname IN "
+          + "('pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program'); "
+          + "COMMIT; ";
 
   @Inject RuntimeConfGetter confGetter;
   RuntimeConfigFactory runtimeConfigFactory;
@@ -504,8 +518,20 @@ public class YsqlQueryExecutor {
           data.username,
           universe.getName());
     } else {
-      LOG.info("Skipping dropping roles for universe='{}'", universe.getName());
+      deleteServerFileRoles(universe, data.dbName);
     }
+  }
+
+  /**
+   * Deletes the pg_read_server_files, pg_write_server_files and pg_execute_server_program roles
+   * from a universe on YSQL 15 or later. Safe to repeat: it changes nothing once they are gone.
+   *
+   * <p>DB user creation fails if this fails, as it does when DROP ROLE fails on YSQL 11. Retrying
+   * the request recovers, because an existing user is tolerated.
+   */
+  public void deleteServerFileRoles(Universe universe, String dbName) {
+    runUserDbCommands(DEL_PG_ROLES_BY_OID_CMD, dbName, universe);
+    LOG.info("Deleted unrequired roles for universe='{}'", universe.getName());
   }
 
   public void createUser(Universe universe, DatabaseUserFormData data) {
@@ -583,7 +609,7 @@ public class YsqlQueryExecutor {
         runUserDbCommands(allQueries.toString(), data.dbName, universe);
         LOG.info("Dropped unrequired roles");
       } else {
-        LOG.info("Skipping dropping roles for universe='{}'", universe.getName());
+        deleteServerFileRoles(universe, data.dbName);
       }
 
       allQueries.setLength(0);
