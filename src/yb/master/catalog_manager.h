@@ -160,6 +160,8 @@ using TabletToTabletServerMap = std::unordered_map<TabletId, TabletServerId>;
 
 using TableToTabletInfos = std::unordered_map<TableId, std::vector<TabletInfoPtr>>;
 
+YB_STRONGLY_TYPED_BOOL(IsLogicalReplicationStream);
+
 YB_DEFINE_ENUM(CDCSDKStreamCreationState,
     // Stream has been initialized but no in-memory data structures or sys-catalog have been
     // modified.
@@ -1890,9 +1892,23 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       REQUIRES(mutex_);
 
   // Returns the PG table oids of the given tables of a CDCSDK stream.
-  std::unordered_set<uint32_t> GetPgTableOidsOfCDCSDKStreamTables(
-      const google::protobuf::RepeatedPtrField<std::string>& table_ids) const
+  template <class TableIds>
+  std::unordered_set<uint32_t> GetPgTableOidsOfCDCSDKStreamTables(const TableIds& table_ids) const
       REQUIRES_SHARED(mutex_);
+
+  // Returns the replica identity to store for 'table', which is being added to the stream. A stream
+  // keeps the replica identity that a table had when it joined, so a table that replaces another
+  // one of the stream (TRUNCATE or a table rewrite) takes over the one stored for that table. The
+  // walsender has one replica identity per PG table, so it could not handle two different ones.
+  // Only a logical replication stream takes over the replica identity: for a gRPC stream, the
+  // master deletes the replaced table right away.
+  Result<PgReplicaIdentity> GetReplicaIdentityForNewTableOfStream(
+      const SysCDCStreamEntryPB& stream_pb, const TableInfo& table,
+      IsLogicalReplicationStream is_logical_replication_stream) const EXCLUDES(mutex_);
+
+  // PG table OIDs, by namespace, of the tables that are not added to the CDCSDK streams yet.
+  std::unordered_map<NamespaceId, std::unordered_set<uint32_t>>
+      GetPgTableOidsOfCDCSDKUnprocessedTables() EXCLUDES(mutex_);
 
   // Whether 'table', created after the CDCSDK stream, can be added to the stream: a regular stream
   // and one bound to a FOR ALL TABLES publication take every new table, while a stream bound to a

@@ -10,6 +10,8 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <ranges>
+
 #include "yb/cdc/cdc_service.h"
 #include "yb/cdc/cdc_state_table.h"
 
@@ -2968,8 +2970,9 @@ void CatalogManager::FindAllTablesMissingInCDCSDKStream(
   }
 }
 
+template <class TableIds>
 std::unordered_set<uint32_t> CatalogManager::GetPgTableOidsOfCDCSDKStreamTables(
-    const google::protobuf::RepeatedPtrField<std::string>& table_ids) const {
+    const TableIds& table_ids) const {
   std::unordered_set<uint32_t> pg_table_oids;
   for (const auto& table_id : table_ids) {
     auto table = tables_->FindTableOrNull(table_id);
@@ -2981,6 +2984,51 @@ std::unordered_set<uint32_t> CatalogManager::GetPgTableOidsOfCDCSDKStreamTables(
     if (pg_table_oid.ok()) {
       pg_table_oids.insert(*pg_table_oid);
     }
+  }
+  return pg_table_oids;
+}
+
+Result<PgReplicaIdentity> CatalogManager::GetReplicaIdentityForNewTableOfStream(
+    const SysCDCStreamEntryPB& stream_pb, const TableInfo& table,
+    IsLogicalReplicationStream is_logical_replication_stream) const {
+  if (is_logical_replication_stream) {
+    const auto oids = VERIFY_RESULT(table.GetPgTableAllOids());
+    if (oids.relfilenode_oid != oids.pg_table_oid) {
+      // This table replaces another one (TRUNCATE or a table rewrite) with the same PG table OID.
+      // Return the replica identity that this stream has stored for that table.
+      for (const auto& [stream_table_id, replica_identity] : stream_pb.replica_identity_map()) {
+        const auto stream_table = GetTableInfo(stream_table_id);
+        if (!stream_table) {
+          continue;
+        }
+        const auto pg_table_oid = stream_table->GetPgTableOid();
+        if (pg_table_oid.ok() && *pg_table_oid == oids.pg_table_oid) {
+          return replica_identity;
+        }
+      }
+    }
+  }
+  return VERIFY_RESULT(table.GetSchema()).table_properties().replica_identity();
+}
+
+std::unordered_map<NamespaceId, std::unordered_set<uint32_t>>
+CatalogManager::GetPgTableOidsOfCDCSDKUnprocessedTables() {
+  decltype(namespace_to_cdcsdk_unprocessed_table_map_) unprocessed_tables;
+  {
+    SharedLock lock(cdcsdk_unprocessed_table_mutex_);
+    unprocessed_tables = namespace_to_cdcsdk_unprocessed_table_map_;
+  }
+  std::unordered_map<NamespaceId, std::unordered_set<uint32_t>> pg_table_oids;
+  SharedLock lock(mutex_);
+  for (const auto& [namespace_id, table_ids] : unprocessed_tables) {
+    // Every new table is queued, but only a logical replication stream takes over a replica
+    // identity (see GetReplicaIdentityForNewTableOfStream).
+    const auto is_logical_replication =
+        AreCdcLogicalReplicationStreams(GetAllCDCSDKStreamsForNamespace(namespace_id));
+    if (!is_logical_replication.ok() || !*is_logical_replication) {
+      continue;
+    }
+    pg_table_oids[namespace_id] = GetPgTableOidsOfCDCSDKStreamTables(table_ids);
   }
   return pg_table_oids;
 }
@@ -3614,8 +3662,9 @@ Status CatalogManager::ProcessNewTablesForCDCSDKStreams(
 
       if (FLAGS_ysql_yb_enable_replica_identity && requires_replica_identity_map) {
         auto table = VERIFY_RESULT(FindTableById(table_id));
-        auto schema = VERIFY_RESULT(table->GetSchema());
-        PgReplicaIdentity replica_identity = schema.table_properties().replica_identity();
+        const auto replica_identity =
+            VERIFY_RESULT(GetReplicaIdentityForNewTableOfStream(
+                stream_lock->pb, *table, IsLogicalReplicationStream(is_logical_replication)));
 
         stream_lock.mutable_data()->pb.mutable_replica_identity_map()->insert(
             {table_id, replica_identity});

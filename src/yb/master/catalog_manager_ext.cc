@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <queue>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <google/protobuf/repeated_field.h>
@@ -45,6 +46,7 @@
 #include "yb/dockv/reader_projection.h"
 
 #include "yb/gutil/casts.h"
+#include "yb/gutil/map-util.h"
 
 #include "yb/master/async_rpc_tasks.h"
 #include "yb/master/async_snapshot_tasks.h"
@@ -3540,6 +3542,30 @@ void CatalogManager::CleanupHiddenTables(
     }
   }
 
+  // TRUNCATE and table rewrites replace a table with a new DocDB table that has the same PG table
+  // OID. When the master adds the new table to a CDCSDK stream, the new table gets the replica
+  // identity that the stream has for the old table (GetReplicaIdentityForNewTableOfStream()), so
+  // the old table must not be deleted before that. Until then, keep it HIDDEN, which a new master
+  // leader also loads.
+  std::optional<std::unordered_map<NamespaceId, std::unordered_set<uint32_t>>> unprocessed_oids;
+  auto replacement_is_waiting = [this, &unprocessed_oids](const TableInfo& table) {
+    if (!FLAGS_enable_table_rewrite_for_cdcsdk_table) {
+      return false;
+    }
+    if (!unprocessed_oids) {
+      unprocessed_oids = GetPgTableOidsOfCDCSDKUnprocessedTables();
+    }
+    const auto* oids = FindOrNull(*unprocessed_oids, table.namespace_id());
+    if (!oids) {
+      return false;
+    }
+    if (!IsRewriteOfStreamTable(*oids, table)) {
+      return false;
+    }
+    TEST_SYNC_POINT("CatalogManager::CleanupHiddenTables:RetainedForUnprocessedReplacement");
+    return true;
+  };
+
   std::vector<TableInfoPtr> expired_tables;
   std::unordered_set<TableId> expired_table_ids;
   for (auto& table : tables) {
@@ -3551,7 +3577,8 @@ void CatalogManager::CleanupHiddenTables(
 
     if (table->IsHiddenButNotDeleting()) {
       auto tablets_deleted_result = table->AreAllTabletsDeleted();
-      if (tablets_deleted_result.ok() && *tablets_deleted_result) {
+      if (tablets_deleted_result.ok() && *tablets_deleted_result &&
+          !replacement_is_waiting(*table)) {
         expired_table_ids.insert(table->id());
         expired_tables.push_back(std::move(table));
       }
