@@ -41,6 +41,7 @@
 #include "utils/typcache.h"
 
 /* YB includes */
+#include "common/hashfn.h"
 #include "partitioning/partbounds.h"
 #include "pg_yb_utils.h"
 
@@ -259,6 +260,129 @@ ybFindHintAlias(List *ybPlanHintsAliasMapping, char *hintAlias)
 	}
 
 	return found;
+}
+
+/*
+ * Every "<alias>_<k>" with k below nextSuffix is taken.
+ */
+typedef struct YbHintAliasHashEntry
+{
+	char	   *alias;			/* hash key --- MUST BE FIRST */
+	int			nextSuffix;
+} YbHintAliasHashEntry;
+
+/*
+ * Hash an alias by its text; the key is a pointer to the string.
+ */
+static uint32
+ybHintAliasHashFn(const void *key, Size keysize)
+{
+	const char *alias = *((char *const *) key);
+
+	return hash_bytes((const unsigned char *) alias, strlen(alias));
+}
+
+/*
+ * Compare two aliases by their text; returns 0 on a match, as dynahash expects.
+ */
+static int
+ybHintAliasMatchFn(const void *key1, const void *key2, Size keysize)
+{
+	return strcmp(*((char *const *) key1), *((char *const *) key2));
+}
+
+/*
+ * Mark an alias as taken.  The hash keeps the pointer, not a copy, so the
+ * string must live as long as the hash.
+ */
+static void
+ybAddHintAliasToHash(HTAB *hashtab, char *hintAlias)
+{
+	YbHintAliasHashEntry *hentry;
+	bool		found;
+
+	hentry = (YbHintAliasHashEntry *) hash_search(hashtab, &hintAlias,
+												  HASH_ENTER, &found);
+	if (!found)
+		hentry->nextSuffix = 1;
+}
+
+/*
+ * Create the hash and mark every alias in the global list as taken.
+ */
+static void
+ybBuildHintAliasHash(PlannerGlobal *glob)
+{
+	HASHCTL		hash_ctl;
+	ListCell   *lc;
+
+	hash_ctl.keysize = sizeof(char *);
+	hash_ctl.entrysize = sizeof(YbHintAliasHashEntry);
+	hash_ctl.hash = ybHintAliasHashFn;
+	hash_ctl.match = ybHintAliasMatchFn;
+	hash_ctl.hcxt = CurrentMemoryContext;
+	glob->ybHintAliasHash = hash_create("YbHintAliasHashTable",
+										256L,
+										&hash_ctl,
+										HASH_ELEM | HASH_FUNCTION |
+										HASH_COMPARE | HASH_CONTEXT);
+
+	foreach(lc, glob->ybPlanHintsAliasMapping)
+	{
+		char	   *existingAlias = (char *) lfirst(lc);
+
+		if (existingAlias != NULL)
+			ybAddHintAliasToHash(glob->ybHintAliasHash, existingAlias);
+	}
+}
+
+/*
+ * Return baseAlias if it is free in all query blocks, else "<baseAlias>_<n>"
+ * with the lowest free n.  The caller must record the result as taken.
+ */
+static char *
+ybChooseHintAlias(PlannerGlobal *glob, char *baseAlias)
+{
+	YbHintAliasHashEntry *hentry;
+	char	   *hintAlias;
+	int			aliasSuffix;
+
+	/*
+	 * Switch to using hash lookup when list grows "too long".  The threshold
+	 * is arbitrary and is known only here.
+	 */
+	if (!glob->ybHintAliasHash &&
+		list_length(glob->ybPlanHintsAliasMapping) > 32)
+		ybBuildHintAliasHash(glob);
+
+	if (!glob->ybHintAliasHash)
+	{
+		hintAlias = baseAlias;
+		aliasSuffix = 1;
+		while (ybFindHintAlias(glob->ybPlanHintsAliasMapping, hintAlias))
+			hintAlias = psprintf("%s_%d", baseAlias, aliasSuffix++);
+		return hintAlias;
+	}
+
+	hentry = (YbHintAliasHashEntry *) hash_search(glob->ybHintAliasHash,
+												  &baseAlias, HASH_FIND, NULL);
+	if (hentry == NULL)
+	{
+		Assert(!ybFindHintAlias(glob->ybPlanHintsAliasMapping, baseAlias));
+		return baseAlias;
+	}
+
+	for (aliasSuffix = hentry->nextSuffix;; aliasSuffix++)
+	{
+		hintAlias = psprintf("%s_%d", baseAlias, aliasSuffix);
+		if (!hash_search(glob->ybHintAliasHash, &hintAlias, HASH_FIND, NULL))
+			break;
+		pfree(hintAlias);
+	}
+	hentry->nextSuffix = aliasSuffix + 1;
+
+	Assert(!ybFindHintAlias(glob->ybPlanHintsAliasMapping, hintAlias));
+	return hintAlias;
 }
 
 /*
@@ -506,43 +630,7 @@ build_simple_rel(PlannerInfo *root, int relid, RelOptInfo *parent)
 			rel->ybUniqueBaseId = ++(glob->ybBaseRelCnt);
 			rte->ybUniqueBaseId = rel->ybUniqueBaseId;
 
-			/*
-			 * Start with the existing rel alias.
-			 */
-			char	   *hintAlias = rte->eref->aliasname;
-
-			int			aliasSuffix = 1;
-			StringInfo	buf = NULL;
-
-			/*
-			 * Loop as long as the alias is found in the global list (across all blocks).
-			 */
-			while (ybFindHintAlias(glob->ybPlanHintsAliasMapping, hintAlias))
-			{
-				if (buf == NULL)
-				{
-					buf = makeStringInfo();
-				}
-				else
-				{
-					resetStringInfo(buf);
-				}
-
-				/*
-				 * Append the next numeric suffix.
-				 */
-				appendStringInfoString(buf, rte->eref->aliasname);
-				appendStringInfoString(buf, "_");
-				appendStringInfo(buf, "%d", aliasSuffix);
-				hintAlias = pstrdup(buf->data);
-				++aliasSuffix;
-			}
-
-			if (buf != NULL)
-			{
-				pfree(buf->data);
-				pfree(buf);
-			}
+			char	   *hintAlias = ybChooseHintAlias(glob, rte->eref->aliasname);
 
 			if (glob->ybPlanHintsAliasMapping == NIL)
 			{
@@ -557,6 +645,8 @@ build_simple_rel(PlannerInfo *root, int relid, RelOptInfo *parent)
 			 * Insert the alias we decided upon into the global list at position corresponding to rel's unique base relation id.
 			 */
 			glob->ybPlanHintsAliasMapping = list_insert_nth(glob->ybPlanHintsAliasMapping, rel->ybUniqueBaseId, hintAlias);
+			if (glob->ybHintAliasHash)
+				ybAddHintAliasToHash(glob->ybHintAliasHash, hintAlias);
 
 			/*
 			 * Store the info on the RTE and RelOptInfo.

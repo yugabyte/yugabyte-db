@@ -272,6 +272,21 @@ SET enable_partitionwise_join to false;
 -- Make sure the internal hint test passes.
 explain (hints on, costs off) SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;
 
+-- Partitions take the next free "<alias>_<n>" alias; hp_3 and hp_34 are taken by the query.
+create table hp (k int, v int, primary key (k asc)) partition by range (k);
+do $$ begin for i in 0..33 loop execute format('create table hp_p%s partition of hp for values from (%s) to (%s)', i, i * 10, (i + 1) * 10); end loop; end $$;
+create table hq (k int, v int, primary key (k asc));
+create table hr (k int, v int, primary key (k asc));
+explain (hints on, costs off) select * from hp, hq hp_3, hr hp_34 where hp.k = hp_3.k and hp.k = hp_34.k;
+-- A subquery planned after the partitions: hq is free, hp_34 is taken by a partition.
+explain (hints on, costs off) select * from hp, (select * from hq offset 0) s where hp.k = s.k;
+explain (hints on, costs off) select * from hp, (select * from hr hp_34 offset 0) s where hp.k = s.k;
+-- min() plans its table a second time with its own alias list.
+-- The "no path being found" warnings come from the internal hint test and are expected.
+explain (hints on, costs off) select min(k) from hp;
+explain (hints on, costs off) select * from hp, (select min(k) as m from hq) s where hp.k = s.m;
+drop table hp, hq, hr;
+
 -- Test hint table using query id instead of query text.
 create extension if not exists pg_hint_plan;
 set pg_hint_plan.enable_hint_table to on;
