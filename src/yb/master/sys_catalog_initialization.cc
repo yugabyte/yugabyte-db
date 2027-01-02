@@ -121,7 +121,8 @@ Status InitialSysCatalogSnapshotWriter::WriteSnapshot(
       yb::tablet::FlushMode::kSync, rocksdb::FlushReason::kSysCatalogFlush));
   RETURN_NOT_OK(Env::Default()->CreateDir(dest_path));
   RETURN_NOT_OK(sys_catalog_tablet->snapshots().CreateCheckpoint(
-      JoinPathSegments(dest_path, kSysCatalogSnapshotRocksDbSubDir)));
+      JoinPathSegments(dest_path, kSysCatalogSnapshotRocksDbSubDir),
+      tablet::TabletSnapshots::UseTierPathDirs::kFalse));
 
   tserver::ExportedTabletMetadataChanges exported_tablet_metadata_changes;
   for (size_t i = 0; i < initdb_metadata_changes_.size(); ++i) {

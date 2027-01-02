@@ -34,6 +34,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "yb/common/schema.h"
 
@@ -71,6 +72,9 @@ class TabletTestHarness {
     Env* env;
     std::string tablet_id;
     std::string root_dir;
+    // Data dirs on top of root_dir, each with its storage tier. With --enable_tiered_storage the
+    // tablet gets a tier path in each of them.
+    std::vector<std::pair<std::string, std::string>> extra_data_dirs;
     TableType table_type;
     bool enable_metrics;
   };

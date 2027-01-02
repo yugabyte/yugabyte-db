@@ -22,6 +22,8 @@
 #pragma once
 
 #include <string>
+#include <vector>
+
 #include "yb/rocksdb/status_fwd.h"
 
 namespace rocksdb {
@@ -38,6 +40,14 @@ namespace checkpoint {
   // The directory should not already exist and will be created by this API.
   // The directory will be an absolute path
   Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir);
+
+  // Same, for a DB whose SST files are spread over db_paths: the files of db_paths[i] go to
+  // checkpoint_dirs[i], which is expected to be on the same filesystem, so each file is still
+  // hard-linked. checkpoint_dirs[0] also gets the MANIFEST and CURRENT. A directory past the
+  // first exists on return only if its db path holds a live SST file; the parent of every
+  // directory must exist. Fails if a live SST file is on a db path that has no directory here:
+  // one past the end of checkpoint_dirs, or with an empty entry.
+  Status CreateCheckpoint(DB* db, const std::vector<std::string>& checkpoint_dirs);
 
 }  // namespace checkpoint
 }  // namespace rocksdb

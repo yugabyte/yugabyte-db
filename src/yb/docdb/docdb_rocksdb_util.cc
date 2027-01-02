@@ -1072,6 +1072,34 @@ class RocksDBPatcher::Impl {
     return helper.Apply(options_, imm_cf_options_);
   }
 
+  Status UpdatePathIds() {
+    RocksDBPatcherHelper helper(&version_set_);
+    const auto& db_paths = options_.db_paths;
+
+    RETURN_NOT_OK(helper.IterateFiles(
+        [&helper, &db_paths, this](int level, const rocksdb::FileMetaData& file) -> Status {
+      uint32_t path_id = 0;
+      while (path_id != db_paths.size() &&
+             !options_.env->FileExists(rocksdb::MakeTableFileName(
+                 db_paths[path_id].path, file.fd.GetNumber())).ok()) {
+        ++path_id;
+      }
+      SCHECK_NE(
+          path_id, db_paths.size(), NotFound,
+          Format("SST file $0 is in none of the db paths", file.fd.GetNumber()));
+      if (path_id == file.fd.GetPathId()) {
+        return Status::OK();
+      }
+      rocksdb::FileMetaData fmd = file;
+      fmd.fd.packed_number_and_path_id =
+          rocksdb::PackFileNumberAndPathId(file.fd.GetNumber(), path_id);
+      helper.ModifyFile(level, fmd);
+      return Status::OK();
+    }));
+
+    return helper.Apply(options_, imm_cf_options_);
+  }
+
   bool TEST_ContainsHybridTimeFilter() {
     RocksDBPatcherHelper helper(&version_set_);
     bool contains_filter = false;
@@ -1122,6 +1150,10 @@ Status RocksDBPatcher::ModifyFlushedFrontier(
 
 Status RocksDBPatcher::UpdateFileSizes() {
   return impl_->UpdateFileSizes();
+}
+
+Status RocksDBPatcher::UpdatePathIds() {
+  return impl_->UpdatePathIds();
 }
 
 bool RocksDBPatcher::TEST_ContainsHybridTimeFilter() {
