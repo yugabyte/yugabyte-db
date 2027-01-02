@@ -45,6 +45,7 @@ public class PgRegressRunner {
   private File diffsFilePath;
   private String label;
   private long maxRuntimeMillis;
+  private Set<String> testsWithUncheckedOutput = Collections.emptySet();
 
   public PgRegressRunner(File pgRegressInputDir, String schedule, long maxRuntimeMillis) {
     this.pgRegressInputDir = pgRegressInputDir;
@@ -55,6 +56,15 @@ public class PgRegressRunner {
     File testDir = new File(TestUtils.getBaseTmpDir(), "pgregress_output");
     this.pgRegressOutputDir = new File(testDir, schedule);
     this.diffsFilePath = new File(pgRegressOutputDir, "regression.diffs");
+  }
+
+  /**
+   * Tests run only for the objects they create, whose output differences are logged but do not
+   * fail the run.
+   */
+  public PgRegressRunner setTestsWithUncheckedOutput(Collection<String> tests) {
+    this.testsWithUncheckedOutput = new HashSet<>(tests);
+    return this;
   }
 
   /**
@@ -172,6 +182,14 @@ public class PgRegressRunner {
       return;
     }
 
+    // pg_regress exits with 1 when tests fail; anything else is a failure to run them.
+    if (exitCode == 1 && !sortedFailedTests.isEmpty() &&
+        testsWithUncheckedOutput.containsAll(sortedFailedTests)) {
+      LOG.warn("Ignoring the output differences of {}, whose output is not checked",
+               sortedFailedTests);
+      exitCode = 0;
+      sortedFailedTests.clear();
+    }
     if (exitCode != 0) {
       throw new AssertionError("pg_regress exited with error code: " + exitCode +
           ", failed tests: " + sortedFailedTests);

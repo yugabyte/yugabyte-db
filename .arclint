@@ -219,6 +219,15 @@
       "script-and-regex.regex":
         "/^(?P<severity>\\w+):(?P<name>\\w+):(?P<message>[^:]+):(?P<line>\\d+):(?P<original>.*)/m"
     },
+    "regress_single_tests": {
+      "type": "script-and-regex",
+      "include": [
+        "(^src/postgres/.+/yb_single_tests$)"
+      ],
+      "script-and-regex.script": "src/lint/regress_single_tests.sh",
+      "script-and-regex.regex":
+        "/^(?P<severity>\\w+):(?P<name>\\w+):(?P<message>[^:]+):(?P<line>\\d+):(?P<original>.*)/m"
+    },
     "regress_test": {
       "type": "script-and-regex",
       "include": [

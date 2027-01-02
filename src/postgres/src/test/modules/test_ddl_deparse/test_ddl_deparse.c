@@ -309,6 +309,14 @@ get_altertable_subcmdinfo(PG_FUNCTION_ARGS)
 			case AT_ReAddStatistics:
 				strtype = "(re) ADD STATS";
 				break;
+
+				/*
+				 * YB: internal to commands/tablecmds.c, like AT_ReAddStatistics;
+				 * without a case here, -Werror=switch fails the build.
+				 */
+			case AT_YbAlterIndexAttributeType:
+				strtype = "(yb) ALTER INDEX ATTRIBUTE TYPE";
+				break;
 		}
 
 		if (subcmd->recurse)

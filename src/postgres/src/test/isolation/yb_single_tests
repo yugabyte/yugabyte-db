@@ -1,0 +1,10 @@
+ddl-dependency-locking
+drop-owned-grant
+eval-plan-qual-partition-prune
+fk-crosstype-recheck
+fk-fastpath-null-key
+insert-conflict-do-update-4
+lock-nowait
+lock-update-delete
+serializable-parallel-2
+serializable-parallel-3

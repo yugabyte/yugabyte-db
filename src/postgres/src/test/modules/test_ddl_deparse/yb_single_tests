@@ -1,0 +1,7 @@
+alter_ts_config test_ddl_deparse
+create_domain test_ddl_deparse
+create_type test_ddl_deparse
+defprivs test_ddl_deparse
+opfamily test_ddl_deparse
+test_ddl_deparse
+textsearch test_ddl_deparse
