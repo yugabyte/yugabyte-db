@@ -758,7 +758,8 @@ class PgWrapperFlagsTest : public PgWrapperTest {
   }
 
   Result<server::ValidateFlagValueResponsePB> ValidateFlagsOnTServer(
-      size_t ts_idx, const std::vector<std::pair<string, string>>& flags) {
+      size_t ts_idx, const std::vector<std::pair<string, string>>& flags,
+      const std::vector<string>& deleted_flags = {}) {
     auto proxy = cluster_->GetTServerProxy<server::GenericServiceProxy>(ts_idx);
 
     rpc::RpcController controller;
@@ -769,6 +770,12 @@ class PgWrapperFlagsTest : public PgWrapperTest {
       auto* flag_pb = req.add_flags();
       flag_pb->set_name(name);
       flag_pb->set_value(value);
+    }
+    for (const auto& name : deleted_flags) {
+      auto* flag_pb = req.add_flags();
+      flag_pb->set_name(name);
+      flag_pb->set_value("");
+      flag_pb->set_deleted(true);
     }
     RETURN_NOT_OK_PREPEND(proxy.ValidateFlagValue(req, &resp, &controller), "rpc failed");
     return resp;
@@ -1210,6 +1217,109 @@ TEST_F_EX(
   // not an entry in the response errors map (backward compatibility with YBA).
   ASSERT_OK(ValidateFlagLegacyOnTServer(0, "vmodule", "foo=1"));
   ASSERT_NOK(ValidateFlagLegacyOnTServer(0, "vmodule", "foo="));
+}
+
+// PostgreSQL checks the gflags that map to one of its settings, at the values that they would have
+// after a restart with the update.
+TEST_F_EX(PgWrapperFlagsTest, ValidatePgGflags, PgWrapperConfValidationOverrideTest) {
+  using Flags = std::vector<std::pair<string, string>>;
+  auto expect_ok = [&](const Flags& flags) {
+    auto resp = ASSERT_RESULT(ValidateFlagsOnTServer(0, flags));
+    ASSERT_EQ(resp.errors_size(), 0) << resp.ShortDebugString();
+  };
+  auto expect_err = [&](const Flags& flags, const string& flag_name, const string& error) {
+    auto resp = ASSERT_RESULT(ValidateFlagsOnTServer(0, flags));
+    ASSERT_EQ(resp.errors_size(), 1) << resp.ShortDebugString();
+    ASSERT_TRUE(resp.errors().count(flag_name)) << resp.ShortDebugString();
+    ASSERT_STR_CONTAINS(resp.errors().at(flag_name), error);
+  };
+
+  ASSERT_NO_FATALS(expect_ok({{"ysql_log_min_messages", "error"}}));
+  ASSERT_NO_FATALS(expect_err(
+      {{"ysql_log_min_messages", "foo"}}, "ysql_log_min_messages", "log_min_messages"));
+  ASSERT_NO_FATALS(expect_err(
+      {{"ysql_log_min_messages", "foo"}, {"ysql_hba_conf_csv", "local all all trust"}},
+      "ysql_log_min_messages", "log_min_messages"));
+  ASSERT_NOK(ValidateFlagLegacyOnTServer(0, "ysql_log_min_messages", "foo"));
+
+  // A value that the gflag validator refuses is reported once, and not again by PostgreSQL.
+  ASSERT_NO_FATALS(expect_err(
+      {{"ysql_yb_enable_cbo", "foo"}, {"ysql_pg_conf_csv", "work_mem=8MB"}},
+      "ysql_yb_enable_cbo", "foo"));
+
+  // Setting every flag to its default explicitly is valid. The exceptions are flags whose default
+  // stands for a value that PostgreSQL computes.
+  Flags defaults;
+  vector<CommandLineFlagInfo> flag_infos;
+  GetAllFlags(&flag_infos);
+  for (const auto& flag : flag_infos) {
+    std::unordered_set<FlagTag> tags;
+    GetFlagTags(flag.name, &tags);
+    if (tags.contains(FlagTag::kPg) && !flag.default_value.empty() &&
+        flag.name != "ysql_max_connections") {
+      defaults.emplace_back(flag.name, flag.default_value);
+    }
+  }
+  ASSERT_GT(defaults.size(), 50);
+  ASSERT_NO_FATALS(expect_ok(defaults));
+
+  // The default of ysql_max_connections is 0, which only means "not set" if the flag is not set.
+  // PostgreSQL does not start with an explicit 0.
+  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_max_connections", "150"));
+  ASSERT_NO_FATALS(expect_ok({{"ysql_max_connections", "200"}}));
+  ASSERT_NO_FATALS(
+      expect_err({{"ysql_max_connections", "0"}}, "ysql_max_connections", "max_connections"));
+
+  // PostgreSQL ignores a bad value on a reload, so it can be running. An update that corrects it
+  // has to validate.
+  ASSERT_OK(SetFlagOnAllTServers("ysql_log_min_messages", "foo"));
+  ASSERT_NO_FATALS(expect_err(
+      {{"ysql_pg_conf_csv", "work_mem=8MB"}}, "ysql_pg_conf_csv", "log_min_messages"));
+  ASSERT_NO_FATALS(
+      expect_ok({{"ysql_pg_conf_csv", "work_mem=8MB"}, {"ysql_log_min_messages", "warning"}}));
+}
+
+// A gflag that the update deletes is validated at its default, whatever value it is running with.
+TEST_F_EX(PgWrapperFlagsTest, ValidateDeletedGflags, PgWrapperConfValidationOverrideTest) {
+  using Flags = std::vector<std::pair<string, string>>;
+  auto expect_ok = [&](const Flags& flags, const std::vector<string>& deleted_flags) {
+    auto resp = ASSERT_RESULT(ValidateFlagsOnTServer(0, flags, deleted_flags));
+    ASSERT_EQ(resp.errors_size(), 0) << resp.ShortDebugString();
+  };
+  auto expect_err = [&](const Flags& flags, const string& flag_name, const string& error) {
+    auto resp = ASSERT_RESULT(ValidateFlagsOnTServer(0, flags));
+    ASSERT_EQ(resp.errors_size(), 1) << resp.ShortDebugString();
+    ASSERT_TRUE(resp.errors().count(flag_name)) << resp.ShortDebugString();
+    ASSERT_STR_CONTAINS(resp.errors().at(flag_name), error);
+  };
+
+  // The default of ysql_max_connections is 0, which PostgreSQL refuses if it is set explicitly.
+  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_max_connections", "150"));
+  ASSERT_NO_FATALS(expect_ok({}, {"ysql_max_connections"}));
+
+  // Deleting a gflag corrects a bad running value.
+  ASSERT_OK(SetFlagOnAllTServers("ysql_log_min_messages", "foo"));
+  ASSERT_NO_FATALS(expect_err(
+      {{"ysql_pg_conf_csv", "work_mem=8MB"}}, "ysql_pg_conf_csv", "log_min_messages"));
+  ASSERT_NO_FATALS(expect_ok({{"ysql_pg_conf_csv", "work_mem=8MB"}}, {"ysql_log_min_messages"}));
+  ASSERT_OK(SetFlagOnAllTServers("ysql_log_min_messages", "warning"));
+
+  ASSERT_OK(SetFlagOnAllTServers("ysql_pg_conf_csv", "work_mem=foo"));
+  ASSERT_NO_FATALS(expect_err(
+      {{"ysql_log_min_messages", "error"}}, "ysql_log_min_messages", "work_mem"));
+  ASSERT_NO_FATALS(expect_ok({{"ysql_log_min_messages", "error"}}, {"ysql_pg_conf_csv"}));
+  ASSERT_OK(SetFlagOnAllTServers("ysql_pg_conf_csv", ""));
+
+  // A preview flag can leave the allow list if the same update deletes it.
+  constexpr auto kPreviewFlag = "ysql_yb_cdcsdk_allow_dml_without_pk";
+  ASSERT_OK(SetFlagOnAllTServers("allowed_preview_flags_csv", kPreviewFlag));
+  ASSERT_OK(SetFlagOnAllTServers(kPreviewFlag, "true"));
+  ASSERT_NO_FATALS(expect_err(
+      {{"allowed_preview_flags_csv", ""}}, "allowed_preview_flags_csv", kPreviewFlag));
+  ASSERT_NO_FATALS(expect_ok({{"allowed_preview_flags_csv", ""}}, {kPreviewFlag}));
+
+  // A deleted flag that the server does not have needs no validation.
+  ASSERT_NO_FATALS(expect_ok({}, {"no_such_flag"}));
 }
 
 // The DDL mode flags depend on each other both ways, so no single-flag write can move them out of

@@ -617,6 +617,10 @@ public interface YBClientApi extends AutoCloseable {
   ValidateFlagValueResponse validateFlagValues(HostAndPort hp, Map<String, String> flags)
     throws Exception;
 
+  ValidateFlagValueResponse validateFlagValues(
+    HostAndPort hp, Map<String, String> flags, Set<String> deletedFlags)
+    throws Exception;
+
   void shutdown() throws Exception;
 
   long getDefaultOperationTimeoutMs();

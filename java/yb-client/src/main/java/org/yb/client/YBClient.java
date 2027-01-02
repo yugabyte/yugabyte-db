@@ -36,6 +36,7 @@ import com.stumbleupon.async.Callback;
 import com.stumbleupon.async.Deferred;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -3030,7 +3031,22 @@ public class YBClient implements YBClientApi {
   @Override
   public ValidateFlagValueResponse validateFlagValues(
       final HostAndPort hp, Map<String, String> flags) throws Exception {
-    return asyncClient.validateFlagValues(hp, flags).join(2 * getDefaultAdminOperationTimeoutMs());
+    return validateFlagValues(hp, flags, Collections.emptySet());
+  }
+
+  /**
+   * Same as {@link #validateFlagValues(HostAndPort, Map)}, for an update that also removes flags.
+   *
+   * @param deletedFlags flags that the update removes, so they return to their defaults. Only for
+   *     servers that support the 'deleted' field: older ones validate an empty value instead.
+   */
+  @Override
+  public ValidateFlagValueResponse validateFlagValues(
+      final HostAndPort hp, Map<String, String> flags, Set<String> deletedFlags)
+      throws Exception {
+    return asyncClient
+        .validateFlagValues(hp, flags, deletedFlags)
+        .join(2 * getDefaultAdminOperationTimeoutMs());
   }
 
   /**

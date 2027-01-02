@@ -15,7 +15,9 @@ package org.yb.client;
 
 import com.google.protobuf.Message;
 import io.netty.buffer.ByteBuf;
+import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
 import org.yb.annotations.InterfaceAudience;
 import org.yb.server.ServerBase;
 import org.yb.util.Pair;
@@ -27,20 +29,28 @@ public class ValidateFlagValueRequest
   private final String flagName;
   private final String flagValue;
   private final Map<String, String> batchFlags;
+  private final Set<String> deletedFlags;
 
   public ValidateFlagValueRequest(YBTable masterTable, String flagName, String flagValue) {
     super(masterTable);
     this.flagName = flagName;
     this.flagValue = flagValue;
     this.batchFlags = null;
+    this.deletedFlags = Collections.emptySet();
   }
 
-  /** Batch validation sent directly to a master or tserver process. */
-  public ValidateFlagValueRequest(Map<String, String> batchFlags) {
+  /**
+   * Batch validation sent directly to a master or tserver process.
+   *
+   * @param batchFlags flags to set, with their values
+   * @param deletedFlags flags that the update removes, so they return to their defaults
+   */
+  public ValidateFlagValueRequest(Map<String, String> batchFlags, Set<String> deletedFlags) {
     super(null);
     this.flagName = null;
     this.flagValue = null;
     this.batchFlags = batchFlags;
+    this.deletedFlags = deletedFlags;
   }
 
   @Override
@@ -54,6 +64,14 @@ public class ValidateFlagValueRequest
             ServerBase.ValidateFlagValueRequestPB.FlagValuePB.newBuilder()
                 .setName(entry.getKey())
                 .setValue(entry.getValue() == null ? "" : entry.getValue())
+                .build());
+      }
+      for (String name : deletedFlags) {
+        builder.addFlags(
+            ServerBase.ValidateFlagValueRequestPB.FlagValuePB.newBuilder()
+                .setName(name)
+                .setValue("")
+                .setDeleted(true)
                 .build());
       }
     } else {

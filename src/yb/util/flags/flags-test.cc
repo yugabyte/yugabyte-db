@@ -311,6 +311,27 @@ TEST_F(FlagsTest, ValidateFlagValue) {
       flags_internal::SetFlagResult::SUCCESS);
   ASSERT_NOK_STR_CONTAINS(
       flags_internal::ValidateFlagValue("allowed_preview_flags_csv", ""), kPreviewFlagMissingError);
+
+  // An update that also deletes the preview flag can remove it from the allow list.
+  google::CommandLineFlagInfo flag_info;
+  ASSERT_TRUE(google::GetCommandLineFlagInfo("preview_flag", &flag_info));
+  {
+    flags_internal::ProposedFlagValues proposed(
+        {{"allowed_preview_flags_csv", ""}, {"preview_flag", "false"}},
+        /*deleted=*/{"preview_flag"});
+    ASSERT_OK(flags_internal::ValidateFlagValue("allowed_preview_flags_csv", ""));
+    flags_internal::ApplyProposedFlagValue(&flag_info);
+    ASSERT_EQ(flag_info.current_value, "false");
+    ASSERT_TRUE(flag_info.is_default);
+  }
+  {
+    // The same value set explicitly is not a deletion.
+    flags_internal::ProposedFlagValues proposed({{"preview_flag", "false"}});
+    flags_internal::ApplyProposedFlagValue(&flag_info);
+    ASSERT_EQ(flag_info.current_value, "false");
+    ASSERT_FALSE(flag_info.is_default);
+  }
+  ASSERT_TRUE(FLAGS_preview_flag);
 }
 
 namespace flags_internal {

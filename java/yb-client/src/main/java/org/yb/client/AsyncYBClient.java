@@ -1457,16 +1457,17 @@ public class AsyncYBClient implements AutoCloseable {
    *
    * @param hp  the host and port of the tserver (port 9100) or master (port 7100)
    * @param flags  map of flag name to value to validate; all sent in a single RPC
+   * @param deletedFlags  flags that the update removes, so they return to their defaults
    * @return a Deferred object that will contain the response of the gflag validation request.
    */
   public Deferred<ValidateFlagValueResponse> validateFlagValues(
-      final HostAndPort hp, Map<String, String> flags) {
+      final HostAndPort hp, Map<String, String> flags, Set<String> deletedFlags) {
     checkIsClosed();
     TabletClient client = newSimpleClient(hp);
     if (client == null) {
       throw new IllegalStateException("Could not create a client to " + hp.toString());
     }
-    ValidateFlagValueRequest rpc = new ValidateFlagValueRequest(flags);
+    ValidateFlagValueRequest rpc = new ValidateFlagValueRequest(flags, deletedFlags);
     rpc.setTimeoutMillis(defaultAdminOperationTimeoutMs);
     Deferred<ValidateFlagValueResponse> d = rpc.getDeferred();
     rpc.attempt++;
