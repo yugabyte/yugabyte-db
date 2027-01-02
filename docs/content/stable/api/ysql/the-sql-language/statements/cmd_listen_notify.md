@@ -3,8 +3,6 @@ title: LISTEN, NOTIFY, and UNLISTEN [YSQL]
 headerTitle: LISTEN, NOTIFY, and UNLISTEN
 linkTitle: LISTEN, NOTIFY, and UNLISTEN
 description: Use LISTEN, NOTIFY, and UNLISTEN for asynchronous notification between database sessions in YSQL.
-tags:
-  feature: early-access
 menu:
   stable_api:
     identifier: cmd_listen_notify
@@ -12,9 +10,9 @@ menu:
 type: docs
 ---
 
-{{<tags/feature/ea idea="1901">}}LISTEN/NOTIFY provides a communication mechanism for a collection of processes accessing the same YSQL database.
+{{<tags/feature/ga idea="1901">}}LISTEN/NOTIFY provides a communication mechanism for a collection of processes accessing the same YSQL database.
 
-It is available in v2025.2.3 and later.
+It is available in v2025.2.3 and later, and is enabled by default in v2026.2.0 and later.
 
 ## Synopsis
 
@@ -68,11 +66,15 @@ Asynchronous notification "foo" with payload "payload" received from server proc
 
 As in PostgreSQL, `LISTEN` and `NOTIFY` take effect at transaction commit (no effect if the transaction aborts). Duplicate notifications (same channel and payload) within a transaction are coalesced. Notifications are delivered in the order they were sent within a transaction, and across transactions in commit order. A listener receives notifications from transactions that commit after its own `LISTEN` commits, though it may receive some additional notifications that committed just before. If a listening session is inside a transaction, incoming notifications are held until the transaction completes (either commits or aborts).
 
-## Enable LISTEN/NOTIFY
+## Enable and disable LISTEN/NOTIFY
 
-The feature is disabled by default. To enable it, set the [ysql_yb_enable_listen_notify](../../../../../reference/configuration/yb-tserver/#ysql-yb-enable-listen-notify) flag to `true` on both TServers and Masters.
+LISTEN/NOTIFY is controlled by the [ysql_yb_enable_listen_notify](../../../../../reference/configuration/yb-tserver/#ysql-yb-enable-listen-notify) flag, which is enabled by default. On a new cluster, the feature is on as soon as the cluster starts. On a cluster upgraded from an earlier version, the feature turns on only after you finalize the upgrade.
 
-After you enable the feature, the leader Master creates internal objects (including the `yb_system` database and the `yb_system.pg_yb_notifications` table) in the background. If you run `LISTEN` or `NOTIFY` before those objects exist, you may see an error asking you to retry shortly; waiting a few seconds and retrying is expected during startup or right after turning the feature on.
+When the feature is on, the leader Master creates internal objects (including the `yb_system` database and the `yb_system.pg_yb_notifications` table) in the background. It creates them on every cluster, even if no session ever runs `LISTEN`. If you run `LISTEN` or `NOTIFY` before those objects exist, you may see an error asking you to retry shortly. Waiting a few seconds and retrying is expected during startup or right after the feature turns on.
+
+To disable the feature, set `ysql_yb_enable_listen_notify` to `false` on all TServers. You don't need to change the flag on Masters. After you disable the feature, new `LISTEN` and `NOTIFY` commands fail. Sessions that are already listening stay registered, but they receive no new notifications because no session can send them. These registrations end when the session runs `UNLISTEN` or disconnects.
+
+Disabling the feature doesn't drop the `yb_system` database or the `yb_system.pg_yb_notifications` table.
 
 {{< warning >}}
 The `yb_system` database and the `yb_system.pg_yb_notifications` table are for internal use only. Do not modify or drop them.
@@ -82,7 +84,11 @@ The `yb_system` database and the `yb_system.pg_yb_notifications` table are for i
 
 In vanilla PostgreSQL, notifications are written through shared memory. In YugabyteDB, `NOTIFY` temporarily stores the notifications in the `yb_system.pg_yb_notifications` table. A per-node _notifications poller_ reads that table using CDC-style logical replication (an internal logical replication slot on each TServer) and delivers the notifications to local listeners.
 
-Each TServer creates a named logical replication slot derived from the node identity (`yb_notifications_<tserver-uuid>`).
+A TServer creates its replication slot, named after the node identity (`yb_notifications_<tserver-uuid>`), when the first session on that node runs `LISTEN`. The slot is dropped when the last listening session on that node ends. Nodes with no listening sessions don't have a slot.
+
+{{< note title="Replication slot limit" >}}
+Each `yb_notifications_*` slot counts against the cluster-wide `max_replication_slots` limit (default 10), alongside any slots you create for CDC or logical replication. Check this limit before you upgrade to v2026.2, and raise it if your slots plus one slot per node with listening sessions could exceed it.
+{{< /note >}}
 
 {{< warning >}}
 Do not drop or repurpose the `yb_notifications_*` replication slots. They are required for notification delivery.
@@ -96,8 +102,8 @@ Because the poller relies on logical replication internally, notification delive
 | `ysql_yb_enable_replication_slot_consumption` | `true` | LISTEN fails if set to `false`. |
 | `ysql_yb_allow_replication_slot_lsn_types` | `true` | LISTEN fails if set to `false`. |
 | `ysql_yb_allow_replication_slot_ordering_modes` | `false` | LISTEN fails if set to `true`. |
-| `max_replication_slots` | `10` | The notification system creates one internal replication slot per node. Ensure this limit is large enough to accommodate it alongside any user-created replication slots. |
-| `cdc_max_virtual_wal_per_tserver` | `5` | The notification system creates one virtual WAL per node. Ensure this limit is large enough to accommodate it alongside any user-created CDC streams. |
+| `max_replication_slots` | `10` | The notification system creates one internal replication slot per node with listening sessions. Ensure this limit is large enough to accommodate these slots alongside any user-created replication slots. |
+| `cdc_max_virtual_wal_per_tserver` | `5` | The notification system creates one virtual WAL per node with listening sessions. Ensure this limit is large enough to accommodate them alongside any user-created CDC streams. |
 
 ## Differences from PostgreSQL
 
