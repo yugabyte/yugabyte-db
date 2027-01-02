@@ -140,13 +140,20 @@ analyze ce.s;
 --            leave the order to the planner, and join_rels the relations of
 --            the join that the methods are compared on.  The defaults are
 --            those of a 2-table join with s the outer and r (ce.r or ce.rC,
---            aliased r) the inner.
+--            aliased r) the inner.  join_path leads from the plan's
+--            topmost join to the compared join, with a letter for each join
+--            on the way: o where the next join is that join's outer side, i
+--            where it is the inner side (compared_join).  The leading_hint
+--            pins the methods of the joins on the way too.
 -- methods  : the four join methods, each pinned with the query's
 --            leading_hint (@L@) plus the method hint on its join_rels (@J@),
 --            or the Set hint, that disables the others.  The
 --            '/p' rows repeat them with distinct pushdown off (plain inner
 --            scan, DISTINCT resolved above the join) and run only for the
---            queries flagged distinct_inner.
+--            queries flagged distinct_inner.  The 'NL/m' row is the nested
+--            loop whose inner side is a Memoize node and runs only for
+--            the queries flagged memoize_inner, whose test keeps the NL row
+--            from taking the Memoize node with a NoMemoize hint.
 -- query_method_hints : hints added to a method's hint for one query, where
 --            the method's own hint does not give the scans the test compares.
 --            A test fills it together with queries.
@@ -155,10 +162,13 @@ drop table if exists queries cascade;
 create table queries (qid int primary key, descr text, query text,
                       distinct_inner boolean not null default false,
                       leading_hint text not null default 'Leading((s r))',
-                      join_rels text not null default 's r');
+                      join_rels text not null default 's r',
+                      memoize_inner boolean not null default false,
+                      join_path text not null default '');
 drop table if exists methods cascade;
 create table methods (mid int primary key, label text, family text, hint text,
-                      expect text, plain_inner boolean not null default false);
+                      expect text, plain_inner boolean not null default false,
+                      memoize_inner boolean not null default false);
 insert into methods values
     (1, 'BNL', 'BNL', '@L@ YbBatchedNL(@J@)',                        'Batched Nested Loop', false),
     (2, 'HJ',  'HJ',  '@L@ HashJoin(@J@)',                           'Hash Join',           false),
@@ -172,6 +182,8 @@ insert into methods values
                                                                      'Merge Join',          true),
     (14, 'NL/p',  'NL',  '@L@ NestLoop(@J@) Set(yb_enable_distinct_pushdown off)',
                                                                      'Nested Loop',         true);
+insert into methods (mid, label, family, hint, expect, memoize_inner) values
+    (21, 'NL/m',  'NL',  '@L@ NestLoop(@J@) Memoize(@J@)',           'Nested Loop',         true);
 drop table if exists query_method_hints cascade;
 create table query_method_hints (qid int, label text, hint text not null,
                                  primary key (qid, label));
@@ -236,6 +248,27 @@ $$
     select jsonb_path_query_first(
         node, 'strict $.**{0 to last} ? (exists(@."Alias"))'
     )->>'Alias';
+$$;
+-- The join that a query's methods are compared on: the topmost join of the
+-- plan, or the join that join_path leads to from there.
+drop function if exists compared_join cascade;
+create function compared_join(plan jsonb, join_path text) returns jsonb
+language plpgsql immutable as
+$$
+declare
+    node jsonb := plan;
+begin
+    for i in 0 .. length(join_path) loop
+        node := jsonb_path_query_first(
+            case substr(join_path, i, 1)
+                when 'o' then node->'Plans'->0
+                when 'i' then node->'Plans'->1
+                else node
+            end,
+            'strict $.**{0 to last} ? (@."Node Type" like_regex "(Join|Nested Loop)")');
+    end loop;
+    return node;
+end;
 $$;
 -- Shape of a sub-plan: each node's type, join type, index, alias and
 -- conditions, followed by its children in parentheses.  Sub-plans of the same
@@ -356,11 +389,9 @@ from
     lateral explain_join_json(method_hint(q.qid, m.label, m.hint), q.query,
                               false) plan,
     lateral (select plan->0->'Plan') r0(root),
-    lateral (
-        select jsonb_path_query_first(
-            plan, 'strict $.**{0 to last} ? (@."Node Type" like_regex "(Join|Nested Loop)")')
-    ) jn(join_node)
-where not m.plain_inner or q.distinct_inner;
+    lateral compared_join(plan, q.join_path) jn(join_node)
+where (not m.plain_inner or q.distinct_inner)
+  and (not m.memoize_inner or q.memoize_inner);
 -- join_costs: for every (query, method) pair, run the hinted EXPLAIN ANALYZE,
 -- then surface
 --   * the root-node cost (what the planner compares, and what a LIMIT adjusts),
@@ -424,7 +455,8 @@ from
         from jsonb_path_query(plan,
             'strict $.**{0 to last} ? (exists(@."Relation Name"))') n
     ) reads
-where not m.plain_inner or q.distinct_inner;
+where (not m.plain_inner or q.distinct_inner)
+  and (not m.memoize_inner or q.memoize_inner);
 -- distinct_join_ranks: the DISTINCT section's rankings over join_costs.
 -- cost_rank as in the other sections; rt_rank by read_reqs, then by work
 -- with a tolerance: ordered by (read_reqs, work), a method starts a new rank
@@ -454,7 +486,8 @@ from m;
 -- Printed beside the rankings, it asserts the planner's own choice on data
 -- whose fastest method is measured.  For the distinct_inner queries, '/p'
 -- marks a choice whose inner is not a distinct index scan, as the '/p'
--- methods' inners are not.
+-- methods' inners are not.  For the memoize_inner queries, '/m' marks a
+-- choice whose inner side is a Memoize node, as the 'NL/m' method has.
 drop view if exists join_choice cascade;
 create view join_choice as
 select
@@ -463,14 +496,14 @@ select
         || case when q.distinct_inner
                      and not jsonb_path_exists(jn.join_node->'Plans'->1,
                          'strict $.** ? (@."Node Type" starts with "Distinct")')
-                then '/p' else '' end                    chosen
+                then '/p' else '' end
+        || case when q.memoize_inner
+                     and jn.join_node->'Plans'->1->>'Node Type' = 'Memoize'
+                then '/m' else '' end                    chosen
 from
     queries q,
     lateral explain_join_json(q.leading_hint, q.query, false) plan,
-    lateral (
-        select jsonb_path_query_first(
-            plan, 'strict $.**{0 to last} ? (@."Node Type" like_regex "(Join|Nested Loop)")')
-    ) jn(join_node);
+    lateral compared_join(plan, q.join_path) jn(join_node);
 ------------------------------------------------------------------------------
 -- Multi-column keys.
 --
