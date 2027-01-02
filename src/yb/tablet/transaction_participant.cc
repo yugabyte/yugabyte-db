@@ -309,8 +309,10 @@ class TransactionParticipant::Impl
  public:
   Impl(TransactionParticipantContext* context, TransactionIntentApplier* applier,
        const scoped_refptr<MetricEntity>& entity,
-       const std::shared_ptr<MemTracker>& tablets_mem_tracker)
+       const std::shared_ptr<MemTracker>& tablets_mem_tracker,
+       ResolveTransactionStatuses resolve_transaction_statuses)
       : RunningTransactionContext(context, applier),
+        resolve_transaction_statuses_(resolve_transaction_statuses),
         log_prefix_(context->LogPrefix()),
         mem_tracker_(MemTracker::CreateTracker(
             Format("$0-$1", kParentMemTrackerId, participant_context_.tablet_id()),
@@ -2183,12 +2185,14 @@ class TransactionParticipant::Impl
       TransactionsModifiedUnlocked(&min_running_notifier);
     }
 
-    {
+    if (resolve_transaction_statuses_) {
       LOG_WITH_PREFIX(INFO) << __func__ << ": starting transaction status resolution";
       std::lock_guard lock(status_resolvers_mutex_);
       for (auto& status_resolver : status_resolvers_) {
         status_resolver.Start(CoarseTimePoint::max());
       }
+    } else {
+      LOG_WITH_PREFIX(INFO) << __func__ << ": transaction status resolution is off";
     }
 
     poller_.Start(
@@ -2820,7 +2824,8 @@ class TransactionParticipant::Impl
           num_fast_mode_transactions_[kRRRCModeIdx]);
     }
 
-    if (ANNOTATE_UNPROTECTED_READ(FLAGS_transactions_poll_check_aborted)) {
+    if (resolve_transaction_statuses_ &&
+        ANNOTATE_UNPROTECTED_READ(FLAGS_transactions_poll_check_aborted)) {
       CheckForAbortedTransactions();
     }
     CleanupStatusResolvers();
@@ -3210,6 +3215,8 @@ class TransactionParticipant::Impl
     }
   };
 
+  const ResolveTransactionStatuses resolve_transaction_statuses_;
+
   std::string log_prefix_;
 
   MemTrackerPtr mem_tracker_ GUARDED_BY(mutex_);
@@ -3350,8 +3357,10 @@ class TransactionParticipant::Impl
 TransactionParticipant::TransactionParticipant(
     TransactionParticipantContext* context, TransactionIntentApplier* applier,
     const scoped_refptr<MetricEntity>& entity,
-    const std::shared_ptr<MemTracker>& tablets_mem_tracker)
-    : impl_(new Impl(context, applier, entity, tablets_mem_tracker)) {
+    const std::shared_ptr<MemTracker>& tablets_mem_tracker,
+    ResolveTransactionStatuses resolve_transaction_statuses)
+    : impl_(new Impl(
+          context, applier, entity, tablets_mem_tracker, resolve_transaction_statuses)) {
 }
 
 TransactionParticipant::~TransactionParticipant() {

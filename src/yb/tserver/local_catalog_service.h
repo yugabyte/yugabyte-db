@@ -26,12 +26,17 @@
 
 namespace yb::tserver {
 
-// Receives the master leader's system catalog pushes. A tserver without a copy of the catalog
-// answers NO_COPY. With TEST_local_catalog_record_pushes set it is a test receiver: it records
-// every batch that starts at its position and moves its position to the end of the batch.
+class LocalCatalogCopy;
+
+// Receives the master leader's system catalog pushes and passes them to the tserver's copy of the
+// catalog. A tserver without a copy answers NO_COPY. With TEST_local_catalog_record_pushes set it
+// is a test receiver: it records every batch that starts at its position and moves its position
+// to the end of the batch.
 class LocalCatalogServiceImpl : public LocalCatalogServiceIf {
  public:
-  explicit LocalCatalogServiceImpl(const scoped_refptr<MetricEntity>& metric_entity);
+  // `copy` may be null, and must outlive the service otherwise.
+  LocalCatalogServiceImpl(
+      const scoped_refptr<MetricEntity>& metric_entity, LocalCatalogCopy* copy = nullptr);
 
   void PushCatalogChanges(
       const PushCatalogChangesRequestPB* req, PushCatalogChangesResponsePB* resp,
@@ -51,6 +56,7 @@ class LocalCatalogServiceImpl : public LocalCatalogServiceIf {
   void TEST_SetFailPushes(bool fail) { TEST_fail_pushes_ = fail; }
 
  private:
+  LocalCatalogCopy* const copy_;
   std::mutex mutex_;
   OpId position_ GUARDED_BY(mutex_);
   HybridTime safe_time_ GUARDED_BY(mutex_);

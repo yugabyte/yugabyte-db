@@ -60,6 +60,9 @@ message PushCatalogChangesResponsePB {
     GAP = 1;
     // This tserver keeps no copy of the catalog.
     NO_COPY = 2;
+    // The copy is being built and applies nothing yet. applied_op_id is {0, 0}. The master
+    // treats the copy as not caught up and pushes nothing more to it in this cycle.
+    BOOTSTRAPPING = 3;
   }
   optional Code code = 1;
 
