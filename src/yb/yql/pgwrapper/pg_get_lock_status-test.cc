@@ -46,6 +46,7 @@ DECLARE_double(leader_failure_max_missed_heartbeat_periods);
 DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_int32(leader_lease_duration_ms);
 DECLARE_bool(TEST_pause_get_lock_status);
+DECLARE_int32(TEST_delay_majority_replicated_notification_without_ht_lease_ms);
 
 using namespace std::literals;
 using std::string;
@@ -1278,6 +1279,10 @@ TEST_F(PgGetLockStatusTest, TestPgLocksOutputAfterNodeOperations) {
     }
     return tservers.size() == num_tservers + 1;
   }, 5s * kTimeMultiplier, "Failed to learn about new tserver from master"));
+
+  // Let stale majority replicated notifications of a new leader overtake its config changes.
+  ANNOTATE_UNPROTECTED_WRITE(
+      FLAGS_TEST_delay_majority_replicated_notification_without_ht_lease_ms) = 1000;
 
   // Move replicas off to the new tserver.
   ASSERT_OK(cluster_->AddTServerToBlacklist(0));

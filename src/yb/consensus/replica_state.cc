@@ -1542,8 +1542,13 @@ Status ReplicaState::SetMajorityReplicatedLeaseExpirationUnlocked(
                          majority_replicated_ht_lease_expiration_.load(std::memory_order_acquire));
   }
   majority_replicated_lease_expiration_ = majority_replicated_data.leader_lease_expiration;
-  majority_replicated_ht_lease_expiration_.store(majority_replicated_data.ht_lease_expiration,
-                                                 std::memory_order_release);
+  // The data could be computed for an older config with more peers, e.g. before a config change
+  // removed the old leader. The sole peer of a config has an infinite lease, as
+  // GetLeaseStatusUnlocked assumes.
+  majority_replicated_ht_lease_expiration_.store(
+      GetActiveConfigUnlocked().peers_size() == 1 ? kInfiniteHybridTimeLeaseExpiration
+                                                  : majority_replicated_data.ht_lease_expiration,
+      std::memory_order_release);
   if (FLAGS_enable_lease_revocation) {
     auto cleaned_leases = old_leader_lease_.CleanupAccepted(filter);
     auto cleaned_ht_leases = old_leader_ht_lease_.CleanupAccepted(filter);

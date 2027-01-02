@@ -146,6 +146,10 @@ DEFINE_RUNTIME_uint32(retain_wal_secs_for_progressing_prevoter, 900,
     "the last pin; otherwise the PRE_VOTER's WAL is no longer pinned.");
 TAG_FLAG(retain_wal_secs_for_progressing_prevoter, advanced);
 
+DEFINE_test_flag(int32, delay_majority_replicated_notification_without_ht_lease_ms, 0,
+                 "Delay enqueueing a majority replicated notification that carries no hybrid time "
+                 "leader lease, so that later notifications overtake it.");
+
 DEFINE_test_flag(bool, assert_remote_bootstrap_happens_from_same_zone, false,
     "Assert that remote bootstrap is served by a peer in the same zone as the new peer.");
 
@@ -1826,6 +1830,10 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
   }
 
   if (mode_copy == Mode::LEADER) {
+    if (FLAGS_TEST_delay_majority_replicated_notification_without_ht_lease_ms > 0 &&
+        majority_replicated.ht_lease_expiration == HybridTime::kMin.GetPhysicalValueMicros()) {
+      SleepFor(FLAGS_TEST_delay_majority_replicated_notification_without_ht_lease_ms * 1ms);
+    }
     NotifyObserversOfMajorityReplOpChange(majority_replicated);
   }
 
