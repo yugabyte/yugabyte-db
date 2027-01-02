@@ -90,6 +90,7 @@ OpFamilyCacheLookup(Oid amID, List *opfamilyname, bool missing_ok)
 
 	/* deconstruct the name list */
 	DeconstructQualifiedName(opfamilyname, &schemaname, &opfname);
+	YbLockNameForLookup(OperatorFamilyRelationId, schemaname, opfname);
 
 	if (schemaname)
 	{
@@ -171,6 +172,7 @@ OpClassCacheLookup(Oid amID, List *opclassname, bool missing_ok)
 
 	/* deconstruct the name list */
 	DeconstructQualifiedName(opclassname, &schemaname, &opcname);
+	YbLockNameForLookup(OperatorClassRelationId, schemaname, opcname);
 
 	if (schemaname)
 	{
@@ -457,6 +459,9 @@ DefineOpClass(CreateOpClassStmt *stmt)
 	}
 	else
 	{
+		/* YB: exclusively, as the family is created if there is none */
+		YbLockNewName(OperatorFamilyRelationId, namespaceoid, opcname);
+
 		/* Lookup existing family of same name and namespace */
 		tup = SearchSysCache3(OPFAMILYAMNAMENSP,
 							  ObjectIdGetDatum(amoid),

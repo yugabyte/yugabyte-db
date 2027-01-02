@@ -13,6 +13,8 @@
 
 #include <atomic>
 #include <fstream>
+#include <future>
+#include <optional>
 
 #include "yb/cdc/cdc_service.h"
 #include "yb/cdc/xcluster_types.h"
@@ -116,6 +118,7 @@ DECLARE_uint32(ysql_oid_cache_prefetch_size);
 DECLARE_string(ysql_pg_conf_csv);
 DECLARE_string(ysql_sequence_cache_method);
 DECLARE_int32(ysql_sequence_cache_minval);
+DECLARE_bool(ysql_yb_enable_ddl_name_locks);
 DECLARE_bool(ysql_yb_enable_pg_duckdb);
 DECLARE_bool(ysql_yb_enable_update_reltuples_after_create_index);
 DECLARE_int32(ysql_yb_major_version_upgrade_compatibility);
@@ -362,6 +365,952 @@ TEST_P(XClusterDDLReplicationConcurrentDDLTest, BasicSetupAlterTeardown) {
   // Extension should no longer exist on either side.
   ASSERT_OK(VerifyDDLExtensionTablesDeletion(namespace_name));
   ASSERT_OK(VerifyDDLExtensionTablesDeletion(namespace_name2));
+}
+
+// Concurrent DDLs where the meaning of a name depends on commit order. The source resolves names
+// when each statement runs, but the target replays the statement text in commit order, so a name
+// can resolve differently (or not at all) on the target.
+//
+// The tests run in two modes:
+// - kConcurrentDdl: DDLs do not lock names. Where the target breaks, the test documents the bug.
+// - kConcurrentDdlWithNameLocks: the DDL that changes a name and the DDL that resolves it wait for
+//   each other, so the commit order is one in which the text replays correctly.
+enum class NameResolutionMode { kConcurrentDdl, kConcurrentDdlWithNameLocks };
+
+class XClusterDDLReplicationConcurrentNameResolutionTest
+    : public XClusterDDLReplicationTest,
+      public ::testing::WithParamInterface<NameResolutionMode> {
+ public:
+  void SetUp() override {
+    // DDL transaction blocks are needed so that session A can keep its DDL uncommitted.
+    ToggleDDLMode(/* use_legacy = */ false);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_ddl_name_locks) = NameLocks();
+    XClusterDDLReplicationTest::SetUp();
+  }
+
+  void TearDown() override {
+    // Close the sessions while the clusters are up: a backend drops its temp tables at exit.
+    conn_a_.reset();
+    conn_b_.reset();
+    XClusterDDLReplicationTest::TearDown();
+  }
+
+ protected:
+  // How long a DDL may run before it counts as waiting for the other session. A DDL that does not
+  // wait has to finish within this time, also in slow builds.
+  static inline const auto kBlockedDdlWait = 10s * kTimeMultiplier;
+
+  struct InterleavedResult {
+    // Whether session B was still running when session A committed.
+    bool b_waited = false;
+    Status a_status;
+    Status b_status;
+  };
+
+  static bool NameLocks() { return GetParam() == NameResolutionMode::kConcurrentDdlWithNameLocks; }
+
+  // Sets up replication, runs the statements on the source, waits for the target to catch up and
+  // connects sessions A and B.
+  Status SetUpWith(const std::vector<std::string>& setup_stmts) {
+    RETURN_NOT_OK(SetUpClustersAndReplication());
+    for (const auto& stmt : setup_stmts) {
+      RETURN_NOT_OK(producer_conn_->Execute(stmt));
+    }
+    RETURN_NOT_OK(WaitForSafeTimeToAdvanceToNow());
+    return ConnectSessions(namespace_name);
+  }
+
+  // Connects sessions A and B to the source.
+  Status ConnectSessions(const std::string& db) {
+    conn_a_ = VERIFY_RESULT(producer_cluster_.ConnectToDB(db));
+    conn_b_ = VERIFY_RESULT(producer_cluster_.ConnectToDB(db));
+    return Status::OK();
+  }
+
+  // Session A runs a_stmts in an open transaction, session B then runs b_ddl, and finally session A
+  // commits.
+  InterleavedResult RunInterleavedRaw(
+      const std::vector<std::string>& a_stmts, const std::string& b_ddl) {
+    InterleavedResult result;
+    result.a_status = conn_a_->Execute("BEGIN");
+    for (const auto& stmt : a_stmts) {
+      if (result.a_status.ok()) {
+        result.a_status = conn_a_->Execute(stmt);
+      }
+    }
+    if (!result.a_status.ok()) {
+      return result;
+    }
+    auto b_future = std::async(std::launch::async, [&] { return conn_b_->Execute(b_ddl); });
+    result.b_waited = b_future.wait_for(kBlockedDdlWait) == std::future_status::timeout;
+    // No statuses here: an error quotes its statement, which the replay failure log sinks match.
+    LOG(INFO) << "Session B " << (result.b_waited ? "waited for" : "did not wait for")
+              << " session A";
+    result.a_status = conn_a_->Execute("COMMIT");
+    result.b_status = b_future.get();
+    return result;
+  }
+
+  // Runs the two sessions interleaved. Expects session A to succeed, session B to wait for A if
+  // and only if b_waits, and B to succeed, or to fail with b_error if that is not empty.
+  Status RunInterleaved(
+      const std::vector<std::string>& a_stmts, const std::string& b_ddl, bool b_waits,
+      const std::string& b_error = "") {
+    auto result = RunInterleavedRaw(a_stmts, b_ddl);
+    RETURN_NOT_OK_PREPEND(result.a_status, "Session A failed");
+    if (b_error.empty()) {
+      RETURN_NOT_OK_PREPEND(result.b_status, "Session B failed");
+    } else {
+      SCHECK(!result.b_status.ok(), IllegalState, "Expected session B to fail");
+      SCHECK_STR_CONTAINS(result.b_status.ToString(), b_error);
+    }
+    SCHECK_EQ(result.b_waited, b_waits, IllegalState, "Unexpected wait behavior of session B");
+    return Status::OK();
+  }
+
+  // The message the target logs when it fails to replay the given DDL.
+  static std::string ReplayFailure(const std::string& ddl) {
+    return Format("Execute of '$0' failed", ddl);
+  }
+
+  // Without name locks, waits for the target to fail to replay a DDL, which stops DDL replication,
+  // and returns false: there is nothing left for the caller to check. With name locks, waits for
+  // the target to catch up, expects no such failure and returns true.
+  Result<bool> ReplaysWithNameLocksOnly(StringWaiterLogSink& replay_error_log) {
+    if (!NameLocks()) {
+      RETURN_NOT_OK(replay_error_log.WaitFor(kTimeout));
+      return false;
+    }
+    RETURN_NOT_OK(WaitForSafeTimeToAdvanceToNow());
+    SCHECK(!replay_error_log.IsEventOccurred(), IllegalState, "Unexpected replay failure");
+    return true;
+  }
+
+  Result<std::string> Fetch(Cluster& cluster, const std::string& query) {
+    auto conn = VERIFY_RESULT(cluster.ConnectToDB(namespace_name));
+    return conn.FetchRow<std::string>(query);
+  }
+
+  // What the query returns on the source and on the target.
+  Result<std::pair<std::string, std::string>> FetchBoth(const std::string& query) {
+    auto source = VERIFY_RESULT(Fetch(producer_cluster_, query));
+    auto target = VERIFY_RESULT(Fetch(consumer_cluster_, query));
+    LOG(INFO) << query << ": source " << source << ", target " << target;
+    return std::pair(std::move(source), std::move(target));
+  }
+
+  // Expects the query to return the given values on the source and on the target.
+  Status VerifyOnBoth(
+      const std::string& query, const std::string& source, const std::string& target) {
+    const auto [source_value, target_value] = VERIFY_RESULT(FetchBoth(query));
+    SCHECK_EQ(source_value, source, IllegalState, "On the source: " + query);
+    SCHECK_EQ(target_value, target, IllegalState, "On the target: " + query);
+    return Status::OK();
+  }
+
+  Status VerifyOnBoth(const std::string& query, const std::string& expected) {
+    return VerifyOnBoth(query, expected, expected);
+  }
+
+  static std::string CountQuery(const std::string& from_and_where) {
+    return "SELECT COUNT(*)::text FROM " + from_and_where;
+  }
+
+  Status VerifyCountOnBoth(const std::string& from_and_where, int64_t count) {
+    return VerifyOnBoth(CountQuery(from_and_where), std::to_string(count));
+  }
+
+  // Selects "<schema>.<type>" of the given column, or "" if the table does not exist.
+  static std::string ColumnTypeQuery(const std::string& table, const std::string& column) {
+    return Format(
+        "SELECT COALESCE((SELECT n.nspname || '.' || ty.typname FROM pg_attribute a "
+        "JOIN pg_type ty ON ty.oid = a.atttypid "
+        "JOIN pg_namespace n ON n.oid = ty.typnamespace "
+        "WHERE a.attrelid = pg_catalog.to_regclass('$0') AND a.attname = '$1'), '')",
+        table, column);
+  }
+
+  // Session A creates table t2 with a column of a user-defined type in an open transaction, while
+  // session B renames or moves that type. Without name locks the target cannot replay CREATE
+  // TABLE. With them session B waits and the column ends up with type type_after on both sides.
+  void TestTypeChangeDuringCreateTable(
+      const std::vector<std::string>& setup_stmts, const std::string& a_ddl,
+      const std::string& b_ddl, const std::string& type_after) {
+    ASSERT_OK(SetUpWith(setup_stmts));
+    StringWaiterLogSink replay_error_log(ReplayFailure(a_ddl));
+    ASSERT_OK(RunInterleaved({a_ddl}, b_ddl, NameLocks()));
+    if (!ASSERT_RESULT(ReplaysWithNameLocksOnly(replay_error_log))) {
+      return;
+    }
+    ASSERT_OK(VerifyOnBoth(ColumnTypeQuery("public.t2", "c"), type_after));
+  }
+
+  // Session A renames index idx while session B runs add_constraint, which uses idx. B looks the
+  // index up by name, so with name locks it waits for A and then fails as the target would. Without
+  // them B finds the index by its old name. If B waits for A anyway, it commits after A, and the
+  // target cannot replay it. Else the target replays B first, and the rename then renames the
+  // constraint too, unlike on the source.
+  void TestAddConstraintUsingIndexDuringRename(const std::string& add_constraint, bool b_waits) {
+    ASSERT_OK(SetUpWith({"CREATE TABLE t (a int)", "CREATE UNIQUE INDEX idx ON t (a)"}));
+    StringWaiterLogSink replay_error_log(ReplayFailure(add_constraint));
+    ASSERT_OK(RunInterleaved(
+        {"ALTER INDEX idx RENAME TO idx2"}, add_constraint, b_waits,
+        /* b_error = */ NameLocks() ? "index \"idx\" does not exist" : ""));
+    if (!NameLocks()) {
+      if (b_waits) {
+        ASSERT_OK(replay_error_log.WaitFor(kTimeout));
+      }
+      return;
+    }
+    ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+    ASSERT_OK(VerifyCountOnBoth("pg_class WHERE relname = 'idx2'", 1));
+  }
+
+  // Sessions A and B on the source.
+  std::optional<pgwrapper::PGConn> conn_a_;
+  std::optional<pgwrapper::PGConn> conn_b_;
+};
+
+INSTANTIATE_TEST_CASE_P(
+    ConcDDLOn, XClusterDDLReplicationConcurrentNameResolutionTest,
+    ::testing::Values(NameResolutionMode::kConcurrentDdl));
+INSTANTIATE_TEST_CASE_P(
+    ConcDDLOn_NameLocks, XClusterDDLReplicationConcurrentNameResolutionTest,
+    ::testing::Values(NameResolutionMode::kConcurrentDdlWithNameLocks));
+
+// #37843 (DB-26382), main repro: B renames a type that A's uncommitted CREATE TABLE already looked
+// up by name. If B commits first, the target replays the rename before A's CREATE TABLE, and the
+// old name no longer exists.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, RenameTypeDuringCreateTable) {
+  ASSERT_NO_FATALS(TestTypeChangeDuringCreateTable(
+      {"CREATE TYPE ty AS ENUM ('a', 'b')"}, "CREATE TABLE t2 (k int PRIMARY KEY, c ty)",
+      "ALTER TYPE ty RENAME TO ty2", "public.ty2"));
+}
+
+// #37843 (DB-26382): as above, but B moves the type to another schema.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, SetSchemaTypeDuringCreateTable) {
+  ASSERT_NO_FATALS(TestTypeChangeDuringCreateTable(
+      {"CREATE SCHEMA other", "CREATE TYPE ty AS ENUM ('a', 'b')"},
+      "CREATE TABLE t2 (k int PRIMARY KEY, c ty)", "ALTER TYPE ty SET SCHEMA other", "other.ty"));
+}
+
+// #37843 (DB-26382): as above, but for a domain.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, RenameDomainDuringCreateTable) {
+  ASSERT_NO_FATALS(TestTypeChangeDuringCreateTable(
+      {"CREATE DOMAIN dm AS int"}, "CREATE TABLE t2 (k int PRIMARY KEY, c dm)",
+      "ALTER DOMAIN dm RENAME TO dm2", "public.dm2"));
+}
+
+// The reverse order of RenameTypeDuringCreateTable: the rename is the uncommitted DDL. Without name
+// locks CREATE TABLE does not see the rename and commits first, which replays fine. With name
+// locks CREATE TABLE waits for the rename, so it has to fail on the source as it would on the
+// target.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateTableDuringRenameType) {
+  ASSERT_OK(SetUpWith({"CREATE TYPE ty AS ENUM ('a', 'b')"}));
+  ASSERT_OK(RunInterleaved(
+      {"ALTER TYPE ty RENAME TO ty2"}, "CREATE TABLE t2 (k int PRIMARY KEY, c ty)", NameLocks(),
+      /* b_error = */ NameLocks() ? "type \"ty\" does not exist" : ""));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyOnBoth(ColumnTypeQuery("public.t2", "c"), NameLocks() ? "" : "public.ty2"));
+}
+
+// #37843 (DB-26382), function variant: B renames a function that A's uncommitted CREATE VIEW calls.
+// The rename locks the function and CREATE VIEW's dependency lock is on the same function, so B
+// waits for A even without name locks.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, RenameFunctionDuringCreateView) {
+  ASSERT_OK(SetUpWith({"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'"}));
+  const auto create_view = "CREATE VIEW v AS SELECT f() AS x";
+  StringWaiterLogSink replay_error_log(ReplayFailure(create_view));
+  ASSERT_OK(RunInterleaved(
+      {create_view}, "ALTER FUNCTION f() RENAME TO g", /* b_waits = */ true));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_FALSE(replay_error_log.IsEventOccurred());
+  ASSERT_OK(VerifyCountOnBoth("pg_class WHERE relname = 'v'", 1));
+  ASSERT_OK(VerifyCountOnBoth("pg_proc WHERE proname = 'g'", 1));
+}
+
+// #37843 (DB-26382), function variant in the reverse order: the rename is the uncommitted DDL.
+// CREATE VIEW resolves the old name and then waits for the rename. Without name locks it waits
+// only on the function itself, goes on with the name it resolved before, and commits after the
+// rename: the target cannot replay it. With name locks it waits before resolving the name, so it
+// fails on the source as it would on the target.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateViewDuringRenameFunction) {
+  ASSERT_OK(SetUpWith({"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'"}));
+  const auto create_view = "CREATE VIEW v AS SELECT f() AS x";
+  StringWaiterLogSink replay_error_log(ReplayFailure(create_view));
+  ASSERT_OK(RunInterleaved(
+      {"ALTER FUNCTION f() RENAME TO g"}, create_view, /* b_waits = */ true,
+      /* b_error = */ NameLocks() ? "function f() does not exist" : ""));
+  if (!ASSERT_RESULT(ReplaysWithNameLocksOnly(replay_error_log))) {
+    return;
+  }
+  ASSERT_OK(VerifyCountOnBoth("pg_class WHERE relname = 'v'", 0));
+  ASSERT_OK(VerifyCountOnBoth("pg_proc WHERE proname = 'g'", 1));
+}
+
+// #37843 (DB-26382), enum label variant: B renames an enum label that A's uncommitted CREATE TABLE
+// uses in a column default. If B commits first, the target replays A with a label that no longer
+// exists.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, RenameEnumValueDuringCreateTable) {
+  ASSERT_OK(SetUpWith({"CREATE TYPE ty AS ENUM ('a', 'b')"}));
+  const auto create_table = "CREATE TABLE t2 (k int PRIMARY KEY, c ty DEFAULT 'a')";
+  StringWaiterLogSink replay_error_log(ReplayFailure(create_table));
+  ASSERT_OK(RunInterleaved({create_table}, "ALTER TYPE ty RENAME VALUE 'a' TO 'z'", NameLocks()));
+  if (!ASSERT_RESULT(ReplaysWithNameLocksOnly(replay_error_log))) {
+    return;
+  }
+  ASSERT_OK(VerifyOnBoth(
+      "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 't2'::regclass",
+      "'z'::ty"));
+}
+
+// B creates a domain that shadows the one A's uncommitted CREATE TABLE found through search_path.
+// If B commits first, the target replays B before A, so A's "dm" resolves to B's domain: the column
+// type silently differs between source and target.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, ShadowDomainDuringCreateTable) {
+  ASSERT_OK(SetUpWith({"CREATE SCHEMA app", "CREATE SCHEMA lib", "CREATE DOMAIN lib.dm AS int"}));
+  ASSERT_OK(conn_a_->Execute("SET search_path = app, lib"));
+  ASSERT_OK(RunInterleaved({"CREATE TABLE t (c dm)"}, "CREATE DOMAIN app.dm AS text", NameLocks()));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyOnBoth(
+      ColumnTypeQuery("app.t", "c"), "lib.dm", NameLocks() ? "lib.dm" : "app.dm"));
+  if (NameLocks()) {
+    // B's domain made it to the target too.
+    const auto app_dm = CountQuery("pg_type WHERE oid = pg_catalog.to_regtype('app.dm')");
+    ASSERT_EQ(ASSERT_RESULT(Fetch(consumer_cluster_, app_dm)), "1");
+  }
+}
+
+// The reverse order of ShadowDomainDuringCreateTable: A's uncommitted CREATE DOMAIN shadows the
+// domain that B's CREATE TABLE finds through search_path. Without name locks B does not see A's
+// domain and commits first, which replays fine. With name locks B waits for A, so B has to resolve
+// the name again after the wait and pick A's domain, as the target will.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateTableDuringShadowDomain) {
+  ASSERT_OK(SetUpWith({"CREATE SCHEMA app", "CREATE SCHEMA lib", "CREATE DOMAIN lib.dm AS int"}));
+  ASSERT_OK(conn_b_->Execute("SET search_path = app, lib"));
+  // Make B look the name up once before it has to wait, so that its caches hold the old answer.
+  ASSERT_OK(conn_b_->Execute("CREATE TABLE warmup (c dm)"));
+  ASSERT_OK(RunInterleaved({"CREATE DOMAIN app.dm AS text"}, "CREATE TABLE t (c dm)", NameLocks()));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyOnBoth(ColumnTypeQuery("app.t", "c"), NameLocks() ? "app.dm" : "lib.dm"));
+}
+
+// B drops a type that A's uncommitted CREATE FUNCTION uses in its body. A function body creates no
+// dependency, so only the name connects the two DDLs. If B commits first, the target replays the
+// drop before CREATE FUNCTION, whose body then fails validation.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, DropTypeDuringCreateFunction) {
+  ASSERT_OK(SetUpWith({"CREATE TYPE mood AS ENUM ('happy', 'sad')"}));
+  StringWaiterLogSink replay_error_log("type \"mood\" does not exist");
+  ASSERT_OK(RunInterleaved(
+      {"CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS "
+       "$$ DECLARE v mood; BEGIN v := 'sad'; END $$"},
+      "DROP TYPE mood", NameLocks()));
+  if (!ASSERT_RESULT(ReplaysWithNameLocksOnly(replay_error_log))) {
+    return;
+  }
+  ASSERT_OK(VerifyCountOnBoth("pg_proc WHERE proname = 'f'", 1));
+  ASSERT_OK(VerifyCountOnBoth("pg_type WHERE typname = 'mood'", 0));
+}
+
+// As above, with a table that the body names in t.c%TYPE, which PL/pgSQL looks up by itself.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, DropTableDuringCreateFunction) {
+  ASSERT_OK(SetUpWith({"CREATE TABLE t (c int)"}));
+  const auto create_function =
+      "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS "
+      "$$ DECLARE v t.c%TYPE; BEGIN v := 1; END $$";
+  StringWaiterLogSink replay_error_log(ReplayFailure(create_function));
+  ASSERT_OK(RunInterleaved({create_function}, "DROP TABLE t", NameLocks()));
+  if (!ASSERT_RESULT(ReplaysWithNameLocksOnly(replay_error_log))) {
+    return;
+  }
+  ASSERT_OK(VerifyCountOnBoth("pg_proc WHERE proname = 'f'", 1));
+  ASSERT_OK(VerifyCountOnBoth("pg_class WHERE relname = 't'", 0));
+}
+
+// B drops a type that A's uncommitted CREATE TABLE uses for a column. The dependency lock makes B
+// wait for A in every mode. After the wait B has to see A's new dependency and fail; otherwise the
+// table would be left with a column of a dropped type.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, DropTypeDuringCreateTable) {
+  ASSERT_OK(SetUpWith({"CREATE TYPE ty AS ENUM ('a', 'b')"}));
+  ASSERT_OK(RunInterleaved(
+      {"CREATE TABLE t2 (k int PRIMARY KEY, c ty)"}, "DROP TYPE ty", /* b_waits = */ true,
+      /* b_error = */ "other objects depend on it"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyOnBoth(ColumnTypeQuery("public.t2", "c"), "public.ty"));
+}
+
+// A's uncommitted ALTER TABLE ... RENAME takes away the name that B's CREATE VIEW reads from. B
+// waits for A's lock on the table in every mode, and then has to notice that the name is gone.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateViewDuringRenameTable) {
+  ASSERT_OK(SetUpWith({"CREATE TABLE t (k int PRIMARY KEY)"}));
+  const auto create_view = "CREATE VIEW v AS SELECT * FROM t";
+  StringWaiterLogSink replay_error_log(ReplayFailure(create_view));
+  ASSERT_OK(RunInterleaved(
+      {"ALTER TABLE t RENAME TO t9"}, create_view, /* b_waits = */ true,
+      /* b_error = */ "relation \"t\" does not exist"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_FALSE(replay_error_log.IsEventOccurred());
+  ASSERT_OK(VerifyCountOnBoth("pg_class WHERE relname = 'v'", 0));
+  ASSERT_OK(VerifyCountOnBoth("pg_class WHERE relname = 't9'", 1));
+}
+
+// Name locks must not make DDLs wait that only read the same name: two CREATE TABLEs that use the
+// same type, function and enum label run concurrently in every mode.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, ReadersDoNotWait) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE TYPE ty AS ENUM ('a', 'b')",
+       "CREATE FUNCTION f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'"}));
+  ASSERT_OK(RunInterleaved(
+      {"CREATE TABLE a1 (k int PRIMARY KEY, c ty DEFAULT 'a', CHECK (f(k) > 0))"},
+      "CREATE TABLE b1 (k int PRIMARY KEY, c ty DEFAULT 'a', CHECK (f(k) > 0))",
+      /* b_waits = */ false));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  for (const auto* table : {"public.a1", "public.b1"}) {
+    ASSERT_OK(VerifyOnBoth(ColumnTypeQuery(table, "c"), "public.ty"));
+  }
+}
+
+// B drops a sequence that a column default in A's uncommitted CREATE TABLE reads. A finds it by
+// name only, and under object locking recording the dependency locks no relation. So without name
+// locks B neither waits nor sees the dependency, and the target cannot replay A. With name locks B
+// waits, and then sees the dependency and fails.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, DropSequenceDuringCreateTable) {
+  ASSERT_OK(SetUpWith({"CREATE SEQUENCE seq"}));
+  const auto create_table = "CREATE TABLE t2 (k int PRIMARY KEY, c int DEFAULT nextval('seq'))";
+  StringWaiterLogSink replay_error_log(ReplayFailure(create_table));
+  ASSERT_OK(RunInterleaved(
+      {create_table}, "DROP SEQUENCE seq", NameLocks(),
+      /* b_error = */ NameLocks() ? "other objects depend on it" : ""));
+  if (!ASSERT_RESULT(ReplaysWithNameLocksOnly(replay_error_log))) {
+    return;
+  }
+  ASSERT_OK(VerifyCountOnBoth("pg_class WHERE relname IN ('t2', 'seq')", 2));
+}
+
+// #37859 (DB-26389), CREATE TABLE AS variant: B creates a table that shadows the one A's
+// uncommitted CREATE TABLE AS reads through search_path. The query of CREATE TABLE AS is analyzed
+// before the DDL itself starts, so this checks that its names are locked all the same.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, ShadowTableDuringCreateTableAs) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE SCHEMA s", "CREATE SCHEMA x", "CREATE TABLE s.t (k int PRIMARY KEY)"}));
+  ASSERT_OK(RunInterleaved(
+      {"SET LOCAL search_path = x, s", "CREATE TABLE s.c AS SELECT * FROM t"},
+      "CREATE TABLE x.t (k int PRIMARY KEY, extra text)", NameLocks()));
+  if (!NameLocks()) {
+    // The target replays the query against x.t, which has another column.
+    return;
+  }
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyCountOnBoth("pg_attribute WHERE attrelid = 's.c'::regclass AND attnum > 0", 1));
+}
+
+// #37842 (DB-26380), main repro: A's uncommitted CREATE INDEX calls f(k), which resolves to
+// f(numeric). B creates f(int), a better match. If B commits first, the target replays A's text
+// with B's overload: the index expression silently differs, while the index rows come from the
+// source.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, AddOverloadDuringCreateIndex) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE TABLE t (k int PRIMARY KEY, v int)",
+       "INSERT INTO t SELECT g, g FROM generate_series(1, 20) g",
+       "CREATE FUNCTION f(numeric) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'"}));
+  ASSERT_OK(RunInterleaved(
+      {"CREATE INDEX i ON t ((f(k)))"},
+      "CREATE FUNCTION f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 2'", NameLocks()));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  const auto [source_def, target_def] =
+      ASSERT_RESULT(FetchBoth("SELECT pg_get_indexdef('i'::regclass)"));
+  ASSERT_STR_CONTAINS(source_def, "f((k)::numeric)");
+  if (!NameLocks()) {
+    ASSERT_STR_CONTAINS(target_def, "f(k)");
+    return;
+  }
+  ASSERT_EQ(target_def, source_def);
+}
+
+// The reverse order of AddOverloadDuringCreateIndex: the better overload is the uncommitted DDL.
+// Without name locks CREATE INDEX does not see it and commits first, which replays fine. With name
+// locks CREATE INDEX waits for it, so it has to pick the new overload, as the target will.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateIndexDuringAddOverload) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE TABLE t (k int PRIMARY KEY, v int)",
+       "INSERT INTO t SELECT g, g FROM generate_series(1, 20) g",
+       "CREATE FUNCTION f(numeric) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'"}));
+  // Make B resolve the name once before it has to wait, so that its caches hold the old answer.
+  ASSERT_OK(conn_b_->Execute("CREATE VIEW warmup AS SELECT f(k) FROM t"));
+  ASSERT_OK(RunInterleaved(
+      {"CREATE FUNCTION f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 2'"},
+      "CREATE INDEX NONCONCURRENTLY i ON t ((f(k)))", NameLocks()));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  const auto [source_def, target_def] =
+      ASSERT_RESULT(FetchBoth("SELECT pg_get_indexdef('i'::regclass)"));
+  ASSERT_STR_CONTAINS(source_def, NameLocks() ? "f(k)" : "f((k)::numeric)");
+  ASSERT_EQ(target_def, source_def);
+}
+
+// #37859 (DB-26389), main repro: after ShadowDomainDuringCreateTable's race the target column is
+// bound to B's domain. A later DROP DOMAIN ... CASCADE of B's domain, which nothing uses on the
+// source, then drops the column on the target only, and its data with it.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, DropShadowDomainCascade) {
+  ASSERT_OK(SetUpWith({"CREATE SCHEMA s", "CREATE SCHEMA x", "CREATE DOMAIN s.dm AS int"}));
+  ASSERT_OK(RunInterleaved(
+      {"SET LOCAL search_path = x, s", "CREATE TABLE s.t2 (k int PRIMARY KEY, c dm, v int)"},
+      "CREATE DOMAIN x.dm AS int", NameLocks()));
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO s.t2 VALUES (1, 10, 100), (2, 20, 200)"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  ASSERT_OK(producer_conn_->Execute("DROP DOMAIN x.dm CASCADE"));
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO s.t2 VALUES (3, 30, 300)"));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  ASSERT_OK(VerifyOnBoth(
+      CountQuery(
+          "pg_attribute WHERE attrelid = 's.t2'::regclass AND attname = 'c' AND NOT attisdropped"),
+      "1", NameLocks() ? "1" : "0"));
+  if (NameLocks()) {
+    ASSERT_OK(VerifyOnBoth("SELECT SUM(c)::text FROM s.t2", "60"));
+  }
+}
+
+// #37859 (DB-26389), view variant: B creates a table that shadows the one A's uncommitted CREATE
+// VIEW found through search_path. If B commits first, the view on the target reads B's table.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, ShadowTableDuringCreateView) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE SCHEMA s", "CREATE SCHEMA x", "CREATE TABLE s.t (k int PRIMARY KEY)"}));
+  ASSERT_OK(RunInterleaved(
+      {"SET LOCAL search_path = x, s", "CREATE VIEW s.v AS SELECT * FROM t"},
+      "CREATE TABLE x.t (k int PRIMARY KEY)", NameLocks()));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  // The schema of the table that view s.v reads.
+  ASSERT_OK(VerifyOnBoth(
+      "SELECT n.nspname FROM pg_rewrite r "
+      "JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid "
+      "JOIN pg_class c ON d.refclassid = 'pg_class'::regclass AND c.oid = d.refobjid "
+      "JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "WHERE r.ev_class = 's.v'::regclass AND c.relname = 't' LIMIT 1",
+      "s", NameLocks() ? "s" : "x"));
+}
+
+// #39374 (DB-27055): A's uncommitted ALTER INDEX ... RENAME also renames the constraint that the
+// index backs. B's DROP CONSTRAINT finds the constraint by its old name, waits for A's lock on the
+// index and then drops the renamed constraint. The target replays the rename first, so the drop
+// fails there. With name locks B waits before it looks the name up, and fails on the source too.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, DropConstraintDuringRenameIndex) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE TABLE t (k int PRIMARY KEY, v int)",
+       "ALTER TABLE t ADD CONSTRAINT t_v_uc UNIQUE (v)"}));
+  const auto drop_constraint = "ALTER TABLE t DROP CONSTRAINT t_v_uc";
+  StringWaiterLogSink replay_error_log(ReplayFailure(drop_constraint));
+  ASSERT_OK(RunInterleaved(
+      {"ALTER INDEX t_v_uc RENAME TO t_v_uc2"}, drop_constraint, /* b_waits = */ true,
+      /* b_error = */ NameLocks() ? "constraint \"t_v_uc\"" : ""));
+  if (!ASSERT_RESULT(ReplaysWithNameLocksOnly(replay_error_log))) {
+    return;
+  }
+  ASSERT_OK(VerifyCountOnBoth("pg_constraint WHERE conname = 't_v_uc2'", 1));
+}
+
+// B creates the schema that is first in A's search_path, after A's uncommitted CREATE TABLE found
+// no such schema and used the next one. If B commits first, the target replays CREATE SCHEMA first
+// and then tries to create A's table in the new schema. With name locks A holds the schema name,
+// so B waits. A resolves a name before, so that its search path is cached when the DDL starts:
+// the DDL must lock the schema names of the path anyway.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateSchemaOfSearchPathDuringCreate) {
+  ASSERT_OK(SetUpWith({}));
+  ASSERT_OK(conn_a_->Execute("SET search_path = s, public"));
+  ASSERT_RESULT(conn_a_->FetchRow<int64_t>("SELECT count(*) FROM pg_class"));
+  const auto create_table = "CREATE TABLE t (k int PRIMARY KEY)";
+  StringWaiterLogSink replay_error_log(ReplayFailure(create_table));
+  ASSERT_OK(RunInterleaved({create_table}, "CREATE SCHEMA s", NameLocks()));
+  if (!ASSERT_RESULT(ReplaysWithNameLocksOnly(replay_error_log))) {
+    return;
+  }
+  ASSERT_OK(VerifyOnBoth(
+      "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "WHERE c.relname = 't'", "public"));
+}
+
+// The reverse order: A's uncommitted CREATE SCHEMA creates the schema that is first in B's
+// search_path, which B has cached. B waits for A on the schema name, and must then compute its
+// search path again and create t in s, as the target will.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateDuringCreateSchemaOfSearchPath) {
+  if (!NameLocks()) {
+    GTEST_SKIP() << "Needs name locks";
+  }
+  ASSERT_OK(SetUpWith({}));
+  ASSERT_OK(conn_b_->Execute("SET search_path = s, public"));
+  ASSERT_RESULT(conn_b_->FetchRow<int64_t>("SELECT count(*) FROM pg_class"));
+  ASSERT_OK(RunInterleaved(
+      {"CREATE SCHEMA s"}, "CREATE TABLE t (k int PRIMARY KEY)", /* b_waits = */ true));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyOnBoth(
+      "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "WHERE c.relname = 't'", "s"));
+}
+
+// B renames the schema of a type that A's uncommitted CREATE TABLE names. If B commits first, the
+// target replays the rename first, and the schema in A's statement no longer exists. With name
+// locks A holds the schema name, so B waits. A creates nothing in s: RenameSchema waits for a DDL
+// that does, even without name locks.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, RenameSchemaDuringCreateTable) {
+  ASSERT_OK(SetUpWith({"CREATE SCHEMA s", "CREATE DOMAIN s.dm AS int"}));
+  const auto create_table = "CREATE TABLE t (k int PRIMARY KEY, c s.dm)";
+  StringWaiterLogSink replay_error_log(ReplayFailure(create_table));
+  ASSERT_OK(RunInterleaved({create_table}, "ALTER SCHEMA s RENAME TO s2", NameLocks()));
+  if (!ASSERT_RESULT(ReplaysWithNameLocksOnly(replay_error_log))) {
+    return;
+  }
+  ASSERT_OK(VerifyOnBoth(ColumnTypeQuery("public.t", "c"), "s2.dm"));
+}
+
+// Both sessions create the same schema if it does not exist. With name locks B waits for A and
+// then skips the creation, instead of failing.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateSameSchemaIfNotExists) {
+  if (!NameLocks()) {
+    GTEST_SKIP() << "Needs name locks";
+  }
+  ASSERT_OK(SetUpWith({}));
+  const auto create_schema = "CREATE SCHEMA IF NOT EXISTS s";
+  ASSERT_OK(RunInterleaved({create_schema}, create_schema, /* b_waits = */ true));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyCountOnBoth("pg_namespace WHERE nspname = 's'", 1));
+}
+
+// Both sessions run the same statement with a different schema first in search_path: each creates
+// table t in its own schema from a shared template. The schema is part of a locked name, so
+// neither waits for the other.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, SameNameInOtherSchema) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE SCHEMA s1", "CREATE SCHEMA s2", "CREATE TABLE tmpl (k int PRIMARY KEY, v text)"}));
+  ASSERT_OK(conn_b_->Execute("SET search_path = s2, public"));
+  const auto create_table = "CREATE TABLE t (LIKE tmpl INCLUDING ALL)";
+  ASSERT_OK(RunInterleaved(
+      {"SET LOCAL search_path = s1, public", create_table}, create_table, /* b_waits = */ false));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyCountOnBoth(
+      "pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "WHERE c.relname = 't' AND n.nspname IN ('s1', 's2')", 2));
+}
+
+// B moves a type into a schema that comes earlier in A's search_path than the schema where A's
+// uncommitted CREATE TABLE found a type of that name. If B commits first, the target replays the
+// move first, and A's column gets B's type there. With name locks A holds the name in every
+// schema of its search_path, so B waits.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, MoveTypeIntoEarlierPathSchema) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE SCHEMA a", "CREATE SCHEMA b", "CREATE SCHEMA c",
+       "CREATE TYPE b.ty AS (x int)", "CREATE TYPE c.ty AS (y text)"}));
+  ASSERT_OK(RunInterleaved(
+      {"SET LOCAL search_path = a, b", "CREATE TABLE public.t2 (k int PRIMARY KEY, c ty)"},
+      "ALTER TYPE c.ty SET SCHEMA a", NameLocks()));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyOnBoth(
+      ColumnTypeQuery("public.t2", "c"), "b.ty", NameLocks() ? "b.ty" : "a.ty"));
+}
+
+// B creates a function in a later schema of A's search_path that matches the call in A's
+// uncommitted CREATE TABLE better than the function A found. If B commits first, the target
+// resolves A's call to B's function. With name locks A holds the function name in every schema
+// of its search_path, so B waits.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, BetterOverloadInLaterPathSchema) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE SCHEMA a", "CREATE SCHEMA b",
+       "CREATE FUNCTION a.f(bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT $1'"}));
+  ASSERT_OK(RunInterleaved(
+      {"SET LOCAL search_path = a, b",
+       "CREATE TABLE public.t2 (k int PRIMARY KEY, c bigint DEFAULT f(1))"},
+      "CREATE FUNCTION b.f(int) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT 2::bigint'",
+      NameLocks()));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  // The schema of the function that the default of public.t2.c calls.
+  ASSERT_OK(VerifyOnBoth(
+      "SELECT n.nspname FROM pg_attrdef ad "
+      "JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid "
+      "AND d.refclassid = 'pg_proc'::regclass "
+      "JOIN pg_proc p ON p.oid = d.refobjid "
+      "JOIN pg_namespace n ON n.oid = p.pronamespace "
+      "WHERE ad.adrelid = 'public.t2'::regclass LIMIT 1",
+      "a", NameLocks() ? "a" : "b"));
+}
+
+// B renames a function to the name that A's uncommitted CREATE VIEW calls, which makes it a better
+// match for the call than the function A found. If B commits first, the target resolves the call
+// to B's function. With name locks B locks the new name, so it waits. B's search_path finds a
+// function of the old name in schema a first, so B locks the names in public only once it has
+// found the function there.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, RenameFunctionToBetterMatch) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE SCHEMA a", "CREATE FUNCTION a.f(text) RETURNS int LANGUAGE sql AS 'SELECT 3'",
+       "CREATE FUNCTION g(bigint) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+       "CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'SELECT 2'"}));
+  ASSERT_OK(conn_b_->Execute("SET search_path = a, public"));
+  ASSERT_OK(RunInterleaved(
+      {"CREATE VIEW v AS SELECT g(1) AS x"}, "ALTER FUNCTION f(int) RENAME TO g", NameLocks()));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyOnBoth("SELECT x::text FROM v", "1", NameLocks() ? "1" : "2"));
+}
+
+// As above, for an aggregate, which ALTER AGGREGATE renames with other code than functions.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, RenameAggregateToBetterMatch) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE SCHEMA a", "CREATE AGGREGATE a.agg(text) (SFUNC = textcat, STYPE = text)",
+       "CREATE AGGREGATE agg2(bigint) (SFUNC = int8pl, STYPE = bigint)",
+       "CREATE AGGREGATE agg(int) (SFUNC = int4larger, STYPE = int)"}));
+  ASSERT_OK(conn_b_->Execute("SET search_path = a, public"));
+  ASSERT_OK(RunInterleaved(
+      {"CREATE VIEW v AS SELECT agg2(k) AS x FROM (VALUES (1), (2)) AS r(k)"},
+      "ALTER AGGREGATE agg(int) RENAME TO agg2", NameLocks()));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  // agg2(bigint) sums, agg(int) takes the maximum.
+  ASSERT_OK(VerifyOnBoth("SELECT x::text FROM v", "3", NameLocks() ? "3" : "2"));
+}
+
+// Session B runs DROP TABLE IF EXISTS tmp while session A uses the name tmp. Round 1: A drops and
+// creates a temp table tmp, as functions do, and B drops a tmp it does not have: neither locks the
+// name exclusively. Rounds 2 and 3: B drops its own temp table, which shadows the tables of its
+// search_path, while A creates public.tmp, and then while A comments on it: B locks no name in
+// public. None of B's drops is replicated, and B never waits for A.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, DropTempTableIfExists) {
+  ASSERT_OK(SetUpWith({}));
+  const auto drop_tmp = "DROP TABLE IF EXISTS tmp";
+  const auto create_temp_tmp = "CREATE TEMP TABLE tmp (k int)";
+  ASSERT_OK(RunInterleaved({drop_tmp, create_temp_tmp}, drop_tmp, /* b_waits = */ false));
+  for (const char* a_stmt :
+       {"CREATE TABLE public.tmp (k int)", "COMMENT ON TABLE public.tmp IS 'x'"}) {
+    ASSERT_OK(conn_b_->Execute(create_temp_tmp));
+    ASSERT_OK(RunInterleaved({a_stmt}, drop_tmp, /* b_waits = */ false));
+  }
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyCountOnBoth(
+      "pg_class WHERE relname = 'tmp' AND relnamespace = 'public'::regnamespace", 1));
+}
+
+// Session B runs DROP TABLE p1 with search_path a, public. It first waits for A, which drops a.p1,
+// and then finds public.p1, a partition that C detaches. B waits for C after it has read p1, so it
+// has to see that p1 is no longer a partition: it must not look for the parent.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, DropTableDuringDetachPartition) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE SCHEMA a", "CREATE TABLE a.p1 (k int)",
+       "CREATE TABLE p (k int) PARTITION BY RANGE (k)",
+       "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)"}));
+  auto conn_c = ASSERT_RESULT(producer_cluster_.ConnectToDB(namespace_name));
+  ASSERT_OK(conn_b_->Execute("SET search_path = a, public"));
+  ASSERT_OK(conn_a_->Execute("BEGIN"));
+  ASSERT_OK(conn_a_->Execute("DROP TABLE a.p1"));
+  ASSERT_OK(conn_c.Execute("BEGIN"));
+  ASSERT_OK(conn_c.Execute("ALTER TABLE p DETACH PARTITION p1"));
+  auto b_future = std::async(std::launch::async, [&] { return conn_b_->Execute("DROP TABLE p1"); });
+  const bool b_waited_for_a = b_future.wait_for(kBlockedDdlWait) == std::future_status::timeout;
+  const auto a_status = conn_a_->Execute("COMMIT");
+  const bool b_waited_for_c = b_future.wait_for(kBlockedDdlWait) == std::future_status::timeout;
+  const auto c_status = conn_c.Execute("COMMIT");
+  ASSERT_OK(b_future.get());
+  ASSERT_OK(a_status);
+  ASSERT_OK(c_status);
+  ASSERT_TRUE(b_waited_for_a);
+  ASSERT_TRUE(b_waited_for_c);
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyCountOnBoth("pg_class WHERE relname = 'p1'", 0));
+}
+
+// B creates table t with a serial column while A drops t and with it the sequence t_id_seq. B has
+// to wait for A before it names its sequence: else it picks t_id_seq1, and the target, which
+// replays A first, picks t_id_seq and cannot replay B.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateSerialTableDuringDropTable) {
+  ASSERT_OK(SetUpWith({"CREATE TABLE t (id serial)"}));
+  ASSERT_OK(RunInterleaved(
+      {"DROP TABLE t"}, "CREATE TABLE t (id serial)", NameLocks(),
+      /* b_error = */ NameLocks() ? "" : "already exists"));
+  if (!NameLocks()) {
+    return;
+  }
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyOnBoth("SELECT pg_get_serial_sequence('t', 'id')", "public.t_id_seq"));
+}
+
+// A constraint of another name renames the index, so B waits for A on the index itself too.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, AddConstraintUsingIndexDuringRename) {
+  ASSERT_NO_FATALS(TestAddConstraintUsingIndexDuringRename(
+      "ALTER TABLE t ADD CONSTRAINT c UNIQUE USING INDEX idx", /* b_waits = */ true));
+}
+
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest,
+       AddUnnamedConstraintUsingIndexDuringRename) {
+  ASSERT_NO_FATALS(TestAddConstraintUsingIndexDuringRename(
+      "ALTER TABLE t ADD UNIQUE USING INDEX idx", NameLocks()));
+}
+
+// A renames table foo to bar, and with it its array type _foo to _bar, while B creates a type named
+// _foo: a row type, or one of each kind that CREATE TYPE and CREATE DOMAIN make. B moves an array
+// type with the name out of the way, so it has to look the name up again after it waited for A: it
+// must not rename _bar. Each case runs in a schema of its own.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateTypeDuringRenameOfArrayOwner) {
+  ASSERT_OK(SetUpWith({}));
+  const std::vector<std::string> b_ddls = {
+      "CREATE TABLE $0._foo (y int)",
+      "CREATE TYPE $0._foo AS (y int)",
+      "CREATE TYPE $0._foo",
+      "CREATE TYPE $0._foo AS ENUM ('a')",
+      "CREATE DOMAIN $0._foo AS int",
+      "CREATE TYPE $0._foo AS RANGE (subtype = int4)",
+      "CREATE TYPE $0.r AS RANGE (subtype = int4, multirange_type_name = $0._foo)"};
+  for (size_t i = 0; i < b_ddls.size(); ++i) {
+    const auto schema = Format("s$0", i);
+    ASSERT_OK(producer_conn_->ExecuteFormat("CREATE SCHEMA $0", schema));
+    ASSERT_OK(producer_conn_->ExecuteFormat("CREATE TABLE $0.foo (x int)", schema));
+    auto result = RunInterleavedRaw(
+        {Format("ALTER TABLE $0.foo RENAME TO bar", schema)}, Format(b_ddls[i], schema));
+    ASSERT_OK(result.a_status);
+    LOG(INFO) << "Session B: " << result.b_status;
+    if (NameLocks()) {
+      ASSERT_TRUE(result.b_waited);
+      ASSERT_OK(result.b_status);
+    }
+    ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  }
+  ASSERT_OK(VerifyCountOnBoth("pg_type WHERE typname = '_bar'", std::ssize(b_ddls)));
+}
+
+// A creates table t while B runs CREATE TABLE IF NOT EXISTS t. B waits for A on the name and then
+// has to find t and skip, instead of failing with "already exists".
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateTableIfNotExistsDuringCreate) {
+  if (!NameLocks()) {
+    GTEST_SKIP() << "Needs name locks";
+  }
+  ASSERT_OK(SetUpWith({}));
+  ASSERT_OK(RunInterleaved(
+      {"CREATE TABLE t (k int)"}, "CREATE TABLE IF NOT EXISTS t (k serial)", /* b_waits = */ true));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyCountOnBoth("pg_class WHERE relnamespace = 'public'::regnamespace", 1));
+}
+
+// A's uncommitted ALTER TABLE finds table t in the first schema of its search_path. B creates a
+// table of that name in a later schema, which cannot change what t resolves to for A, so B does
+// not wait.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateSameNameLaterInPath) {
+  ASSERT_OK(SetUpWith({"CREATE SCHEMA s", "CREATE TABLE s.t (k int PRIMARY KEY)"}));
+  ASSERT_OK(RunInterleaved(
+      {"SET LOCAL search_path = s, public", "ALTER TABLE t ADD COLUMN v int"},
+      "CREATE TABLE public.t (k int PRIMARY KEY)", /* b_waits = */ false));
+}
+
+// Both sessions run DROP TABLE IF EXISTS t and CREATE TABLE t in a transaction block, a common
+// shape of migration scripts, while t exists. B's DROP has to wait for A. It must do so before it
+// looks the name up: if it held a shared lock on the name while waiting, A's CREATE would wait for
+// B in turn. If t did not exist, neither DROP would lock it exclusively, and the deadlock detector
+// would fail one of the scripts (see YbGuessNamespace).
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, DropAndRecreateInBothSessions) {
+  ASSERT_OK(SetUpWith({"CREATE TABLE t (k int PRIMARY KEY)"}));
+  const auto drop_table = "DROP TABLE IF EXISTS t";
+  const auto create_table = "CREATE TABLE t (k int PRIMARY KEY)";
+  ASSERT_OK(conn_a_->Execute("BEGIN"));
+  ASSERT_OK(conn_a_->Execute(drop_table));
+  auto b_future = std::async(std::launch::async, [&]() -> Status {
+    RETURN_NOT_OK(conn_b_->Execute("BEGIN"));
+    RETURN_NOT_OK(conn_b_->Execute(drop_table));
+    RETURN_NOT_OK(conn_b_->Execute(create_table));
+    return conn_b_->Execute("COMMIT");
+  });
+  ASSERT_EQ(b_future.wait_for(kBlockedDdlWait), std::future_status::timeout);
+  ASSERT_OK(conn_a_->Execute(create_table));
+  ASSERT_OK(conn_a_->Execute("COMMIT"));
+  ASSERT_OK(b_future.get());
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyCountOnBoth("pg_class WHERE relname = 't'", 1));
+}
+
+// A renames an operator family while B creates an operator class of the family's old name. With
+// no FAMILY clause, the class goes into the family of the same name, or else into a new family of
+// that name. B waits for A either way, as it records a dependency on the family it found. Without
+// name locks B finds the family before A renames it, so on the source B's class ends up in fam2,
+// while the target, which replays B after A, creates a new family fam for it. With name locks B
+// looks for the family after A commits.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateOpClassDuringRenameOpFamily) {
+  ASSERT_OK(SetUpWith({"CREATE OPERATOR FAMILY fam USING lsm"}));
+  ASSERT_OK(RunInterleaved(
+      {"ALTER OPERATOR FAMILY fam USING lsm RENAME TO fam2"},
+      "CREATE OPERATOR CLASS fam FOR TYPE int4 USING lsm AS OPERATOR 1 <, OPERATOR 2 <=, "
+      "OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 btint4cmp(int4, int4)",
+      /* b_waits = */ true));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyOnBoth(
+      "SELECT f.opfname FROM pg_opclass c JOIN pg_opfamily f ON f.oid = c.opcfamily "
+      "WHERE c.opcname = 'fam'",
+      NameLocks() ? "fam" : "fam2", "fam"));
+}
+
+// B creates a collation in a schema that comes earlier in A's search_path than the schema where
+// A's uncommitted CREATE TABLE found a collation of that name. If B commits first, the target
+// resolves A's COLLATE clause to B's collation. With name locks B waits.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, ShadowCollationDuringCreateTable) {
+  const auto create_collation = "CREATE COLLATION $0.coll (lc_collate = 'C', lc_ctype = 'C')";
+  ASSERT_OK(SetUpWith({"CREATE SCHEMA a", "CREATE SCHEMA b", Format(create_collation, "b")}));
+  ASSERT_OK(RunInterleaved(
+      {"SET LOCAL search_path = a, b",
+       "CREATE TABLE public.t2 (k int PRIMARY KEY, c text COLLATE coll)"},
+      Format(create_collation, "a"), NameLocks()));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyOnBoth(
+      "SELECT n.nspname FROM pg_attribute a JOIN pg_collation co ON co.oid = a.attcollation "
+      "JOIN pg_namespace n ON n.oid = co.collnamespace "
+      "WHERE a.attrelid = 'public.t2'::regclass AND a.attname = 'c'",
+      "b", NameLocks() ? "b" : "a"));
+}
+
+// B renames an index, and with it the constraint that the index backs, while A's uncommitted
+// COMMENT names that constraint. Nothing else conflicts: A locks the table, B the index. If B
+// commits first, the target replays the rename first, and the constraint in A's statement no
+// longer exists. With name locks A holds the constraint name, so B waits.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, RenameIndexDuringCommentOnConstraint) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE TABLE t (k int PRIMARY KEY, v int)",
+       "ALTER TABLE t ADD CONSTRAINT t_v_uc UNIQUE (v)"}));
+  const auto comment = "COMMENT ON CONSTRAINT t_v_uc ON t IS 'unique v'";
+  StringWaiterLogSink replay_error_log(ReplayFailure(comment));
+  ASSERT_OK(RunInterleaved({comment}, "ALTER INDEX t_v_uc RENAME TO t_v_uc2", NameLocks()));
+  if (!ASSERT_RESULT(ReplaysWithNameLocksOnly(replay_error_log))) {
+    return;
+  }
+  ASSERT_OK(VerifyOnBoth(
+      "SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint WHERE conname = 't_v_uc2'",
+      "unique v"));
+}
+
+// As above, with A naming the constraint in ON CONFLICT ON CONSTRAINT, in the body of a function
+// that CREATE FUNCTION checks.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, RenameIndexDuringCreateFunction) {
+  ASSERT_OK(SetUpWith(
+      {"CREATE TABLE t (k int PRIMARY KEY, v int)",
+       "ALTER TABLE t ADD CONSTRAINT t_v_uc UNIQUE (v)"}));
+  StringWaiterLogSink replay_error_log("constraint \"t_v_uc\" for table \"t\" does not exist");
+  ASSERT_OK(RunInterleaved(
+      {"CREATE FUNCTION up(int) RETURNS void LANGUAGE sql AS "
+       "'INSERT INTO t VALUES ($1, $1) ON CONFLICT ON CONSTRAINT t_v_uc DO NOTHING'"},
+      "ALTER INDEX t_v_uc RENAME TO t_v_uc2", NameLocks()));
+  if (!ASSERT_RESULT(ReplaysWithNameLocksOnly(replay_error_log))) {
+    return;
+  }
+  ASSERT_OK(VerifyCountOnBoth("pg_proc WHERE proname = 'up'", 1));
+  ASSERT_OK(VerifyCountOnBoth("pg_class WHERE relname = 't_v_uc2'", 1));
+}
+
+// A's uncommitted CREATE INDEX IF NOT EXISTS finds that the index exists and does nothing. It
+// must not keep other DDLs from using the index.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, ExistingIndexIfNotExists) {
+  ASSERT_OK(SetUpWith({"CREATE TABLE t (k int PRIMARY KEY, v int)", "CREATE INDEX i ON t (v)"}));
+  ASSERT_OK(RunInterleaved(
+      {"CREATE INDEX IF NOT EXISTS i ON t (v)"}, "COMMENT ON INDEX i IS 'x'",
+      /* b_waits = */ false));
+}
+
+// B's CREATE SCHEMA IF NOT EXISTS finds the schema that A's uncommitted DROP SCHEMA removes, and
+// does nothing. A no-op is not replicated, so it takes no name lock and does not wait. A shared
+// lock would let two such statements deadlock: after the drop both would upgrade it.
+TEST_P(XClusterDDLReplicationConcurrentNameResolutionTest, CreateSchemaIfNotExistsDuringDrop) {
+  ASSERT_OK(SetUpWith({"CREATE SCHEMA s"}));
+  ASSERT_OK(RunInterleaved(
+      {"DROP SCHEMA s"}, "CREATE SCHEMA IF NOT EXISTS s", /* b_waits = */ false));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(VerifyCountOnBoth("pg_namespace WHERE nspname = 's'", 0));
 }
 
 TEST_F(XClusterDDLReplicationTest, BasicTestWithMultipleDatabases) {

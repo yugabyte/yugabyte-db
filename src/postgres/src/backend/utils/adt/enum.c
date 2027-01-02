@@ -25,6 +25,9 @@
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 
 static Oid	enum_endpoint(Oid enumtypoid, ScanDirection direction);
 static ArrayType *enum_range_internal(Oid enumtypoid, Oid lower, Oid upper);
@@ -121,6 +124,9 @@ enum_in(PG_FUNCTION_ARGS)
 				 errmsg("invalid input value for enum %s: \"%s\"",
 						format_type_be(enumtypoid),
 						name)));
+
+	/* YB: a label in the text of a DDL is a name too, lock it first. */
+	YbLockName(EnumRelationId, enumtypoid, name, AccessShareLock);
 
 	tup = SearchSysCache2(ENUMTYPOIDNAME,
 						  ObjectIdGetDatum(enumtypoid),

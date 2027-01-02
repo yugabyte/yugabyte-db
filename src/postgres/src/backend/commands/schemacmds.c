@@ -129,6 +129,16 @@ CreateSchemaCommand(ParseState *pstate, CreateSchemaStmt *stmt,
 				 errdetail("The prefix \"pg_\" is reserved for system schemas.")));
 
 	/*
+	 * YB: lock the new name before checking whether it is taken. If the
+	 * schema exists, IF NOT EXISTS makes this statement a no-op, which is not
+	 * replicated: it takes no lock. A shared lock could deadlock, when two
+	 * such statements wait for a DROP SCHEMA and then both upgrade it.
+	 */
+	if (!(stmt->if_not_exists &&
+		  SearchSysCacheExists1(NAMESPACENAME, CStringGetDatum(schemaName))))
+		YbLockNewName(NamespaceRelationId, InvalidOid, schemaName);
+
+	/*
 	 * If if_not_exists was given and the schema already exists, bail out.
 	 * (Note: we needn't check this when not if_not_exists, because
 	 * NamespaceCreate will complain anyway.)  We could do this before making
@@ -137,7 +147,9 @@ CreateSchemaCommand(ParseState *pstate, CreateSchemaStmt *stmt,
 	 */
 	if (stmt->if_not_exists)
 	{
-		namespaceId = get_namespace_oid(schemaName, true);
+		/* YB: not get_namespace_oid, which takes a shared name lock */
+		namespaceId = GetSysCacheOid1(NAMESPACENAME, Anum_pg_namespace_oid,
+									  CStringGetDatum(schemaName));
 		if (OidIsValid(namespaceId))
 		{
 			/*
@@ -281,6 +293,12 @@ RenameSchema(const char *oldname, const char *newname)
 	AclResult	aclresult;
 	Form_pg_namespace nspform;
 
+	/* YB: both names, in a fixed order so that two renames cannot deadlock */
+	YbLockNewName(NamespaceRelationId, InvalidOid,
+				  strcmp(oldname, newname) < 0 ? oldname : newname);
+	YbLockNewName(NamespaceRelationId, InvalidOid,
+				  strcmp(oldname, newname) < 0 ? newname : oldname);
+
 	/* Locking before priv checks is bad, but DROP SCHEMA does the same. */
 	address = get_object_address(OBJECT_SCHEMA,
 								 (Node *) makeString(pstrdup(oldname)),
@@ -372,6 +390,7 @@ AlterSchemaOwner(const char *name, Oid newOwnerId)
 
 	rel = table_open(NamespaceRelationId, RowExclusiveLock);
 
+	YbLockName(NamespaceRelationId, InvalidOid, name, AccessShareLock);
 	tup = SearchSysCache1(NAMESPACENAME, CStringGetDatum(name));
 	if (!HeapTupleIsValid(tup))
 		ereport(ERROR,

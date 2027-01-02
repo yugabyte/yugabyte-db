@@ -494,6 +494,15 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 	for (;;)
 	{
 		/*
+		 * YB: lock the name before resolving it, unless the caller must not
+		 * wait. Also on a retry: if the relation found before was dropped,
+		 * the name now resolves in a later schema of the search path.
+		 */
+		if (!(flags & (RVR_NOWAIT | RVR_SKIP_LOCKED)))
+			YbLockNameForLookup(RelationRelationId, relation->schemaname,
+								relation->relname);
+
+		/*
 		 * Remember this value, so that, after looking up the relation name
 		 * and locking its OID, we can check whether any invalidation messages
 		 * have been processed that might require a do-over.
@@ -1232,6 +1241,7 @@ FuncnameGetCandidates(List *names, int nargs, List *argnames,
 
 	/* deconstruct the name list */
 	DeconstructQualifiedName(names, &schemaname, &funcname);
+	YbLockNameForLookup(ProcedureRelationId, schemaname, funcname);
 
 	if (schemaname)
 	{
@@ -2666,6 +2676,7 @@ get_statistics_object_oid(List *names, bool missing_ok)
 
 	/* deconstruct the name list */
 	DeconstructQualifiedName(names, &schemaname, &stats_name);
+	YbLockNameForLookup(StatisticExtRelationId, schemaname, stats_name);
 
 	if (schemaname)
 	{
@@ -2810,6 +2821,7 @@ get_ts_parser_oid(List *names, bool missing_ok)
 
 	/* deconstruct the name list */
 	DeconstructQualifiedName(names, &schemaname, &parser_name);
+	YbLockNameForLookup(TSParserRelationId, schemaname, parser_name);
 
 	if (schemaname)
 	{
@@ -2955,6 +2967,7 @@ get_ts_dict_oid(List *names, bool missing_ok)
 
 	/* deconstruct the name list */
 	DeconstructQualifiedName(names, &schemaname, &dict_name);
+	YbLockNameForLookup(TSDictionaryRelationId, schemaname, dict_name);
 
 	if (schemaname)
 	{
@@ -3101,6 +3114,7 @@ get_ts_template_oid(List *names, bool missing_ok)
 
 	/* deconstruct the name list */
 	DeconstructQualifiedName(names, &schemaname, &template_name);
+	YbLockNameForLookup(TSTemplateRelationId, schemaname, template_name);
 
 	if (schemaname)
 	{
@@ -3246,6 +3260,7 @@ get_ts_config_oid(List *names, bool missing_ok)
 
 	/* deconstruct the name list */
 	DeconstructQualifiedName(names, &schemaname, &config_name);
+	YbLockNameForLookup(TSConfigRelationId, schemaname, config_name);
 
 	if (schemaname)
 	{
@@ -3623,6 +3638,7 @@ get_namespace_oid(const char *nspname, bool missing_ok)
 {
 	Oid			oid;
 
+	YbLockName(NamespaceRelationId, InvalidOid, nspname, AccessShareLock);
 	oid = GetSysCacheOid1(NAMESPACENAME, Anum_pg_namespace_oid,
 						  CStringGetDatum(nspname));
 	if (!OidIsValid(oid) && !missing_ok)
@@ -4066,6 +4082,7 @@ get_collation_oid(List *collname, bool missing_ok)
 
 	/* deconstruct the name list */
 	DeconstructQualifiedName(collname, &schemaname, &collation_name);
+	YbLockNameForLookup(CollationRelationId, schemaname, collation_name);
 
 	if (schemaname)
 	{
@@ -4401,6 +4418,18 @@ recomputeNamespacePath(void)
 	Oid			roleid = GetUserId();
 	bool		pathChanged;
 	const SearchPathCacheEntry *entry;
+
+	/*
+	 * YB: lock the schema names of the path, see get_namespace_oid. A lock
+	 * that waits for a DDL that changed them makes the path invalid.
+	 */
+	if (YbNameLocksEnabled())
+	{
+		bool		temp_missing;
+
+		list_free(preprocessNamespacePath(namespace_search_path, roleid,
+										  &temp_missing));
+	}
 
 	/* Do nothing if path is already valid. */
 	if (baseSearchPathValid && namespaceUser == roleid)
@@ -5264,4 +5293,21 @@ YbBuildTempNameSuffix(YbTempNamespaceSuffixBuffer *buf)
 	*(tail++) = '_';
 	*tail = 0;
 	return buf->data;
+}
+
+/*
+ * The active search path, with the temp namespace in its position if
+ * includeTemp and it exists. Unlike fetch_search_path, this never creates the
+ * temp namespace.
+ */
+List *
+YbFetchSearchPath(bool includeTemp)
+{
+	List	   *result;
+
+	recomputeNamespacePath();
+	result = list_copy(activeSearchPath);
+	if (!includeTemp)
+		result = list_delete_oid(result, myTempNamespace);
+	return result;
 }

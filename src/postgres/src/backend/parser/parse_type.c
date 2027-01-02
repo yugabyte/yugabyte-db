@@ -26,6 +26,9 @@
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 static int32 typenameTypeMod(ParseState *pstate, const TypeName *typeName,
 							 Type typ);
 
@@ -167,6 +170,7 @@ LookupTypeNameExtended(ParseState *pstate,
 
 		/* deconstruct the name list */
 		DeconstructQualifiedName(typeName->names, &schemaname, &typname);
+		YbLockNameForLookup(TypeRelationId, schemaname, typname);
 
 		if (schemaname)
 		{

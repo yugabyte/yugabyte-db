@@ -372,6 +372,7 @@ YBCatalogTupleInsert(Relation heapRel, HeapTuple tup, bool yb_shared_insert)
 	CatalogIndexState indstate;
 
 	CatalogTupleCheckConstraints(heapRel, tup);
+	YbLockNameOfNewRow(heapRel, tup);
 
 	/* Keep ybctid consistent across all databases. */
 	Datum		ybctid = 0;

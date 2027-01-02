@@ -218,6 +218,21 @@ transformCreateStmt(CreateStmt *stmt, const char *queryString)
 	cancel_parser_errposition_callback(&pcbstate);
 
 	/*
+	 * YB: unless IF NOT EXISTS makes this a no-op, lock the name now, before
+	 * choosing the names that derive from it, such as of the sequence of a
+	 * serial column. The lock may have waited for a DDL that created the
+	 * relation, so look again. See "Name locks" in pg_yb_utils.c.
+	 */
+	if (YbNameLocksEnabled() &&
+		!(stmt->if_not_exists && OidIsValid(existing_relid)))
+	{
+		YbLockNewName(RelationRelationId, namespaceid,
+					  stmt->relation->relname);
+		existing_relid = get_relname_relid(stmt->relation->relname,
+										   namespaceid);
+	}
+
+	/*
 	 * If the relation already exists and the user specified "IF NOT EXISTS",
 	 * bail out with a NOTICE.
 	 */

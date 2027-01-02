@@ -72,6 +72,7 @@ RemoveObjects(DropStmt *stmt)
 		Oid			namespaceId;
 
 		/* Get an ObjectAddress for the object. */
+		YbLockNamesOfStmt(stmt->removeType, NULL, object, NULL, NULL);
 		address = get_object_address(stmt->removeType,
 									 object,
 									 &relation,

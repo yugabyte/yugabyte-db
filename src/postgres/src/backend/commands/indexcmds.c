@@ -3407,6 +3407,7 @@ ResolveOpClass(const List *opclass, Oid attrType,
 
 	/* deconstruct the name list */
 	DeconstructQualifiedName(opclass, &schemaname, &opcname);
+	YbLockNameForLookup(OperatorClassRelationId, schemaname, opcname);
 
 	if (schemaname)
 	{

@@ -1959,6 +1959,8 @@ RemoveRelations(DropStmt *drop)
 		ObjectAddress obj;
 		struct DropRelationCallbackState state;
 
+		YbLockNamesOfStmt(drop->removeType, rel, NULL, NULL, NULL);
+
 		/*
 		 * These next few steps are a great deal like relation_openrv, but we
 		 * don't bother building a relcache entry since we don't need it.
@@ -2171,6 +2173,9 @@ RangeVarCallbackForDropRelation(const RangeVar *rel, Oid relOid, Oid oldRelOid,
 
 	ReleaseSysCache(tuple);
 
+	/* YB: the name before the relation and its table or parent */
+	YbLockNameOfObject(RelationRelationId, relOid, InvalidOid, NULL);
+
 	/*
 	 * In DROP INDEX, attempt to acquire lock on the parent table before
 	 * locking the index.  index_drop() will need this anyway, and since
@@ -2186,6 +2191,9 @@ RangeVarCallbackForDropRelation(const RangeVar *rel, Oid relOid, Oid oldRelOid,
 		if (OidIsValid(state->heapOid))
 			LockRelationOid(state->heapOid, heap_lockmode);
 	}
+
+	/* YB: the locks above can wait for a DETACH, with or without name locks */
+	is_partition = get_rel_relispartition(relOid);
 
 	/*
 	 * Similarly, if the relation is a partition, we must acquire lock on its
@@ -4583,6 +4591,10 @@ rename_constraint_internal(Oid myrelid,
 		 */
 		renameatt_check(myrelid, RelationGetForm(targetrelation), false);
 
+		/* YB: see AT_DropConstraint in ATPrepCmd */
+		YbLockName(ConstraintRelationId, myrelid, oldconname,
+				   AccessExclusiveLock);
+
 		constraintOid = get_relation_constraint_oid(myrelid, oldconname, false);
 	}
 
@@ -4809,6 +4821,9 @@ RenameRelationInternal(Oid myrelid, const char *newrelname, bool is_internal, bo
 	HeapTuple	reltup;
 	Form_pg_class relform;
 	Oid			namespaceId;
+
+	/* YB: the old and the new name, before the relation */
+	YbLockNameOfObject(RelationRelationId, myrelid, InvalidOid, newrelname);
 
 	/*
 	 * Grab a lock on the target relation, which we will NOT release until end
@@ -5712,6 +5727,15 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 			ATSimplePermissions(cmd->subtype, rel,
 								ATT_TABLE | ATT_PARTITIONED_TABLE | ATT_FOREIGN_TABLE);
 			ATCheckPartitionsNotInUse(rel, lockmode);
+
+			/*
+			 * YB: lock the constraint name before any lookup of it. The
+			 * lock on the table does not protect the name: renaming the
+			 * constraint's index renames the constraint without it.
+			 */
+			YbLockName(ConstraintRelationId, RelationGetRelid(rel),
+					   cmd->name, AccessExclusiveLock);
+
 			/* Other recursion occurs during execution phase */
 			/* No command-specific prep needed except saving recurse flag */
 			if (recurse)
@@ -22235,6 +22259,9 @@ AlterRelationNamespaceInternal(Relation classRel, Oid relOid,
 	ObjectAddress thisobj;
 	bool		already_done = false;
 
+	/* YB: also for the indexes and sequences that move with their table */
+	YbLockNameOfObject(RelationRelationId, relOid, newNspOid, NULL);
+
 	/* no rel lock for relkind=c so use LOCKTAG_TUPLE */
 	classTup = SearchSysCacheLockedCopy1(RELOID, ObjectIdGetDatum(relOid));
 	if (!HeapTupleIsValid(classTup))
@@ -22905,6 +22932,25 @@ RangeVarCallbackForAlterRelation(const RangeVar *rv, Oid relid, Oid oldrelid,
 	}
 
 	ReleaseSysCache(tuple);
+
+	/*
+	 * YB: lock the names before the relation, as for DROP. Also the index of
+	 * ADD CONSTRAINT ... USING INDEX, which transformIndexConstraint looks up
+	 * in the schema of the table, and ATExecAddIndexConstraint may rename.
+	 */
+	if (IsA(stmt, RenameStmt) || IsA(stmt, AlterObjectSchemaStmt))
+		YbLockNameOfObject(RelationRelationId, relid, InvalidOid,
+						   IsA(stmt, RenameStmt) ?
+						   ((RenameStmt *) stmt)->newname : NULL);
+	else
+		foreach_node(AlterTableCmd, cmd, ((AlterTableStmt *) stmt)->cmds)
+		{
+			Constraint *con = (Constraint *) cmd->def;
+
+			if (cmd->subtype == AT_AddConstraint && con->indexname != NULL)
+				YbLockNewName(RelationRelationId, get_rel_namespace(relid),
+							  con->indexname);
+		}
 }
 
 /*

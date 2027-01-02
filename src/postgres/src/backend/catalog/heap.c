@@ -1664,6 +1664,9 @@ heap_create_with_catalog(const char *relname,
 	/* YB variables. */
 	bool		is_system = IsCatalogNamespace(relnamespace);
 
+	/* YB: before the checks below; also covers the name of the row type */
+	YbLockNewName(RelationRelationId, relnamespace, relname);
+
 	pg_class_desc = table_open(RelationRelationId, RowExclusiveLock);
 
 	/*
