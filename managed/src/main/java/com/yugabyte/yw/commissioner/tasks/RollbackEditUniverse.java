@@ -198,11 +198,11 @@ public class RollbackEditUniverse extends EditUniverseTaskBase {
                   && plannedLbs.stream().noneMatch(lb::matches),
           false /* ignoreErrors */);
 
-      // Force-release before restore: DeleteCapacityReservation reads current details; restore
-      // would drop failed-edit CapacityReservationState while cloud reservations may remain.
+      // Release before restore: DeleteCapacityReservation reads current details; restore would drop
+      // failed-edit CapacityReservationState while cloud reservations may remain.
       if (universe.getUniverseDetails().getCapacityReservationState() != null
           && !universe.getUniverseDetails().getCapacityReservationState().isEmpty()) {
-        createDeleteCapacityReservationTask(false /* deleteOnlyIfFullyUtilized */);
+        createDeleteCapacityReservationTask();
       }
 
       createRestoreUniverseDetailsFromDeltaTask(stateTransitionDetails)

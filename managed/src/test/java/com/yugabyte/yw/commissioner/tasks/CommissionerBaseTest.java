@@ -1705,9 +1705,9 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
                   Mockito.eq(Integer.valueOf(zoneData.nodes.size())),
                   Mockito.eq(expectedTags));
           nodesCounts.add((double) zoneData.nodes.size());
-          verify(gcpProjectApiClient)
-              .deleteCapacityReservation(
-                  Mockito.eq(reservationName), Mockito.eq(fullZone), Mockito.eq(true));
+          // The GC deletes GCP reservations; a task must not.
+          verify(gcpProjectApiClient, Mockito.never())
+              .deleteCapacityReservation(Mockito.any(), Mockito.any(), Mockito.anyBoolean());
         }
       }
     }
