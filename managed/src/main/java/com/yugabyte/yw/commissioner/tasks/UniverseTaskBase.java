@@ -5826,8 +5826,6 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       return;
     }
     int ybcPort = universe.getUniverseDetails().communicationPorts.ybControllerrRpcPort;
-    Map<String, String> ybcGflags =
-        universe.getUniverseDetails().getPrimaryCluster().userIntent.ybcFlags;
     String ybcSoftwareVersion = ybcManager.getStableYbcVersion();
     Consumer<AnsibleClusterServerCtl.Params> paramsCustomizer = params -> {};
 
@@ -5847,6 +5845,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
     List<NodeDetails> reinstallNodes = new ArrayList<>();
     for (Cluster cluster : universe.getUniverseDetails().clusters) {
+      Map<String, String> ybcGflags = cluster.userIntent.ybcFlags;
       universe.getTserversInCluster(cluster.uuid).stream()
           .filter(NodeDetails::isQueryable)
           .filter(node -> !ybcManager.ybcPingCheck(node.cloudInfo.private_ip, universe, ybcPort))

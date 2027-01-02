@@ -303,7 +303,11 @@ public class UpgradeKubernetesUniverse extends KubernetesTaskBase {
                 replicaTservers,
                 true,
                 ybcSoftwareVersion,
-                taskParams().getReadOnlyClusters().get(0).userIntent.ybcFlags);
+                universe
+                    .getUniverseDetails()
+                    .getClusterByUuid(taskParams().getReadOnlyClusters().get(0).uuid)
+                    .userIntent
+                    .ybcFlags);
             performYbcAction(replicaTservers, true, "stop");
           }
           createWaitForYbcServerTask(replicaTservers);

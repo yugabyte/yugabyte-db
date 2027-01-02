@@ -271,7 +271,7 @@ public class CertsRotateKubernetesUpgrade extends KubernetesUpgradeTaskBase {
               tservers,
               cluster.clusterType.equals(ClusterType.ASYNC),
               stableYbcVersion,
-              universe.getUniverseDetails().getPrimaryCluster().userIntent.ybcFlags);
+              cluster.userIntent.ybcFlags);
           performYbcAction(tservers, false, "stop");
         }
         createWaitForYbcServerTask(tservers);

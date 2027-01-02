@@ -15,6 +15,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -25,6 +26,8 @@ import static play.inject.Bindings.bind;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.net.HostAndPort;
 import com.google.protobuf.ByteString;
+import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
+import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestUtils;
@@ -34,6 +37,8 @@ import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.forms.ITaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupState;
 import com.yugabyte.yw.models.CustomerTask;
@@ -41,6 +46,7 @@ import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.configs.CustomerConfig;
+import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -52,6 +58,7 @@ import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.yb.CommonTypes.TableType;
@@ -652,5 +659,69 @@ public class CreateBackupTest extends CommissionerBaseTest {
     verify(mockBackupHelper, times(1)).validateStorageConfig(any(CustomerConfig.class));
     verify(mockBackupHelper, never())
         .validateStorageConfigForBackupOnUniverse(any(CustomerConfig.class), any(Universe.class));
+  }
+
+  @Test
+  public void testYbcReinstallGivesReadReplicaNodesTheirOwnYbcFlags() throws InterruptedException {
+    Map<String, String> config = new HashMap<>();
+    config.put(Universe.TAKE_BACKUPS, "true");
+    defaultUniverse.updateConfig(config);
+    defaultUniverse.save();
+    ModelFactory.addNodesToUniverse(defaultUniverse.getUniverseUUID(), 1);
+    UserIntent readReplicaIntent =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent
+            .clone();
+    readReplicaIntent.numNodes = 1;
+    readReplicaIntent.ybcFlags = new HashMap<>(Map.of("v", "1", "max_concurrent_uploads", "4"));
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        ApiUtils.mockUniverseUpdaterWithReadReplica(readReplicaIntent, null /* placementInfo */));
+    Universe universe =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.setYbcInstalled(true);
+              details.setEnableYbc(true);
+              details.getPrimaryCluster().userIntent.ybcFlags = new HashMap<>(Map.of("v", "1"));
+              u.setUniverseDetails(details);
+            });
+    Cluster readReplica = universe.getUniverseDetails().getReadOnlyClusters().get(0);
+    // The ping check is unstubbed, so every node's YBC counts as down and is reconfigured.
+    when(mockYbcManager.getAnsibleConfigureYbcServerTaskParams(any(), any(), any(), any(), any()))
+        .thenAnswer(
+            inv -> {
+              AnsibleConfigureServers.Params params = new AnsibleConfigureServers.Params();
+              params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+              return params;
+            });
+
+    BackupRequestParams params = new BackupRequestParams();
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.customerUUID = defaultCustomer.getUuid();
+    params.backupType = TableType.PGSQL_TABLE_TYPE;
+    params.storageConfigUUID = storageConfig.getConfigUUID();
+    // The backup then fails at BackupTableYbc, as the YBC client isn't mocked; the reinstall runs
+    // before it.
+    waitForTask(commissioner.submit(TaskType.CreateBackup, params));
+
+    ArgumentCaptor<NodeDetails> nodes = ArgumentCaptor.forClass(NodeDetails.class);
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Map<String, String>> flags = ArgumentCaptor.forClass(Map.class);
+    verify(mockYbcManager, atLeastOnce())
+        .getAnsibleConfigureYbcServerTaskParams(
+            any(), nodes.capture(), flags.capture(), any(), any());
+    assertTrue(
+        nodes.getAllValues().stream().anyMatch(n -> readReplica.uuid.equals(n.placementUuid)));
+    for (int i = 0; i < nodes.getAllValues().size(); i++) {
+      NodeDetails node = nodes.getAllValues().get(i);
+      assertEquals(
+          node.cloudInfo.private_ip,
+          readReplica.uuid.equals(node.placementUuid) ? "4" : null,
+          flags.getAllValues().get(i).get("max_concurrent_uploads"));
+    }
   }
 }
