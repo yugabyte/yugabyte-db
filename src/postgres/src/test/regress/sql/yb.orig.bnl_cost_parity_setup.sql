@@ -536,6 +536,14 @@ from
 --   ce.r5 : ce.r3's rows under the three-column key (g, h, m) with
 --           m = (h - 1) % 4 + 1, so g and m both follow from h.
 --   ce.s5 : the first 1024 ids with the (g, h, m) of ce.r5's row h = id.
+--
+-- ce.r6 is the inner of yb.orig.bnl_inner_estimate's 5xxxx cases, which batch
+-- one column of a two-column key and equate the other with a constant or an
+-- IN list:
+--   ce.r6 : every (g, h) with g in 1..4 and h in 1..5120, one row each, so a
+--           value of g has a row for every id of ce.s.  ce.r6C is its
+--           colocated twin, ce.r6H holds the same rows under a hash primary
+--           key and ce.r6R under the range key (h, g).
 ------------------------------------------------------------------------------
 drop table if exists ce.s2 cascade;
 create table ce.s2 (
@@ -662,6 +670,44 @@ create table ce.r5 (
 ) with (colocation = off);
 insert into ce.r5 select g, h, (h - 1) % 4 + 1, d from ce.r3;
 analyze ce.r5;
+
+drop table if exists ce.r6 cascade;
+create table ce.r6 (
+    g int,
+    h int,
+    d int,
+    primary key (g asc, h asc)
+) with (colocation = off);
+insert into ce.r6
+    select g, h, g * 10000 + h
+    from generate_series(1, 4) g, generate_series(1, 5120) h;
+
+create table ce.r6C (like ce.r6 including constraints including indexes)
+    with (colocation = on);
+insert into ce.r6C select * from ce.r6;
+
+drop table if exists ce.r6H cascade;
+create table ce.r6H (
+    g int,
+    h int,
+    d int,
+    primary key ((g, h) hash)
+) with (colocation = off);
+insert into ce.r6H select * from ce.r6;
+
+drop table if exists ce.r6R cascade;
+create table ce.r6R (
+    g int,
+    h int,
+    d int,
+    primary key (h asc, g asc)
+) with (colocation = off);
+insert into ce.r6R select * from ce.r6;
+
+analyze ce.r6;
+analyze ce.r6C;
+analyze ce.r6H;
+analyze ce.r6R;
 
 -- bnl_inner_queries: each query joins outer s to inner r on the key under
 -- test and runs as a BNL at batch size bs.

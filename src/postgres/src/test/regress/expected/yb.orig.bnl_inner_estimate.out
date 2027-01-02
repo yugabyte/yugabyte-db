@@ -24,6 +24,10 @@ delete from bnl_inner_queries;
 --          hash-keyed ce.r2H)
 --   4xxxx: three-column key (g, h, m) whose g and m follow from h, inner
 --          ce.r5
+--   5xxxx: two-column key (g, h) with h batched and g equated with a
+--          constant or an IN list, inner ce.r6 (+1000 for the colocated
+--          ce.r6C, +2000 for the hash-keyed ce.r6H, +3000 for ce.r6R, whose
+--          key is (h, g))
 -- Each outer is 1024 rows, so every batch is full, in the shuffled order of
 -- z or in key order.
 insert into bnl_inner_queries
@@ -107,79 +111,122 @@ sizes(qidbs, bs) as (
 select r.qidrel + k.qidkey + b.qidbs, b.bs, k.descr || ' [' || r.rel || ']',
        replace(k.query, '@R@', r.rel)
 from rels r, keys k, sizes b;
+insert into bnl_inner_queries
+with rels(rel, qidrel) as (
+    values ('ce.r6', 50000), ('ce.r6C', 51000), ('ce.r6H', 52000),
+           ('ce.r6R', 53000)
+),
+keys(qidkey, descr, query) as (
+    values
+    (10, 'h, g = 2 shuffled z<=1024',
+        'select s.id, r.d from ce.s s join @R@ r on r.h = s.id where r.g = 2 and s.z <= 1024'),
+    (20, 'h, g in (1, 3) shuffled z<=1024',
+        'select s.id, r.d from ce.s s join @R@ r on r.h = s.id where r.g in (1, 3) and s.z <= 1024')
+),
+sizes(qidbs, bs) as (
+    values (1, 1024), (2, 128), (3, 16)
+)
+select r.qidrel + k.qidkey + b.qidbs, b.bs, k.descr || ' [' || r.rel || ']',
+       replace(k.query, '@R@', r.rel)
+from rels r, keys k, sizes b;
 select * from bnl_inner_queries order by qid;
-  qid  |  bs  |               descr                |                                                  query                                                  
--------+------+------------------------------------+---------------------------------------------------------------------------------------------------------
- 10011 | 1024 | a  shuffled present [ce.r]         | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.z <= 4291 and s.y >= 3886
- 10012 |  128 | a  shuffled present [ce.r]         | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.z <= 4291 and s.y >= 3886
- 10013 |   16 | a  shuffled present [ce.r]         | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.z <= 4291 and s.y >= 3886
- 10021 | 1024 | a  sorted 3886..4909 [ce.r]        | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.x between 3886 and 4909
- 10022 |  128 | a  sorted 3886..4909 [ce.r]        | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.x between 3886 and 4909
- 10023 |   16 | a  sorted 3886..4909 [ce.r]        | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.x between 3886 and 4909
- 10031 | 1024 | a  shuffled present e<=600 [ce.r]  | select s.id, r.d from ce.s s join ce.r r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
- 10032 |  128 | a  shuffled present e<=600 [ce.r]  | select s.id, r.d from ce.s s join ce.r r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
- 10033 |   16 | a  shuffled present e<=600 [ce.r]  | select s.id, r.d from ce.s s join ce.r r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
- 10041 | 1024 | pk shuffled z<=1024 [ce.r]         | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.z <= 1024
- 10042 |  128 | pk shuffled z<=1024 [ce.r]         | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.z <= 1024
- 10043 |   16 | pk shuffled z<=1024 [ce.r]         | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.z <= 1024
- 10051 | 1024 | pk sorted x<=1024 [ce.r]           | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.x <= 1024
- 10052 |  128 | pk sorted x<=1024 [ce.r]           | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.x <= 1024
- 10053 |   16 | pk sorted x<=1024 [ce.r]           | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.x <= 1024
- 10061 | 1024 | b  shuffled z<=1024 [ce.r]         | select s.id, r.d from ce.s s join ce.r r on r.b = s.x where s.z <= 1024
- 10062 |  128 | b  shuffled z<=1024 [ce.r]         | select s.id, r.d from ce.s s join ce.r r on r.b = s.x where s.z <= 1024
- 10063 |   16 | b  shuffled z<=1024 [ce.r]         | select s.id, r.d from ce.s s join ce.r r on r.b = s.x where s.z <= 1024
- 11011 | 1024 | a  shuffled present [ce.rC]        | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.z <= 4291 and s.y >= 3886
- 11012 |  128 | a  shuffled present [ce.rC]        | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.z <= 4291 and s.y >= 3886
- 11013 |   16 | a  shuffled present [ce.rC]        | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.z <= 4291 and s.y >= 3886
- 11021 | 1024 | a  sorted 3886..4909 [ce.rC]       | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.x between 3886 and 4909
- 11022 |  128 | a  sorted 3886..4909 [ce.rC]       | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.x between 3886 and 4909
- 11023 |   16 | a  sorted 3886..4909 [ce.rC]       | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.x between 3886 and 4909
- 11031 | 1024 | a  shuffled present e<=600 [ce.rC] | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
- 11032 |  128 | a  shuffled present e<=600 [ce.rC] | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
- 11033 |   16 | a  shuffled present e<=600 [ce.rC] | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
- 11041 | 1024 | pk shuffled z<=1024 [ce.rC]        | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.z <= 1024
- 11042 |  128 | pk shuffled z<=1024 [ce.rC]        | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.z <= 1024
- 11043 |   16 | pk shuffled z<=1024 [ce.rC]        | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.z <= 1024
- 11051 | 1024 | pk sorted x<=1024 [ce.rC]          | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.x <= 1024
- 11052 |  128 | pk sorted x<=1024 [ce.rC]          | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.x <= 1024
- 11053 |   16 | pk sorted x<=1024 [ce.rC]          | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.x <= 1024
- 11061 | 1024 | b  shuffled z<=1024 [ce.rC]        | select s.id, r.d from ce.s s join ce.rC r on r.b = s.x where s.z <= 1024
- 11062 |  128 | b  shuffled z<=1024 [ce.rC]        | select s.id, r.d from ce.s s join ce.rC r on r.b = s.x where s.z <= 1024
- 11063 |   16 | b  shuffled z<=1024 [ce.rC]        | select s.id, r.d from ce.s s join ce.rC r on r.b = s.x where s.z <= 1024
- 20011 | 1024 | g,h shuffled z<=1024 [ce.r3]       | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.z <= 1024
- 20012 |  128 | g,h shuffled z<=1024 [ce.r3]       | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.z <= 1024
- 20013 |   16 | g,h shuffled z<=1024 [ce.r3]       | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.z <= 1024
- 20021 | 1024 | g,h sorted id<=1024 [ce.r3]        | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.id <= 1024
- 20022 |  128 | g,h sorted id<=1024 [ce.r3]        | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.id <= 1024
- 20023 |   16 | g,h sorted id<=1024 [ce.r3]        | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.id <= 1024
- 21011 | 1024 | g,h shuffled z<=1024 [ce.r3C]      | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.z <= 1024
- 21012 |  128 | g,h shuffled z<=1024 [ce.r3C]      | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.z <= 1024
- 21013 |   16 | g,h shuffled z<=1024 [ce.r3C]      | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.z <= 1024
- 21021 | 1024 | g,h sorted id<=1024 [ce.r3C]       | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.id <= 1024
- 21022 |  128 | g,h sorted id<=1024 [ce.r3C]       | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.id <= 1024
- 21023 |   16 | g,h sorted id<=1024 [ce.r3C]       | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.id <= 1024
- 22011 | 1024 | g,h shuffled z<=1024 [ce.r3H]      | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.z <= 1024
- 22012 |  128 | g,h shuffled z<=1024 [ce.r3H]      | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.z <= 1024
- 22013 |   16 | g,h shuffled z<=1024 [ce.r3H]      | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.z <= 1024
- 22021 | 1024 | g,h sorted id<=1024 [ce.r3H]       | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.id <= 1024
- 22022 |  128 | g,h sorted id<=1024 [ce.r3H]       | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.id <= 1024
- 22023 |   16 | g,h sorted id<=1024 [ce.r3H]       | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.id <= 1024
- 30021 | 1024 | g,h sorted id<=1024 [ce.r2]        | select s.id, r.d from ce.s2 s join ce.r2 r on r.g = s.g and r.h = s.h where s.id <= 1024
- 30022 |  128 | g,h sorted id<=1024 [ce.r2]        | select s.id, r.d from ce.s2 s join ce.r2 r on r.g = s.g and r.h = s.h where s.id <= 1024
- 30023 |   16 | g,h sorted id<=1024 [ce.r2]        | select s.id, r.d from ce.s2 s join ce.r2 r on r.g = s.g and r.h = s.h where s.id <= 1024
- 31021 | 1024 | g,h sorted id<=1024 [ce.r2C]       | select s.id, r.d from ce.s2 s join ce.r2C r on r.g = s.g and r.h = s.h where s.id <= 1024
- 31022 |  128 | g,h sorted id<=1024 [ce.r2C]       | select s.id, r.d from ce.s2 s join ce.r2C r on r.g = s.g and r.h = s.h where s.id <= 1024
- 31023 |   16 | g,h sorted id<=1024 [ce.r2C]       | select s.id, r.d from ce.s2 s join ce.r2C r on r.g = s.g and r.h = s.h where s.id <= 1024
- 32021 | 1024 | g,h sorted id<=1024 [ce.r2H]       | select s.id, r.d from ce.s2 s join ce.r2H r on r.g = s.g and r.h = s.h where s.id <= 1024
- 32022 |  128 | g,h sorted id<=1024 [ce.r2H]       | select s.id, r.d from ce.s2 s join ce.r2H r on r.g = s.g and r.h = s.h where s.id <= 1024
- 32023 |   16 | g,h sorted id<=1024 [ce.r2H]       | select s.id, r.d from ce.s2 s join ce.r2H r on r.g = s.g and r.h = s.h where s.id <= 1024
- 40021 | 1024 | g,h,m sorted [ce.r5]               | select s.id, r.d from ce.s5 s join ce.r5 r on r.g = s.g and r.h = s.h and r.m = s.m
- 40022 |  128 | g,h,m sorted [ce.r5]               | select s.id, r.d from ce.s5 s join ce.r5 r on r.g = s.g and r.h = s.h and r.m = s.m
- 40023 |   16 | g,h,m sorted [ce.r5]               | select s.id, r.d from ce.s5 s join ce.r5 r on r.g = s.g and r.h = s.h and r.m = s.m
-(66 rows)
+  qid  |  bs  |                  descr                   |                                                  query                                                  
+-------+------+------------------------------------------+---------------------------------------------------------------------------------------------------------
+ 10011 | 1024 | a  shuffled present [ce.r]               | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.z <= 4291 and s.y >= 3886
+ 10012 |  128 | a  shuffled present [ce.r]               | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.z <= 4291 and s.y >= 3886
+ 10013 |   16 | a  shuffled present [ce.r]               | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.z <= 4291 and s.y >= 3886
+ 10021 | 1024 | a  sorted 3886..4909 [ce.r]              | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.x between 3886 and 4909
+ 10022 |  128 | a  sorted 3886..4909 [ce.r]              | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.x between 3886 and 4909
+ 10023 |   16 | a  sorted 3886..4909 [ce.r]              | select s.id, r.d from ce.s s join ce.r r on r.a = s.y where s.x between 3886 and 4909
+ 10031 | 1024 | a  shuffled present e<=600 [ce.r]        | select s.id, r.d from ce.s s join ce.r r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
+ 10032 |  128 | a  shuffled present e<=600 [ce.r]        | select s.id, r.d from ce.s s join ce.r r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
+ 10033 |   16 | a  shuffled present e<=600 [ce.r]        | select s.id, r.d from ce.s s join ce.r r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
+ 10041 | 1024 | pk shuffled z<=1024 [ce.r]               | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.z <= 1024
+ 10042 |  128 | pk shuffled z<=1024 [ce.r]               | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.z <= 1024
+ 10043 |   16 | pk shuffled z<=1024 [ce.r]               | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.z <= 1024
+ 10051 | 1024 | pk sorted x<=1024 [ce.r]                 | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.x <= 1024
+ 10052 |  128 | pk sorted x<=1024 [ce.r]                 | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.x <= 1024
+ 10053 |   16 | pk sorted x<=1024 [ce.r]                 | select s.id, r.d from ce.s s join ce.r r on r.pk = s.y where s.x <= 1024
+ 10061 | 1024 | b  shuffled z<=1024 [ce.r]               | select s.id, r.d from ce.s s join ce.r r on r.b = s.x where s.z <= 1024
+ 10062 |  128 | b  shuffled z<=1024 [ce.r]               | select s.id, r.d from ce.s s join ce.r r on r.b = s.x where s.z <= 1024
+ 10063 |   16 | b  shuffled z<=1024 [ce.r]               | select s.id, r.d from ce.s s join ce.r r on r.b = s.x where s.z <= 1024
+ 11011 | 1024 | a  shuffled present [ce.rC]              | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.z <= 4291 and s.y >= 3886
+ 11012 |  128 | a  shuffled present [ce.rC]              | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.z <= 4291 and s.y >= 3886
+ 11013 |   16 | a  shuffled present [ce.rC]              | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.z <= 4291 and s.y >= 3886
+ 11021 | 1024 | a  sorted 3886..4909 [ce.rC]             | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.x between 3886 and 4909
+ 11022 |  128 | a  sorted 3886..4909 [ce.rC]             | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.x between 3886 and 4909
+ 11023 |   16 | a  sorted 3886..4909 [ce.rC]             | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y where s.x between 3886 and 4909
+ 11031 | 1024 | a  shuffled present e<=600 [ce.rC]       | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
+ 11032 |  128 | a  shuffled present e<=600 [ce.rC]       | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
+ 11033 |   16 | a  shuffled present e<=600 [ce.rC]       | select s.id, r.d from ce.s s join ce.rC r on r.a = s.y and r.e <= 600 where s.z <= 4291 and s.y >= 3886
+ 11041 | 1024 | pk shuffled z<=1024 [ce.rC]              | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.z <= 1024
+ 11042 |  128 | pk shuffled z<=1024 [ce.rC]              | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.z <= 1024
+ 11043 |   16 | pk shuffled z<=1024 [ce.rC]              | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.z <= 1024
+ 11051 | 1024 | pk sorted x<=1024 [ce.rC]                | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.x <= 1024
+ 11052 |  128 | pk sorted x<=1024 [ce.rC]                | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.x <= 1024
+ 11053 |   16 | pk sorted x<=1024 [ce.rC]                | select s.id, r.d from ce.s s join ce.rC r on r.pk = s.y where s.x <= 1024
+ 11061 | 1024 | b  shuffled z<=1024 [ce.rC]              | select s.id, r.d from ce.s s join ce.rC r on r.b = s.x where s.z <= 1024
+ 11062 |  128 | b  shuffled z<=1024 [ce.rC]              | select s.id, r.d from ce.s s join ce.rC r on r.b = s.x where s.z <= 1024
+ 11063 |   16 | b  shuffled z<=1024 [ce.rC]              | select s.id, r.d from ce.s s join ce.rC r on r.b = s.x where s.z <= 1024
+ 20011 | 1024 | g,h shuffled z<=1024 [ce.r3]             | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.z <= 1024
+ 20012 |  128 | g,h shuffled z<=1024 [ce.r3]             | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.z <= 1024
+ 20013 |   16 | g,h shuffled z<=1024 [ce.r3]             | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.z <= 1024
+ 20021 | 1024 | g,h sorted id<=1024 [ce.r3]              | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 20022 |  128 | g,h sorted id<=1024 [ce.r3]              | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 20023 |   16 | g,h sorted id<=1024 [ce.r3]              | select s.id, r.d from ce.s3 s join ce.r3 r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 21011 | 1024 | g,h shuffled z<=1024 [ce.r3C]            | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.z <= 1024
+ 21012 |  128 | g,h shuffled z<=1024 [ce.r3C]            | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.z <= 1024
+ 21013 |   16 | g,h shuffled z<=1024 [ce.r3C]            | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.z <= 1024
+ 21021 | 1024 | g,h sorted id<=1024 [ce.r3C]             | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 21022 |  128 | g,h sorted id<=1024 [ce.r3C]             | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 21023 |   16 | g,h sorted id<=1024 [ce.r3C]             | select s.id, r.d from ce.s3 s join ce.r3C r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 22011 | 1024 | g,h shuffled z<=1024 [ce.r3H]            | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.z <= 1024
+ 22012 |  128 | g,h shuffled z<=1024 [ce.r3H]            | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.z <= 1024
+ 22013 |   16 | g,h shuffled z<=1024 [ce.r3H]            | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.z <= 1024
+ 22021 | 1024 | g,h sorted id<=1024 [ce.r3H]             | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 22022 |  128 | g,h sorted id<=1024 [ce.r3H]             | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 22023 |   16 | g,h sorted id<=1024 [ce.r3H]             | select s.id, r.d from ce.s3 s join ce.r3H r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 30021 | 1024 | g,h sorted id<=1024 [ce.r2]              | select s.id, r.d from ce.s2 s join ce.r2 r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 30022 |  128 | g,h sorted id<=1024 [ce.r2]              | select s.id, r.d from ce.s2 s join ce.r2 r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 30023 |   16 | g,h sorted id<=1024 [ce.r2]              | select s.id, r.d from ce.s2 s join ce.r2 r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 31021 | 1024 | g,h sorted id<=1024 [ce.r2C]             | select s.id, r.d from ce.s2 s join ce.r2C r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 31022 |  128 | g,h sorted id<=1024 [ce.r2C]             | select s.id, r.d from ce.s2 s join ce.r2C r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 31023 |   16 | g,h sorted id<=1024 [ce.r2C]             | select s.id, r.d from ce.s2 s join ce.r2C r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 32021 | 1024 | g,h sorted id<=1024 [ce.r2H]             | select s.id, r.d from ce.s2 s join ce.r2H r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 32022 |  128 | g,h sorted id<=1024 [ce.r2H]             | select s.id, r.d from ce.s2 s join ce.r2H r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 32023 |   16 | g,h sorted id<=1024 [ce.r2H]             | select s.id, r.d from ce.s2 s join ce.r2H r on r.g = s.g and r.h = s.h where s.id <= 1024
+ 40021 | 1024 | g,h,m sorted [ce.r5]                     | select s.id, r.d from ce.s5 s join ce.r5 r on r.g = s.g and r.h = s.h and r.m = s.m
+ 40022 |  128 | g,h,m sorted [ce.r5]                     | select s.id, r.d from ce.s5 s join ce.r5 r on r.g = s.g and r.h = s.h and r.m = s.m
+ 40023 |   16 | g,h,m sorted [ce.r5]                     | select s.id, r.d from ce.s5 s join ce.r5 r on r.g = s.g and r.h = s.h and r.m = s.m
+ 50011 | 1024 | h, g = 2 shuffled z<=1024 [ce.r6]        | select s.id, r.d from ce.s s join ce.r6 r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 50012 |  128 | h, g = 2 shuffled z<=1024 [ce.r6]        | select s.id, r.d from ce.s s join ce.r6 r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 50013 |   16 | h, g = 2 shuffled z<=1024 [ce.r6]        | select s.id, r.d from ce.s s join ce.r6 r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 50021 | 1024 | h, g in (1, 3) shuffled z<=1024 [ce.r6]  | select s.id, r.d from ce.s s join ce.r6 r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+ 50022 |  128 | h, g in (1, 3) shuffled z<=1024 [ce.r6]  | select s.id, r.d from ce.s s join ce.r6 r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+ 50023 |   16 | h, g in (1, 3) shuffled z<=1024 [ce.r6]  | select s.id, r.d from ce.s s join ce.r6 r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+ 51011 | 1024 | h, g = 2 shuffled z<=1024 [ce.r6C]       | select s.id, r.d from ce.s s join ce.r6C r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 51012 |  128 | h, g = 2 shuffled z<=1024 [ce.r6C]       | select s.id, r.d from ce.s s join ce.r6C r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 51013 |   16 | h, g = 2 shuffled z<=1024 [ce.r6C]       | select s.id, r.d from ce.s s join ce.r6C r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 51021 | 1024 | h, g in (1, 3) shuffled z<=1024 [ce.r6C] | select s.id, r.d from ce.s s join ce.r6C r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+ 51022 |  128 | h, g in (1, 3) shuffled z<=1024 [ce.r6C] | select s.id, r.d from ce.s s join ce.r6C r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+ 51023 |   16 | h, g in (1, 3) shuffled z<=1024 [ce.r6C] | select s.id, r.d from ce.s s join ce.r6C r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+ 52011 | 1024 | h, g = 2 shuffled z<=1024 [ce.r6H]       | select s.id, r.d from ce.s s join ce.r6H r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 52012 |  128 | h, g = 2 shuffled z<=1024 [ce.r6H]       | select s.id, r.d from ce.s s join ce.r6H r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 52013 |   16 | h, g = 2 shuffled z<=1024 [ce.r6H]       | select s.id, r.d from ce.s s join ce.r6H r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 52021 | 1024 | h, g in (1, 3) shuffled z<=1024 [ce.r6H] | select s.id, r.d from ce.s s join ce.r6H r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+ 52022 |  128 | h, g in (1, 3) shuffled z<=1024 [ce.r6H] | select s.id, r.d from ce.s s join ce.r6H r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+ 52023 |   16 | h, g in (1, 3) shuffled z<=1024 [ce.r6H] | select s.id, r.d from ce.s s join ce.r6H r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+ 53011 | 1024 | h, g = 2 shuffled z<=1024 [ce.r6R]       | select s.id, r.d from ce.s s join ce.r6R r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 53012 |  128 | h, g = 2 shuffled z<=1024 [ce.r6R]       | select s.id, r.d from ce.s s join ce.r6R r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 53013 |   16 | h, g = 2 shuffled z<=1024 [ce.r6R]       | select s.id, r.d from ce.s s join ce.r6R r on r.h = s.id where r.g = 2 and s.z <= 1024
+ 53021 | 1024 | h, g in (1, 3) shuffled z<=1024 [ce.r6R] | select s.id, r.d from ce.s s join ce.r6R r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+ 53022 |  128 | h, g in (1, 3) shuffled z<=1024 [ce.r6R] | select s.id, r.d from ce.s s join ce.r6R r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+ 53023 |   16 | h, g in (1, 3) shuffled z<=1024 [ce.r6R] | select s.id, r.d from ce.s s join ce.r6R r on r.h = s.id where r.g in (1, 3) and s.z <= 1024
+(90 rows)
 
 -- Plan validation: every query plans the batched inner scan it is meant to
--- (Index Cond lists the batch, a ROW for the two-column key).
+-- (Index Cond lists the batch, a ROW where the batch covers more than one
+-- column of the key).
 select q.qid, n->>'Node Type' node_type, n->>'Index Name' index_name,
        n->>'Index Cond' index_cond
 from bnl_inner_queries q, lateral bnl_inner_node(q.bs, q.query, false) n
@@ -252,15 +299,39 @@ order by q.qid;
  40021 | Index Scan | r5_pkey    | (ROW(g, h, m) = ANY (ARRAY[ROW(s.g, s.h, s.m), ROW($1, $1025, $2049), ROW($2, $1026, $2050), ..., ROW($1023, $2047, $3071)]))
  40022 | Index Scan | r5_pkey    | (ROW(g, h, m) = ANY (ARRAY[ROW(s.g, s.h, s.m), ROW($1, $129, $257), ROW($2, $130, $258), ..., ROW($127, $255, $383)]))
  40023 | Index Scan | r5_pkey    | (ROW(g, h, m) = ANY (ARRAY[ROW(s.g, s.h, s.m), ROW($1, $17, $33), ROW($2, $18, $34), ..., ROW($15, $31, $47)]))
-(66 rows)
+ 50011 | Index Scan | r6_pkey    | ((h = ANY (ARRAY[s.id, $1, $2, ..., $1023])) AND (g = 2))
+ 50012 | Index Scan | r6_pkey    | ((h = ANY (ARRAY[s.id, $1, $2, ..., $127])) AND (g = 2))
+ 50013 | Index Scan | r6_pkey    | ((h = ANY (ARRAY[s.id, $1, $2, ..., $15])) AND (g = 2))
+ 50021 | Index Scan | r6_pkey    | ((h = ANY (ARRAY[s.id, $1, $2, ..., $1023])) AND (g = ANY ('{1,3}'::integer[])))
+ 50022 | Index Scan | r6_pkey    | ((h = ANY (ARRAY[s.id, $1, $2, ..., $127])) AND (g = ANY ('{1,3}'::integer[])))
+ 50023 | Index Scan | r6_pkey    | ((h = ANY (ARRAY[s.id, $1, $2, ..., $15])) AND (g = ANY ('{1,3}'::integer[])))
+ 51011 | Index Scan | r6c_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $1023])) AND (g = 2))
+ 51012 | Index Scan | r6c_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $127])) AND (g = 2))
+ 51013 | Index Scan | r6c_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $15])) AND (g = 2))
+ 51021 | Index Scan | r6c_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $1023])) AND (g = ANY ('{1,3}'::integer[])))
+ 51022 | Index Scan | r6c_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $127])) AND (g = ANY ('{1,3}'::integer[])))
+ 51023 | Index Scan | r6c_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $15])) AND (g = ANY ('{1,3}'::integer[])))
+ 52011 | Index Scan | r6h_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $1023])) AND (g = 2))
+ 52012 | Index Scan | r6h_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $127])) AND (g = 2))
+ 52013 | Index Scan | r6h_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $15])) AND (g = 2))
+ 52021 | Index Scan | r6h_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $1023])) AND (g = ANY ('{1,3}'::integer[])))
+ 52022 | Index Scan | r6h_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $127])) AND (g = ANY ('{1,3}'::integer[])))
+ 52023 | Index Scan | r6h_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $15])) AND (g = ANY ('{1,3}'::integer[])))
+ 53011 | Index Scan | r6r_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $1023])) AND (g = 2))
+ 53012 | Index Scan | r6r_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $127])) AND (g = 2))
+ 53013 | Index Scan | r6r_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $15])) AND (g = 2))
+ 53021 | Index Scan | r6r_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $1023])) AND (g = ANY ('{1,3}'::integer[])))
+ 53022 | Index Scan | r6r_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $127])) AND (g = ANY ('{1,3}'::integer[])))
+ 53023 | Index Scan | r6r_pkey   | ((h = ANY (ARRAY[s.id, $1, $2, ..., $15])) AND (g = ANY ('{1,3}'::integer[])))
+(90 rows)
 
 -- Per-batch estimates of the inner scan against the measured per-batch
 -- averages (see check_bnl_inner_estimates).  Rows and read requests are exact
 -- counts; seeks and nexts move with the memtable/SST layout, by far less than
 -- the tolerance.  Every row estimate and every request estimate passes.  The
 -- report lists only the cases with a failing estimate: the a cases (...10 to
--- ...30) and the shuffled primary key in batches of 16 (...43) pass every
--- estimate and are left out.
+-- ...30), the shuffled primary key in batches of 16 (...43) and h with g = 2
+-- in batches of 16 (5xx13) pass every estimate and are left out.
 --
 -- a (...10 to ...30): 10 rows per key, so the scan reaches most rows with
 -- nexts.  The estimate charges 8% to 10% more seeks and 2% to 5% more nexts
@@ -298,56 +369,95 @@ order by q.qid;
 -- h, and its estimates and its scan match ce.r3's in key order: one target
 -- per tuple of the batch against 16 seeks per batch, so the seek estimate
 -- passes for the batches of 16 only, and the next estimate fails.
+--
+-- h with g = 2 (5xx1x): the constant leaves one row per key, and the
+-- estimates match pk's: a seek and two nexts per key, and the seek estimate
+-- passes.  In the batches of 1024 and 128, the scan takes about one next per
+-- key on the range keys and about three on the hash key ce.r6H, so the next
+-- estimate fails except in the batches of 16.
+--
+-- h with g in (1, 3) (5xx2x): two rows per key.  On ce.r6, ce.r6C and
+-- ce.r6H, whose key leads with g, the estimate counts a seek and two nexts
+-- per pair of the batch, as for the two-column keys above.  The scan seeks
+-- about once per two pairs on the range keys and 0.7 times per pair on the
+-- hash key in a batch of 1024, so the seek estimate fails there.  It takes
+-- 2.4 nexts per pair in the batches of 1024 on the range keys, where the next
+-- estimate passes, and 2.7 to 2.9 in the others, where it fails.  On ce.r6R,
+-- whose key is (h, g), the estimate counts a seek and two nexts per key of
+-- the batch, half as many as on ce.r6.  The scan seeks 810 times for the 1024
+-- keys of a batch, so the seek estimate fails there, and takes about as many
+-- nexts as on ce.r6 (4904 against 4957 in a batch of 1024), so the next
+-- estimate fails at every batch size.
 select qid, descr, batches,
        "Row Estimates", "Roundtrip Estimates", "Seek Estimates", "Next Estimates"
 from check_bnl_inner_estimates
 where 'failed' in ("Row Estimates", "Roundtrip Estimates", "Seek Estimates",
                    "Next Estimates")
 order by qid;
-  qid  |             descr             | batches | Row Estimates | Roundtrip Estimates | Seek Estimates | Next Estimates 
--------+-------------------------------+---------+---------------+---------------------+----------------+----------------
- 10041 | pk shuffled z<=1024 [ce.r]    |       1 | passed        | passed              | passed         | failed
- 10042 | pk shuffled z<=1024 [ce.r]    |       8 | passed        | passed              | passed         | failed
- 10051 | pk sorted x<=1024 [ce.r]      |       1 | passed        | passed              | passed         | failed
- 10052 | pk sorted x<=1024 [ce.r]      |       8 | passed        | passed              | passed         | failed
- 10053 | pk sorted x<=1024 [ce.r]      |      64 | passed        | passed              | passed         | failed
- 10061 | b  shuffled z<=1024 [ce.r]    |       1 | passed        | passed              | failed         | passed
- 10062 | b  shuffled z<=1024 [ce.r]    |       8 | passed        | passed              | passed         | failed
- 10063 | b  shuffled z<=1024 [ce.r]    |      64 | passed        | passed              | passed         | failed
- 11041 | pk shuffled z<=1024 [ce.rC]   |       1 | passed        | passed              | passed         | failed
- 11042 | pk shuffled z<=1024 [ce.rC]   |       8 | passed        | passed              | passed         | failed
- 11051 | pk sorted x<=1024 [ce.rC]     |       1 | passed        | passed              | passed         | failed
- 11052 | pk sorted x<=1024 [ce.rC]     |       8 | passed        | passed              | passed         | failed
- 11053 | pk sorted x<=1024 [ce.rC]     |      64 | passed        | passed              | passed         | failed
- 11061 | b  shuffled z<=1024 [ce.rC]   |       1 | passed        | passed              | failed         | passed
- 11062 | b  shuffled z<=1024 [ce.rC]   |       8 | passed        | passed              | passed         | failed
- 11063 | b  shuffled z<=1024 [ce.rC]   |      64 | passed        | passed              | passed         | failed
- 20011 | g,h shuffled z<=1024 [ce.r3]  |       1 | passed        | passed              | failed         | passed
- 20012 | g,h shuffled z<=1024 [ce.r3]  |       8 | passed        | passed              | passed         | failed
- 20013 | g,h shuffled z<=1024 [ce.r3]  |      64 | passed        | passed              | passed         | failed
- 20021 | g,h sorted id<=1024 [ce.r3]   |       1 | passed        | passed              | failed         | failed
- 20022 | g,h sorted id<=1024 [ce.r3]   |       8 | passed        | passed              | failed         | failed
- 20023 | g,h sorted id<=1024 [ce.r3]   |      64 | passed        | passed              | passed         | failed
- 21011 | g,h shuffled z<=1024 [ce.r3C] |       1 | passed        | passed              | failed         | passed
- 21012 | g,h shuffled z<=1024 [ce.r3C] |       8 | passed        | passed              | passed         | failed
- 21013 | g,h shuffled z<=1024 [ce.r3C] |      64 | passed        | passed              | passed         | failed
- 21021 | g,h sorted id<=1024 [ce.r3C]  |       1 | passed        | passed              | failed         | failed
- 21022 | g,h sorted id<=1024 [ce.r3C]  |       8 | passed        | passed              | failed         | failed
- 21023 | g,h sorted id<=1024 [ce.r3C]  |      64 | passed        | passed              | passed         | failed
- 22011 | g,h shuffled z<=1024 [ce.r3H] |       1 | passed        | passed              | failed         | failed
- 22012 | g,h shuffled z<=1024 [ce.r3H] |       8 | passed        | passed              | passed         | failed
- 22021 | g,h sorted id<=1024 [ce.r3H]  |       1 | passed        | passed              | failed         | failed
- 22022 | g,h sorted id<=1024 [ce.r3H]  |       8 | passed        | passed              | passed         | failed
- 30021 | g,h sorted id<=1024 [ce.r2]   |       1 | passed        | passed              | failed         | failed
- 30022 | g,h sorted id<=1024 [ce.r2]   |       8 | passed        | passed              | failed         | failed
- 30023 | g,h sorted id<=1024 [ce.r2]   |      64 | passed        | passed              | failed         | failed
- 31021 | g,h sorted id<=1024 [ce.r2C]  |       1 | passed        | passed              | failed         | failed
- 31022 | g,h sorted id<=1024 [ce.r2C]  |       8 | passed        | passed              | failed         | failed
- 31023 | g,h sorted id<=1024 [ce.r2C]  |      64 | passed        | passed              | failed         | failed
- 32021 | g,h sorted id<=1024 [ce.r2H]  |       1 | passed        | passed              | passed         | failed
- 32022 | g,h sorted id<=1024 [ce.r2H]  |       8 | passed        | passed              | passed         | failed
- 40021 | g,h,m sorted [ce.r5]          |       1 | passed        | passed              | failed         | failed
- 40022 | g,h,m sorted [ce.r5]          |       8 | passed        | passed              | failed         | failed
- 40023 | g,h,m sorted [ce.r5]          |      64 | passed        | passed              | passed         | failed
-(43 rows)
+  qid  |                  descr                   | batches | Row Estimates | Roundtrip Estimates | Seek Estimates | Next Estimates 
+-------+------------------------------------------+---------+---------------+---------------------+----------------+----------------
+ 10041 | pk shuffled z<=1024 [ce.r]               |       1 | passed        | passed              | passed         | failed
+ 10042 | pk shuffled z<=1024 [ce.r]               |       8 | passed        | passed              | passed         | failed
+ 10051 | pk sorted x<=1024 [ce.r]                 |       1 | passed        | passed              | passed         | failed
+ 10052 | pk sorted x<=1024 [ce.r]                 |       8 | passed        | passed              | passed         | failed
+ 10053 | pk sorted x<=1024 [ce.r]                 |      64 | passed        | passed              | passed         | failed
+ 10061 | b  shuffled z<=1024 [ce.r]               |       1 | passed        | passed              | failed         | passed
+ 10062 | b  shuffled z<=1024 [ce.r]               |       8 | passed        | passed              | passed         | failed
+ 10063 | b  shuffled z<=1024 [ce.r]               |      64 | passed        | passed              | passed         | failed
+ 11041 | pk shuffled z<=1024 [ce.rC]              |       1 | passed        | passed              | passed         | failed
+ 11042 | pk shuffled z<=1024 [ce.rC]              |       8 | passed        | passed              | passed         | failed
+ 11051 | pk sorted x<=1024 [ce.rC]                |       1 | passed        | passed              | passed         | failed
+ 11052 | pk sorted x<=1024 [ce.rC]                |       8 | passed        | passed              | passed         | failed
+ 11053 | pk sorted x<=1024 [ce.rC]                |      64 | passed        | passed              | passed         | failed
+ 11061 | b  shuffled z<=1024 [ce.rC]              |       1 | passed        | passed              | failed         | passed
+ 11062 | b  shuffled z<=1024 [ce.rC]              |       8 | passed        | passed              | passed         | failed
+ 11063 | b  shuffled z<=1024 [ce.rC]              |      64 | passed        | passed              | passed         | failed
+ 20011 | g,h shuffled z<=1024 [ce.r3]             |       1 | passed        | passed              | failed         | passed
+ 20012 | g,h shuffled z<=1024 [ce.r3]             |       8 | passed        | passed              | passed         | failed
+ 20013 | g,h shuffled z<=1024 [ce.r3]             |      64 | passed        | passed              | passed         | failed
+ 20021 | g,h sorted id<=1024 [ce.r3]              |       1 | passed        | passed              | failed         | failed
+ 20022 | g,h sorted id<=1024 [ce.r3]              |       8 | passed        | passed              | failed         | failed
+ 20023 | g,h sorted id<=1024 [ce.r3]              |      64 | passed        | passed              | passed         | failed
+ 21011 | g,h shuffled z<=1024 [ce.r3C]            |       1 | passed        | passed              | failed         | passed
+ 21012 | g,h shuffled z<=1024 [ce.r3C]            |       8 | passed        | passed              | passed         | failed
+ 21013 | g,h shuffled z<=1024 [ce.r3C]            |      64 | passed        | passed              | passed         | failed
+ 21021 | g,h sorted id<=1024 [ce.r3C]             |       1 | passed        | passed              | failed         | failed
+ 21022 | g,h sorted id<=1024 [ce.r3C]             |       8 | passed        | passed              | failed         | failed
+ 21023 | g,h sorted id<=1024 [ce.r3C]             |      64 | passed        | passed              | passed         | failed
+ 22011 | g,h shuffled z<=1024 [ce.r3H]            |       1 | passed        | passed              | failed         | failed
+ 22012 | g,h shuffled z<=1024 [ce.r3H]            |       8 | passed        | passed              | passed         | failed
+ 22021 | g,h sorted id<=1024 [ce.r3H]             |       1 | passed        | passed              | failed         | failed
+ 22022 | g,h sorted id<=1024 [ce.r3H]             |       8 | passed        | passed              | passed         | failed
+ 30021 | g,h sorted id<=1024 [ce.r2]              |       1 | passed        | passed              | failed         | failed
+ 30022 | g,h sorted id<=1024 [ce.r2]              |       8 | passed        | passed              | failed         | failed
+ 30023 | g,h sorted id<=1024 [ce.r2]              |      64 | passed        | passed              | failed         | failed
+ 31021 | g,h sorted id<=1024 [ce.r2C]             |       1 | passed        | passed              | failed         | failed
+ 31022 | g,h sorted id<=1024 [ce.r2C]             |       8 | passed        | passed              | failed         | failed
+ 31023 | g,h sorted id<=1024 [ce.r2C]             |      64 | passed        | passed              | failed         | failed
+ 32021 | g,h sorted id<=1024 [ce.r2H]             |       1 | passed        | passed              | passed         | failed
+ 32022 | g,h sorted id<=1024 [ce.r2H]             |       8 | passed        | passed              | passed         | failed
+ 40021 | g,h,m sorted [ce.r5]                     |       1 | passed        | passed              | failed         | failed
+ 40022 | g,h,m sorted [ce.r5]                     |       8 | passed        | passed              | failed         | failed
+ 40023 | g,h,m sorted [ce.r5]                     |      64 | passed        | passed              | passed         | failed
+ 50011 | h, g = 2 shuffled z<=1024 [ce.r6]        |       1 | passed        | passed              | passed         | failed
+ 50012 | h, g = 2 shuffled z<=1024 [ce.r6]        |       8 | passed        | passed              | passed         | failed
+ 50021 | h, g in (1, 3) shuffled z<=1024 [ce.r6]  |       1 | passed        | passed              | failed         | passed
+ 50022 | h, g in (1, 3) shuffled z<=1024 [ce.r6]  |       8 | passed        | passed              | passed         | failed
+ 50023 | h, g in (1, 3) shuffled z<=1024 [ce.r6]  |      64 | passed        | passed              | passed         | failed
+ 51011 | h, g = 2 shuffled z<=1024 [ce.r6C]       |       1 | passed        | passed              | passed         | failed
+ 51012 | h, g = 2 shuffled z<=1024 [ce.r6C]       |       8 | passed        | passed              | passed         | failed
+ 51021 | h, g in (1, 3) shuffled z<=1024 [ce.r6C] |       1 | passed        | passed              | failed         | passed
+ 51022 | h, g in (1, 3) shuffled z<=1024 [ce.r6C] |       8 | passed        | passed              | passed         | failed
+ 51023 | h, g in (1, 3) shuffled z<=1024 [ce.r6C] |      64 | passed        | passed              | passed         | failed
+ 52011 | h, g = 2 shuffled z<=1024 [ce.r6H]       |       1 | passed        | passed              | passed         | failed
+ 52012 | h, g = 2 shuffled z<=1024 [ce.r6H]       |       8 | passed        | passed              | passed         | failed
+ 52021 | h, g in (1, 3) shuffled z<=1024 [ce.r6H] |       1 | passed        | passed              | failed         | failed
+ 52022 | h, g in (1, 3) shuffled z<=1024 [ce.r6H] |       8 | passed        | passed              | passed         | failed
+ 52023 | h, g in (1, 3) shuffled z<=1024 [ce.r6H] |      64 | passed        | passed              | passed         | failed
+ 53011 | h, g = 2 shuffled z<=1024 [ce.r6R]       |       1 | passed        | passed              | passed         | failed
+ 53012 | h, g = 2 shuffled z<=1024 [ce.r6R]       |       8 | passed        | passed              | passed         | failed
+ 53021 | h, g in (1, 3) shuffled z<=1024 [ce.r6R] |       1 | passed        | passed              | failed         | failed
+ 53022 | h, g in (1, 3) shuffled z<=1024 [ce.r6R] |       8 | passed        | passed              | passed         | failed
+ 53023 | h, g in (1, 3) shuffled z<=1024 [ce.r6R] |      64 | passed        | passed              | passed         | failed
+(63 rows)
 

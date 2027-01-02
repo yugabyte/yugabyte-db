@@ -142,5 +142,8 @@ extern OpExpr *yb_create_derived_clause(Expr *inferrable_expr,
 extern RestrictInfo *yb_make_derived_restrictinfo(PlannerInfo *root,
 												  OpExpr *clause);
 extern Node *yb_safely_fold_substituted(PlannerInfo *root, Expr *substituted);
+extern List *yb_get_append_prmquals(PlannerInfo *root, Path *path,
+									Relids batchedrelids);
+extern ScalarArrayOpExpr *yb_make_batched_saop(OpExpr *opexpr, List *elems);
 
 #endif							/* PLANMAIN_H */
