@@ -12,6 +12,8 @@ import {
 } from '@yugabyte-ui-library/core';
 import { QUERY_KEY, api } from '@app/redesign/features/universe/universe-form/utils/api';
 import {
+  BaselineDiskLimitExceeded,
+  getBaselineDiskLimitWarnings,
   getDeviceInfoFromInstance,
   getIopsByStorageType,
   getStorageTypeOptions,
@@ -205,6 +207,8 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
 
   //render
   if (!instance) return null;
+
+  const limitWarnings = getBaselineDiskLimitWarnings(instance, fieldValue);
 
   const { volumeDetailsList } = instance?.instanceTypeDetails;
   const { volumeType } = volumeDetailsList[0];
@@ -492,9 +496,32 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
               flexShrink: 0
             })}
           >
-            {t('createUniverseV2.instanceSettings.throughputUnit')}
+            {provider?.code === CloudType.aws
+              ? t('createUniverseV2.instanceSettings.throughputUnitAws')
+              : t('createUniverseV2.instanceSettings.throughputUnit')}
           </Box>
         </Box>
+      </Box>
+    );
+  };
+
+  const renderBaselineLimitWarning = (
+    exceeded: BaselineDiskLimitExceeded | undefined,
+    messageKey: string
+  ) => {
+    if (!exceeded) return null;
+    return (
+      <Box mt={1} sx={{ maxWidth: 480 }}>
+        <YBHelper variant={YBHelperVariants.WARNING}>
+          {t(messageKey, {
+            requested: exceeded.requested,
+            baseline: Math.floor(exceeded.baseline),
+            unit:
+              provider?.code === CloudType.aws
+                ? t('createUniverseV2.instanceSettings.throughputUnitAws')
+                : t('createUniverseV2.instanceSettings.throughputUnit')
+          })}
+        </YBHelper>
       </Box>
     );
   };
@@ -532,7 +559,19 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
               {fieldValue.storageType && !isGcpDedicatedUniverse && (
                 <Box display="flex" width="100%" flexDirection="column">
                   {renderDiskIops()}
+                  {renderBaselineLimitWarning(
+                    limitWarnings.iops,
+                    provider?.code === CloudType.aws
+                      ? 'createUniverseV2.instanceSettings.baselineIopsExceededAws'
+                      : 'createUniverseV2.instanceSettings.baselineIopsExceeded'
+                  )}
                   {renderThroughput()}
+                  {renderBaselineLimitWarning(
+                    limitWarnings.throughput,
+                    provider?.code === CloudType.aws
+                      ? 'createUniverseV2.instanceSettings.baselineThroughputExceededAws'
+                      : 'createUniverseV2.instanceSettings.baselineThroughputExceeded'
+                  )}
                 </Box>
               )}
             </Box>

@@ -198,7 +198,7 @@ export function ProviderInstanceSummaryCard({ provider, settings, showMaster = f
               {isAws && device?.throughput != null ? (
                 <Field
                   label={t('provisionedThroughputPerNode')}
-                  value={`${device.throughput} ${t('throughputUnit')}`}
+                  value={`${device.throughput} ${t('throughputUnitAws')}`}
                   width={205}
                 />
               ) : null}
