@@ -59,3 +59,24 @@ nspname
 test_new_schema
 (1 row)
 
+
+starting permutation: s1_begin s2_begin s1_ext_set_schema s2_drop_ext_schema s1_commit s2_commit s2_check_ext s2_check_ext_schema
+step s1_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s2_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step s1_ext_set_schema: ALTER EXTENSION fuzzystrmatch SET SCHEMA test_new_ext_schema;
+step s2_drop_ext_schema: DROP SCHEMA test_old_ext_schema CASCADE; <waiting ...>
+step s1_commit: COMMIT;
+step s2_drop_ext_schema: <... completed>
+step s2_commit: COMMIT;
+step s2_check_ext: SELECT nspname, (SELECT count(*) > 0 FROM pg_proc WHERE pronamespace = n.oid) AS has_functions FROM pg_extension JOIN pg_namespace n ON extnamespace = n.oid WHERE extname = 'fuzzystrmatch';
+nspname            |has_functions
+-------------------+-------------
+test_new_ext_schema|t            
+(1 row)
+
+step s2_check_ext_schema: SELECT nspname FROM pg_namespace WHERE nspname LIKE 'test%ext_schema';
+nspname            
+-------------------
+test_new_ext_schema
+(1 row)
+

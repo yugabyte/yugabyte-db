@@ -144,6 +144,10 @@ typedef struct
 {
 	ObjectAddress obj;			/* object to be deleted --- MUST BE FIRST */
 	int			subflags;		/* flags to pass down when recursing to obj */
+
+	/* YB fields */
+	HeapTuple	yb_dep_tuple;	/* copy of the pg_depend row that led to obj */
+	bool		yb_dep_changed; /* did that row change while we waited? */
 } ObjectAddressAndFlags;
 
 /* for find_expr_references_walker */
@@ -160,7 +164,8 @@ static void findDependentObjects(const ObjectAddress *object,
 								 ObjectAddressStack *stack,
 								 ObjectAddresses *targetObjects,
 								 const ObjectAddresses *pendingObjects,
-								 Relation *depRel);
+								 Relation *depRel,
+								 ObjectAddressAndFlags *yb_dep_obj);
 static void reportDependentObjects(const ObjectAddresses *targetObjects,
 								   DropBehavior behavior,
 								   int flags,
@@ -313,7 +318,8 @@ performDeletion(const ObjectAddress *object,
 						 NULL,	/* empty stack */
 						 targetObjects,
 						 NULL,	/* no pendingObjects */
-						 &depRel);
+						 &depRel,
+						 NULL /* yb_dep_obj */ );
 
 	/*
 	 * Check if deletion is allowed, and report about cascaded deletes.
@@ -385,7 +391,8 @@ performMultipleDeletions(const ObjectAddresses *objects,
 							 NULL,	/* empty stack */
 							 targetObjects,
 							 objects,
-							 &depRel);
+							 &depRel,
+							 NULL /* yb_dep_obj */ );
 	}
 
 	/*
@@ -440,6 +447,10 @@ performMultipleDeletions(const ObjectAddresses *objects,
  * Note: objflags describes the reason for visiting this particular object
  * at this time, and is not passed down when recursing.  The flags argument
  * is passed down, since it describes what we're doing overall.
+ *
+ * YB: yb_dep_obj is the caller's entry for the dependent object that this
+ * visit started from (NULL for external callers).  It is 'object' itself, or,
+ * when we are visiting an owning object, the member that led us to it.
  */
 static void
 findDependentObjects(const ObjectAddress *object,
@@ -448,7 +459,8 @@ findDependentObjects(const ObjectAddress *object,
 					 ObjectAddressStack *stack,
 					 ObjectAddresses *targetObjects,
 					 const ObjectAddresses *pendingObjects,
-					 Relation *depRel)
+					 Relation *depRel,
+					 ObjectAddressAndFlags *yb_dep_obj)
 {
 	ScanKeyData key[3];
 	int			nkeys;
@@ -688,6 +700,31 @@ findDependentObjects(const ObjectAddress *object,
 				}
 
 				/*
+				 * YB: The dependency that led us to the member object might
+				 * have changed too.  ALTER EXTENSION ... SET SCHEMA locks the
+				 * extension but not its members, so when dropping the old
+				 * schema we can collect a member from its old pg_depend row
+				 * without waiting, and wait only for the extension.  The
+				 * member's link to the extension, checked above, is the same
+				 * after the move, so also check the row we came from, and
+				 * leave both objects alone if it changed.
+				 *
+				 * Upstream has the same gap, but CREATE EXTENSION inserts the
+				 * extension's own row first, and heap order makes the scan
+				 * return it first, so upstream waits before collecting any
+				 * member (unless an earlier SET SCHEMA reordered the rows).
+				 * YB returns the rows in random order.
+				 */
+				if (yb_dep_obj && yb_dep_obj->yb_dep_tuple &&
+					!systable_recheck_tuple(scan, yb_dep_obj->yb_dep_tuple))
+				{
+					yb_dep_obj->yb_dep_changed = true;
+					systable_endscan(scan);
+					ReleaseDeletionLock(&otherObject);
+					return;
+				}
+
+				/*
 				 * One way or the other, we're done with the scan; might as
 				 * well close it down before recursing, to reduce peak
 				 * resource consumption.
@@ -711,7 +748,15 @@ findDependentObjects(const ObjectAddress *object,
 									 stack,
 									 targetObjects,
 									 pendingObjects,
-									 depRel);
+									 depRel,
+									 yb_dep_obj);
+
+				/*
+				 * YB: The recursion skipped the owning object because the
+				 * member that led to it is no longer ours to delete.
+				 */
+				if (yb_dep_obj && yb_dep_obj->yb_dep_changed)
+					return;
 
 				/*
 				 * The current target object should have been added to
@@ -934,6 +979,10 @@ findDependentObjects(const ObjectAddress *object,
 
 		dependentObjects[numDependentObjects].obj = otherObject;
 		dependentObjects[numDependentObjects].subflags = subflags;
+		/* YB: systable_recheck_tuple() needs no open scan on YB relations */
+		dependentObjects[numDependentObjects].yb_dep_tuple =
+			IsYBRelation(*depRel) ? heap_copytuple(tup) : NULL;
+		dependentObjects[numDependentObjects].yb_dep_changed = false;
 		numDependentObjects++;
 	}
 
@@ -967,7 +1016,10 @@ findDependentObjects(const ObjectAddress *object,
 							 &mystack,
 							 targetObjects,
 							 pendingObjects,
-							 depRel);
+							 depRel,
+							 depObj);
+		if (depObj->yb_dep_tuple)
+			heap_freetuple(depObj->yb_dep_tuple);
 	}
 
 	pfree(dependentObjects);
