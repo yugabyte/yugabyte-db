@@ -129,6 +129,20 @@ DEFINE_RUNTIME_int32(load_balancer_max_concurrent_moves_per_table, -1,
 DEFINE_RUNTIME_int32(load_balancer_num_idle_runs, 5,
     "Number of idle runs of cluster balancer to deem it idle.");
 
+DEFINE_RUNTIME_bool(load_balancer_allow_normal_balancing_during_drain, false,
+    "Allow per-table and global tablet moves while replicas remain on blacklisted tablet servers. "
+    "By default those moves wait for the drain to finish, so they do not take remote bootstrap "
+    "capacity from it. Set this to keep balancing a cluster whose drain is stuck. Leader moves "
+    "are not affected.");
+
+DEFINE_RUNTIME_uint32(load_balancer_drain_max_load_above_average, 2,
+    "When moving a replica off a blacklisted or wrongly placed tablet server, only pick a "
+    "destination whose load for the table would be at most this many replicas above the average "
+    "of the tablet servers in its placement block, unless no tablet server within that bound can "
+    "host the replica. A replica waits for a later run rather than unbalance the table, which "
+    "would cost a second remote bootstrap to fix. A large value restores picking the least loaded "
+    "destination with room for another remote bootstrap.");
+
 DEFINE_test_flag(bool, load_balancer_handle_under_replicated_tablets_only, false,
                  "Limit the functionality of the cluster balancer during tests so tests can make "
                  "progress");
@@ -601,6 +615,8 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
 
   VLOG(1) << "Global state after analyzing all tablets: " << global_state_->ToString();
 
+  UpdateNormalBalancingPause(*options);
+
   bool task_added = false;
   // Output parameters are unused in the cluster balancer, but useful in testing.
   TabletId out_tablet_id;
@@ -781,7 +797,8 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
   // If we previously could balance global load, but now the LB is busy, then it is busy balancing
   // global load or doing other operations (remove, etc.). In this case, we keep global balancing
   // enabled up until we perform a non-global balancing move (see GetLoadToMove() and
-  // GetLeaderToMove()).
+  // GetLeaderToMove()), or a pause of normal balancing for a drain ends (see
+  // UpdateNormalBalancingPause()).
   // Warnings do not keep global balancing disabled, unless
   // FLAGS_load_balancer_allow_global_balancing_with_warnings is false. Tables the run skipped
   // are missing from the global load counts, MinGlobalLoadVarianceToBalance() accounts for them
@@ -1052,7 +1069,40 @@ Status ClusterLoadBalancer::AnalyzeTablets(const TableInfoPtr& table) {
     }
   }
 
+  // A table limited to leader moves (a replica on a dead tserver) does not drain this run, so it
+  // must not pause normal balancing for the others.
+  if (!state_->allow_only_leader_balancing_) {
+    global_state_->num_blacklisted_replicas_ += state_->num_blacklisted_replicas_;
+  }
   return Status::OK();
+}
+
+bool ClusterLoadBalancer::IsNormalBalancingPaused(const Options& options) const {
+  return global_state_->num_blacklisted_replicas_ > 0 && !options.kAllowNormalBalancingDuringDrain;
+}
+
+void ClusterLoadBalancer::UpdateNormalBalancingPause(const Options& options) {
+  const bool paused = IsNormalBalancingPaused(options);
+  if (paused) {
+    YB_LOG_EVERY_N_SECS(INFO, 60) << Format(
+        "Normal cluster balancing is paused while $0 tablet replicas remain on blacklisted tablet "
+        "servers. Leader balancing continues. Set "
+        "--load_balancer_allow_normal_balancing_during_drain to balance before the drain finishes.",
+        global_state_->num_blacklisted_replicas_);
+  }
+  // Tracked for the live placement only: the flag is shared by all placements, and read replica
+  // runs would otherwise reset it on every run while another placement is paused. So after a read
+  // replica drain, its global moves may start before its per-table moves are done. And since an
+  // idle read replica run can set the shared flag again, the wait is not guaranteed for the live
+  // placement either when read replicas exist.
+  if (options.type != ReplicaType::kLive) {
+    return;
+  }
+  if (!paused && normal_balancing_paused_last_run_) {
+    // Per-table moves resume this run; global moves wait until they are done again.
+    can_perform_global_operations_ = false;
+  }
+  normal_balancing_paused_last_run_ = paused;
 }
 
 Result<bool> ClusterLoadBalancer::HandleAddIfMissingPlacement(
@@ -1189,23 +1239,40 @@ Result<bool> ClusterLoadBalancer::HandleAddIfWrongPlacement(
     if (state_->tablets_over_replicated_.count(tablet_id)) {
       continue;
     }
-    if (VERIFY_RESULT(state_->CanSelectWrongPlacementReplicaToMove(
-            tablet_id, out_from_ts, out_to_ts))) {
-      *out_tablet_id = tablet_id;
-      VLOG(3) << "Found destination server " << *out_to_ts << " to move tablet replica "
-              << tablet_id << " from " << *out_from_ts;
-      RETURN_NOT_OK(AddOrMoveReplica(tablet_id, *out_from_ts, *out_to_ts,
-          Format("Add replica to replace replica on blacklisted or wrong-placement tserver $0",
-                 *out_from_ts)));
-      return true;
-    } else {
-      LOG_AND_COUNT_WARNING(
-          3 /* vlog_level */,
-          ClusterBalancerWarningType::kTabletWrongPlacement,
-          Format("Could not find a valid tserver to host tablet $0, which has replicas on "
-              "blacklisted / wrong-placement tservers. A valid tserver is one that matches the "
-              "placement information, is not blacklisted, and does not already host a copy of the "
-              "tablet.", tablet_id));
+    // A tablet this run already added a replica to (e.g. a missing one) needs nothing more now.
+    if (state_->tablets_added_.contains(tablet_id)) {
+      continue;
+    }
+    switch (VERIFY_RESULT(state_->CanSelectWrongPlacementReplicaToMove(
+                tablet_id, out_from_ts, out_to_ts))) {
+      case WrongPlacementMove::kSelected:
+        *out_tablet_id = tablet_id;
+        VLOG(3) << "Found destination server " << *out_to_ts << " to move tablet replica "
+                << tablet_id << " from " << *out_from_ts;
+        RETURN_NOT_OK(AddOrMoveReplica(tablet_id, *out_from_ts, *out_to_ts,
+            Format("Add replica to replace replica on blacklisted or wrong-placement tserver $0",
+                   *out_from_ts)));
+        return true;
+      case WrongPlacementMove::kWaiting:
+        // Counted so the balancer does not report idle while a replica still waits to drain.
+        LOG_AND_COUNT_WARNING(
+            3 /* vlog_level */,
+            ClusterBalancerWarningType::kTabletWaitingForDestination,
+            Format("Tablet $0 has a replica on a blacklisted or wrongly placed tserver that waits "
+                "for a destination: one with room for another remote bootstrap, within $1 "
+                "replicas of the average load (--load_balancer_drain_max_load_above_average), or "
+                "whose pending remove or delete of the tablet has cleared.",
+                tablet_id, state_->options_->kMaxDrainLoadAboveAverage));
+        break;
+      case WrongPlacementMove::kNoDestination:
+        LOG_AND_COUNT_WARNING(
+            3 /* vlog_level */,
+            ClusterBalancerWarningType::kTabletWrongPlacement,
+            Format("Could not find a valid tserver to host tablet $0, which has replicas on "
+                "blacklisted / wrong-placement tservers. A valid tserver is one that matches the "
+                "placement information, is not blacklisted, and does not already host a copy of "
+                "the tablet.", tablet_id));
+        break;
     }
   }
   return false;
@@ -1274,7 +1341,11 @@ Result<bool> ClusterLoadBalancer::HandleAddReplicas(
     return true;
   }
 
-  // Finally, handle normal cluster balancing.
+  // Finally, handle normal cluster balancing, which waits for blacklisted tservers to drain so it
+  // does not compete with the drain for inbound remote bootstrap slots.
+  if (IsNormalBalancingPaused(*state_->options_)) {
+    return false;
+  }
   auto move_made = VERIFY_RESULT(GetLoadToMove(out_tablet_id, out_from_ts, out_to_ts));
   if (!move_made && VLOG_IS_ON(2)) {
       VLOG(2) << "Cannot find any more tablets to move for this table, under current constraints. "
@@ -1785,8 +1856,10 @@ Result<bool> ClusterLoadBalancer::HandleRemoveIfWrongPlacement(
     TabletServerId target_uuid;
     // Prioritize blacklisted servers, if any.
     if (!tablet_meta.blacklisted_tablet_servers.empty()) {
-      target_uuid = *tablet_meta.blacklisted_tablet_servers.begin();
-      VLOG(3) << "TS " << target_uuid << " is blacklisted, removing it now";
+      target_uuid = VERIFY_RESULT(state_->BlacklistedReplicaToRemove(tablet_id));
+      if (!target_uuid.empty()) {
+        VLOG(3) << "TS " << target_uuid << " is blacklisted, removing it now";
+      }
     }
     // If no blacklisted server could be chosen, try the wrong placement ones.
     if (target_uuid.empty()) {
@@ -2046,6 +2119,7 @@ void ClusterLoadBalancer::AddTSIfBlacklisted(
     VLOG(1) << "Adding TS " << ts_desc->permanent_uuid()
             << " to server blacklist because of faulty drive";
     global_state_->blacklisted_servers_.insert(ts_desc->permanent_uuid());
+    global_state_->faulty_drive_servers_.insert(ts_desc->permanent_uuid());
   }
 }
 

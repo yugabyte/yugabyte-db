@@ -110,7 +110,7 @@ class ClusterLoadBalancerMocked : public ClusterLoadBalancer {
     }
     auto table_state = std::make_unique<PerTableLoadState>(global_state_.get());
     table_state->options_ = options;
-    table_state->check_ts_liveness_ = false;
+    table_state->check_ts_liveness_ = check_ts_liveness_;
     state_ = table_state.get();
 
     per_table_states_[table_id] = std::move(table_state);
@@ -135,6 +135,7 @@ class ClusterLoadBalancerMocked : public ClusterLoadBalancer {
   ReplicationInfoPB replication_info_;
   BlacklistPB blacklist_;
   BlacklistPB leader_blacklist_;
+  bool check_ts_liveness_ = false;
   TabletToTabletServerMap pending_add_replica_tasks_;
   TabletToTabletServerMap pending_remove_replica_tasks_;
   TabletToTabletServerMap pending_stepdown_leader_tasks_;

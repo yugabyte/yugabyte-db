@@ -31,6 +31,8 @@
 #include "yb/util/size_literals.h"
 
 DECLARE_int32(leader_balance_threshold);
+DECLARE_bool(load_balancer_allow_normal_balancing_during_drain);
+DECLARE_uint32(load_balancer_drain_max_load_above_average);
 DECLARE_int32(load_balancer_max_concurrent_tablet_remote_bootstraps);
 DECLARE_int32(load_balancer_max_concurrent_tablet_remote_bootstraps_per_table);
 DECLARE_int32(load_balancer_max_inbound_remote_bootstraps_per_tserver);
@@ -298,6 +300,14 @@ struct Options {
   // Max number of running tablet replicas that are over the configured limit.
   int kMaxOverReplicatedTabletsPerTable = FLAGS_load_balancer_max_over_replicated_tablets;
 
+  // Whether normal (per-table and global) tablet moves run while replicas remain on blacklisted
+  // tservers.
+  bool kAllowNormalBalancingDuringDrain = FLAGS_load_balancer_allow_normal_balancing_during_drain;
+
+  // How far above the average per-table load of its placement block a tserver may get from
+  // replicas moved off blacklisted or wrongly placed tservers.
+  uint32_t kMaxDrainLoadAboveAverage = FLAGS_load_balancer_drain_max_load_above_average;
+
   // Max number of over-replicated tablet peer removals to do in any one run of the load balancer.
   int kMaxConcurrentRemovals = FLAGS_load_balancer_max_concurrent_removals;
 
@@ -390,6 +400,15 @@ class GlobalLoadState {
   std::set<TabletServerId> blacklisted_servers_;
   std::set<TabletServerId> leader_blacklisted_servers_;
 
+  // The subset of blacklisted_servers_ that is there only because of a faulty drive, not because
+  // an operator blacklisted it.
+  std::set<TabletServerId> faulty_drive_servers_;
+
+  // Replicas on explicitly blacklisted tservers across the tables this run analyzed, including
+  // those whose replacement is still bootstrapping or whose removal is pending. Faulty-drive
+  // tservers are drained too but not counted: a drive failure should not pause normal balancing.
+  size_t num_blacklisted_replicas_ = 0;
+
   // List of tablet server ids that have pending deletes.
   std::unordered_map<TabletServerId, std::set<TabletId>> pending_deletes_;
 
@@ -424,6 +443,16 @@ class GlobalLoadState {
 
   friend class PerTableLoadState;
 };
+
+// Whether a tserver can host a replica of a tablet. kLater: it could, once a pending remove or
+// delete of the tablet's replica on it clears, or once this run's add of the tablet completes.
+enum class HostCheck { kNo, kLater, kYes };
+
+// Outcome of looking for a destination for a replica on a blacklisted or wrongly placed tserver.
+// kWaiting: a tserver can host it, but none can take it this run without exceeding its inbound
+// remote bootstrap limits or the drain load bound, or before a pending remove or delete of the
+// tablet on it clears.
+enum class WrongPlacementMove { kSelected, kWaiting, kNoDestination };
 
 class PerTableLoadState {
  public:
@@ -513,6 +542,16 @@ class PerTableLoadState {
   Result<bool> CanAddTabletToTabletServer(
       const TabletId& tablet_id, const TabletServerId& to_ts, const TabletServerId& from_ts);
 
+  // CanAddTabletToTabletServer without the inbound remote bootstrap limits: whether to_ts could
+  // host the replica once it has room for another remote bootstrap.
+  Result<bool> CanHostTabletOnTabletServer(
+      const TabletId& tablet_id, const TabletServerId& to_ts, const TabletServerId& from_ts);
+  Result<HostCheck> CheckHostTabletOnTabletServer(
+      const TabletId& tablet_id, const TabletServerId& to_ts, const TabletServerId& from_ts);
+
+  // The inbound remote bootstrap limits of CanAddTabletToTabletServer.
+  bool HasInboundRemoteBootstrapCapacity(const TabletId& tablet_id, const TabletServerId& to_ts);
+
   // Whether a candidate in 'to_block' (its placement block from GetValidPlacement; ignored when
   // placement_ has no blocks) must have placement_'s storage tier: true with tiered storage on
   // when some non-blacklisted tserver of this run's placement that can serve that block has
@@ -538,8 +577,16 @@ class PerTableLoadState {
   // it returns the cloud info of the TS itself.
   std::optional<CloudInfoPB> GetValidPlacement(const TabletServerId& ts_uuid);
 
-  Result<bool> CanSelectWrongPlacementReplicaToMove(
+  Result<WrongPlacementMove> CanSelectWrongPlacementReplicaToMove(
     const TabletId& tablet_id, TabletServerId* out_from_ts, TabletServerId* out_to_ts);
+
+  // Which of an over-replicated tablet's replicas on blacklisted tservers to remove, or empty if
+  // none should go. Prefers a removal candidate (over_replicated_tablet_servers, or wrongly
+  // placed): a tablet can have several blacklisted replicas, e.g. when a tserver is blacklisted in
+  // each zone and only one of them has been replaced, and removing the wrong one would leave its
+  // placement block below its minimum or another block above its maximum. Otherwise picks one no
+  // other tserver of its block can replace, presumed replaced in another block.
+  Result<TabletServerId> BlacklistedReplicaToRemove(const TabletId& tablet_id);
 
   Status AddReplica(const TabletId& tablet_id, const TabletServerId& to_ts);
 
@@ -741,6 +788,10 @@ class PerTableLoadState {
   // Running split parents about to be deleted, which are left out of the load (see
   // MarkAsSplitParent). Included in num_running_tablets_.
   int num_split_parents_ = 0;
+
+  // This table's part of GlobalLoadState::num_blacklisted_replicas_, added to it only once the
+  // table's analysis succeeds, so a table the run skips does not pause normal balancing.
+  size_t num_blacklisted_replicas_ = 0;
 
   // Average size of a running tablet in the table.
   uint64_t average_tablet_size_ = 0;

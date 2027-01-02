@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include <limits>
 #include <map>
 #include <set>
 
@@ -357,6 +358,78 @@ TEST_F(LoadBalancerMockedTest, TestWithBlacklist) {
   ASSERT_OK(TestAddLoad(placeholder, expected_from_ts, expected_to_ts));
   // Now we should have no more tablets we are able to move.
   ASSERT_NOK(TestAddLoad(placeholder, placeholder, placeholder));
+}
+
+TEST_F(LoadBalancerMockedTest, DrainWaitsForSlotInSamePlacement) {
+  PrepareTestStateMultiAz();
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_);
+  const auto ts0 = ts_descs_[0]->permanent_uuid();
+  blacklist_.add_hosts()->set_host(ts0);
+  ts_descs_.push_back(SetupTS("3333", "b"));
+  ts_descs_.push_back(SetupTS("4444", "a"));
+  GetOptions()->kMaxInboundRemoteBootstrapsPerTs = 1;
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+
+  // ts4 is the only other tserver in zone a, and its one slot goes to the first replica.
+  ASSERT_OK(TestAddLoad("", ts0, ts_descs_[4]->permanent_uuid()));
+
+  // ts3 in zone b has a free slot and room under zone b's maximum, but moving a replica there
+  // would leave zone a without one. The rest wait for ts4.
+  std::string tablet_id, from_ts, to_ts;
+  ASSERT_FALSE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+}
+
+TEST_F(LoadBalancerMockedTest, RemoveReplacedBlacklistedReplica) {
+  PrepareTestStateMultiAz();
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_);
+  // Every tablet has a replica on ts1 (zone b) and ts2 (zone c), and both are blacklisted.
+  blacklist_.add_hosts()->set_host(ts_descs_[1]->permanent_uuid());
+  blacklist_.add_hosts()->set_host(ts_descs_[2]->permanent_uuid());
+  ts_descs_.push_back(SetupTS("3333", "c"));
+  // The zone c replica of tablet 0 has been replaced on ts3.
+  AddRunningReplica(tablets_[0].get(), ts_descs_[3]);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+
+  // Removing ts1 would leave zone b without a replica. ts2 is the one ts3 replaced.
+  TestRemoveLoad(tablets_[0]->tablet_id(), ts_descs_[2]->permanent_uuid());
+}
+
+TEST_F(LoadBalancerMockedTest, DrainWaitsForPendingDeleteInSamePlacement) {
+  PrepareTestStateMultiAz();
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_);
+  const auto ts0 = ts_descs_[0]->permanent_uuid();
+  blacklist_.add_hosts()->set_host(ts0);
+  ts_descs_.push_back(SetupTS("3333", "b"));
+  ts_descs_.push_back(SetupTS("4444", "a"));
+  // ts4, the only other tserver in zone a, still has a delete of tablet 0 pending.
+  ts_descs_[4]->AddPendingTabletDelete(tablets_[0]->tablet_id());
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+
+  // The other tablets move to ts4. Tablet 0 waits for the delete to clear rather than leave zone a
+  // for ts3 in zone b.
+  std::string tablet_id, from_ts, to_ts;
+  for (size_t i = 1; i < tablets_.size(); ++i) {
+    ASSERT_TRUE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+    ASSERT_NE(tablet_id, tablets_[0]->tablet_id());
+    ASSERT_EQ(to_ts, ts_descs_[4]->permanent_uuid());
+  }
+  ASSERT_FALSE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+}
+
+TEST_F(LoadBalancerMockedTest, DrainCrossesZonesWithoutPlacementPolicy) {
+  // No placement policy: the balancer gives the table a wildcard placement block matching every
+  // tserver, so zones carry no minimum and drained replicas can go to any zone.
+  PrepareTestStateMultiAz();
+  const auto ts0 = ts_descs_[0]->permanent_uuid();
+  blacklist_.add_hosts()->set_host(ts0);
+  ts_descs_.push_back(SetupTS("3333", "a"));
+  ts_descs_.push_back(SetupTS("4444", "b"));
+  GetOptions()->kMaxInboundRemoteBootstrapsPerTs = 1;
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+
+  // Once ts3 has no free slot, the drain goes to ts4 in zone b instead of waiting for ts3.
+  ASSERT_OK(TestAddLoad("", ts0, ts_descs_[3]->permanent_uuid()));
+  ASSERT_OK(TestAddLoad("", ts0, ts_descs_[4]->permanent_uuid()));
 }
 
 TEST_F(LoadBalancerMockedTest, TestAddReplicaToTSWithPendingDelete) {
@@ -1503,6 +1576,102 @@ TEST_F(LoadBalancerMaxReplicasBlacklistMockedTest, BlacklistedMoveAllowedAtMaxPl
   ASSERT_EQ(from_ts, "a000");
 }
 
+TEST_F(LoadBalancerMaxReplicasBlacklistMockedTest, RemoveBlacklistedReplicaFromBlockOverMaximum) {
+  TSDescriptorVector tservers = {
+      SetupTS("p000", "a"), SetupTS("p001", "a"),
+      SetupTS("b000", "b"), SetupTS("b001", "b"),
+      SetupTS("c000", "c")};
+  PrepareTestState(tservers);
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_, /* num_replicas */ 3);
+  replication_info_.mutable_live_replicas()->mutable_placement_blocks(0)->set_max_num_replicas(1);
+  // Zone a is over its maximum of 1, zone b is above its minimum, and each has a blacklisted
+  // replica. b000 sorts first, but removing it would leave zone a over its maximum.
+  blacklist_.add_hosts()->set_host("p000");
+  blacklist_.add_hosts()->set_host("b000");
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  TestRemoveLoad(tablets_[0]->tablet_id(), "p000");
+}
+
+TEST_F(LoadBalancerMaxReplicasBlacklistMockedTest, KeepBlacklistedReplicaAtBlockMinimum) {
+  TSDescriptorVector tservers = {
+      SetupTS("a000", "a"), SetupTS("a001", "a"), SetupTS("b000", "b"), SetupTS("b001", "b"),
+      SetupTS("c000", "c")};
+  PrepareTestState(tservers);
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_, /* num_replicas */ 3);
+  // The tablet is over-replicated in zone b, e.g. by a move that was in flight when a000 was
+  // blacklisted. a000 is zone a's only replica and a001 can replace it, so the remove comes from
+  // zone b.
+  KeepOnlyReplicasOn(tablets_[0].get(), {"a000", "b000", "b001", "c000"});
+  blacklist_.add_hosts()->set_host("a000");
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  std::string tablet_id, from_ts;
+  ASSERT_TRUE(ASSERT_RESULT(HandleRemoveReplicas(&tablet_id, &from_ts)));
+  ASSERT_EQ(tablet_id, tablets_[0]->tablet_id());
+  ASSERT_TRUE(from_ts == "b000" || from_ts == "b001") << from_ts;
+}
+
+TEST_F(LoadBalancerMaxReplicasBlacklistMockedTest, KeepBlacklistedReplicaWhileTabletIsAdded) {
+  TSDescriptorVector tservers = {
+      SetupTS("a000", "a"), SetupTS("a001", "a"), SetupTS("b000", "b"), SetupTS("b001", "b"),
+      SetupTS("c000", "c")};
+  PrepareTestState(tservers);
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_, /* num_replicas */ 3);
+  KeepOnlyReplicasOn(tablets_[0].get(), {"a000", "b000", "b001", "c000"});
+  blacklist_.add_hosts()->set_host("a000");
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  // An add of the tablet already made this run does not mean a001 cannot replace a000, so the
+  // surplus zone b replica is the one removed.
+  MarkTabletAddedForTest(tablets_[0]->tablet_id());
+  std::string tablet_id, from_ts;
+  ASSERT_TRUE(ASSERT_RESULT(HandleRemoveReplicas(&tablet_id, &from_ts)));
+  ASSERT_TRUE(from_ts == "b000" || from_ts == "b001") << from_ts;
+}
+
+TEST_F(LoadBalancerMaxReplicasBlacklistMockedTest, RemoveFromBlockOverMaximumFirst) {
+  TSDescriptorVector tservers = {
+      SetupTS("a000", "a"), SetupTS("a001", "a"), SetupTS("b000", "b"), SetupTS("c000", "c")};
+  PrepareTestState(tservers);
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_, /* num_replicas */ 3);
+  replication_info_.mutable_live_replicas()->mutable_placement_blocks(0)->set_max_num_replicas(1);
+  // Zone a is over its maximum. b000 is blacklisted and nothing in zone b can replace it, but it
+  // was not replaced in another block either, so a zone a replica goes first.
+  blacklist_.add_hosts()->set_host("b000");
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  std::string tablet_id, from_ts;
+  ASSERT_TRUE(ASSERT_RESULT(HandleRemoveReplicas(&tablet_id, &from_ts)));
+  ASSERT_TRUE(from_ts == "a000" || from_ts == "a001") << from_ts;
+}
+
+TEST_F(LoadBalancerMaxReplicasBlacklistMockedTest, DrainFallsBackToAnotherBlockWithinMaximum) {
+  TSDescriptorVector tservers = {
+      SetupTS("a000", "a"), SetupTS("b000", "b"), SetupTS("b001", "b"), SetupTS("c000", "c")};
+  PrepareTestState(tservers);
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_, /* num_replicas */ 3);
+  KeepOnlyReplicasOn(tablets_[0].get(), {"a000", "b000", "c000"});
+  blacklist_.add_hosts()->set_host("a000");
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+
+  // Zone a has no other tserver, and zone b is under its maximum, so the replica moves to zone b.
+  std::string tablet_id, from_ts, to_ts;
+  ASSERT_TRUE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+  ASSERT_EQ(from_ts, "a000");
+  ASSERT_EQ(to_ts, "b001");
+
+  // Once the add completes, a000 is removed although zone a drops below its minimum: nothing in
+  // zone a could replace it, and removing a zone b replica would only repeat the move.
+  AddRunningReplica(tablets_[0].get(), tservers[2]);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  TestRemoveLoad(tablets_[0]->tablet_id(), "a000");
+
+  // With zone b capped at one replica, the fallback is not allowed, and a000 keeps its replica.
+  RemoveReplica(tablets_[0].get(), tservers[2]);
+  for (auto& block : *replication_info_.mutable_live_replicas()->mutable_placement_blocks()) {
+    block.set_max_num_replicas(1);
+  }
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_FALSE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+}
+
 class LoadBalancerRF5MaxReplicasManyTabletsMockedTest : public LoadBalancerRF5MockedTest {
   int NumTablets() const override { return 4; }
 };
@@ -2242,6 +2411,226 @@ TEST_F(LoadBalancerTierMigrationTest, NoNewReplicaOnTserverWithoutTheTier) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = false;
   ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
   ASSERT_TRUE(ASSERT_RESULT(CanAddTabletToTabletServer(tablet_id, new_ts_uuid, from_ts)));
+}
+
+// RF1 tables drained from one tserver, as in a scale-in: every move of a blacklisted replica is
+// a full remote bootstrap with no other replica to take its place.
+class LoadBalancerRF1DrainMockedTest : public LoadBalancerMockedTest {
+ protected:
+  int NumReplicas() const override { return 1; }
+  int NumTablets() const override { return 16; }
+
+  // ts0 holds every tablet and is blacklisted; ts1, ts2 and ts3 join its zone empty.
+  void PrepareDrain() {
+    PrepareTestStateSingleAz();
+    SetupClusterConfig({"a"}, &replication_info_, /* num_replicas */ 1);
+    for (const auto* uuid : {"1111", "2222", "3333"}) {
+      ts_descs_.push_back(SetupTS(uuid, "a"));
+    }
+    blacklist_.add_hosts()->set_host(ts_descs_[0]->permanent_uuid());
+  }
+
+  void MoveTablets(size_t begin, size_t end, size_t to_ts) {
+    for (auto i = begin; i < end; ++i) {
+      MoveReplica(tablets_[i].get(), ts_descs_[0], ts_descs_[to_ts]);
+    }
+  }
+
+  // Remote bootstraps of the tablets' replicas from ts0 to to_ts, still in flight.
+  void AddStartingReplicas(size_t begin, size_t end, size_t to_ts) {
+    for (auto i = begin; i < end; ++i) {
+      auto replicas = std::make_shared<TabletReplicaMap>(*tablets_[i]->GetReplicaLocations());
+      TabletReplica replica;
+      NewReplica(
+          ts_descs_[to_ts], tablet::RaftGroupStatePB::BOOTSTRAPPING, PeerRole::NON_PARTICIPANT,
+          consensus::PeerMemberType::PRE_VOTER, &replica);
+      InsertOrDie(replicas.get(), ts_descs_[to_ts]->permanent_uuid(), replica);
+      tablets_[i]->SetReplicaLocations(replicas);
+    }
+  }
+
+  // ts1 has finished 6 bootstraps, while ts2 and ts3 each have 3 in flight, which fills their
+  // inbound slots. 4 replicas are still waiting on ts0. Per-table loads: ts1 6, ts2 3, ts3 3.
+  void PrepareUnevenBootstrapSpeeds() {
+    PrepareDrain();
+    GetOptions()->kMaxInboundRemoteBootstrapsPerTs = 3;
+    MoveTablets(0, 6, 1);
+    AddStartingReplicas(6, 9, 2);
+    AddStartingReplicas(9, 12, 3);
+  }
+};
+
+TEST_F(LoadBalancerRF1DrainMockedTest, NoNormalMovesWhileDraining) {
+  PrepareDrain();
+  // ts0 keeps only tablet 0. Per-table loads: ts1 10, ts2 5, ts3 0.
+  MoveTablets(1, 11, 1);
+  MoveTablets(11, 16, 2);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  const auto& ts1 = ts_descs_[1]->permanent_uuid();
+  const auto& ts3 = ts_descs_[3]->permanent_uuid();
+
+  ASSERT_OK(TestAddLoad(tablets_[0]->tablet_id(), ts_descs_[0]->permanent_uuid(), ts3));
+
+  // ts1 is far above ts3, but normal balancing waits while ts0 still holds a replica, even one
+  // whose replacement is already bootstrapping.
+  std::string tablet_id, from_ts, to_ts;
+  ASSERT_FALSE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+
+  GetOptions()->kAllowNormalBalancingDuringDrain = true;
+  ASSERT_TRUE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+  ASSERT_EQ(from_ts, ts1);
+  GetOptions()->kAllowNormalBalancingDuringDrain = false;
+
+  // Once ts0 is empty, normal balancing resumes although ts0 is still blacklisted.
+  MoveTablets(0, 1, 3);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_TRUE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+  ASSERT_EQ(from_ts, ts1);
+  ASSERT_EQ(to_ts, ts3);
+}
+
+TEST_F(LoadBalancerRF1DrainMockedTest, FaultyDriveDoesNotPauseNormalMoves) {
+  PrepareDrain();
+  blacklist_.Clear();
+  SetFaultyDrive(ts_descs_[0]);
+  // ts0 keeps only tablet 0. Per-table loads: ts1 10, ts2 5, ts3 0.
+  MoveTablets(1, 11, 1);
+  MoveTablets(11, 16, 2);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  const auto& ts3 = ts_descs_[3]->permanent_uuid();
+
+  // ts0 is drained as if blacklisted, and normal moves run alongside.
+  ASSERT_OK(TestAddLoad(tablets_[0]->tablet_id(), ts_descs_[0]->permanent_uuid(), ts3));
+  ASSERT_OK(TestAddLoad("", ts_descs_[1]->permanent_uuid(), ts3));
+}
+
+TEST_F(LoadBalancerRF1DrainMockedTest, SplitParentOnBlacklistedTserverIsDrained) {
+  PrepareDrain();
+  // Both children of tablet 0 run on ts0, so tablet 0 is a split parent left out of the load.
+  ASSERT_EQ(ASSERT_RESULT(SplitTablet(tablets_[0])).size(), 2);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_TRUE(IsSplitParent(tablets_[0]->tablet_id()));
+
+  // Normal moves skip split parents, but the drain moves it like any other replica, so it cannot
+  // keep normal balancing paused.
+  std::set<TabletId> drained;
+  std::string tablet_id, from_ts, to_ts;
+  while (ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts))) {
+    ASSERT_EQ(from_ts, ts_descs_[0]->permanent_uuid());
+    drained.insert(tablet_id);
+  }
+  ASSERT_TRUE(drained.contains(tablets_[0]->tablet_id()));
+}
+
+TEST_F(LoadBalancerRF1DrainMockedTest, SkippedTableDoesNotPauseNormalBalancing) {
+  PrepareDrain();
+  // A replica on a tserver the master does not know fails the table's analysis, after its other
+  // tablets' replicas on ts0 have been looked at.
+  auto unknown_ts = SetupTS("9999", "a");
+  AddRunningReplica(tablets_.back().get(), unknown_ts);
+  ASSERT_NOK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(NumBlacklistedReplicas(), 0);
+}
+
+TEST_F(LoadBalancerRF1DrainMockedTest, LeaderOnlyTableDoesNotPauseNormalBalancing) {
+  PrepareDrain();
+  MoveTablets(0, 1, 1);
+  // ts1, which is not blacklisted, has not reported, so it counts as dead: the table only gets
+  // leader moves this run and its replicas on ts0 cannot drain.
+  SetCheckTsLiveness(true);
+  for (const auto& ts_desc : ts_descs_) {
+    ts_desc->set_has_tablet_report(ts_desc != ts_descs_[1]);
+  }
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(NumBlacklistedReplicas(), 0);
+
+  // Once ts1 is back, they count again.
+  ts_descs_[1]->set_has_tablet_report(true);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(NumBlacklistedReplicas(), 15);
+}
+
+TEST_F(LoadBalancerRF1DrainMockedTest, GlobalMovesWaitForPerTableMovesAfterPause) {
+  PrepareDrain();
+  MoveTablets(1, 11, 1);
+  MoveTablets(11, 16, 2);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+
+  // A paused run with nothing in flight can allow global moves while tables are unbalanced.
+  SetCanPerformGlobalOperations(true);
+  UpdateNormalBalancingPause();
+  ASSERT_TRUE(CanPerformGlobalOperations());
+
+  // Once the pause ends, global moves wait until per-table moves are done again.
+  MoveTablets(0, 1, 3);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  UpdateNormalBalancingPause();
+  ASSERT_FALSE(CanPerformGlobalOperations());
+
+  // Runs after that leave the flag to the usual rules.
+  SetCanPerformGlobalOperations(true);
+  UpdateNormalBalancingPause();
+  ASSERT_TRUE(CanPerformGlobalOperations());
+}
+
+TEST_F(LoadBalancerRF1DrainMockedTest, ReadReplicaRunsLeaveGlobalMovesFlag) {
+  PrepareDrain();
+  MoveTablets(1, 16, 1);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  // The live placement is paused.
+  UpdateNormalBalancingPause();
+
+  // A read replica run that is not paused neither resets the flag nor ends the live pause.
+  MoveTablets(0, 1, 2);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  SetCanPerformGlobalOperations(true);
+  GetOptions()->type = ReplicaType::kReadOnly;
+  UpdateNormalBalancingPause();
+  GetOptions()->type = ReplicaType::kLive;
+  ASSERT_TRUE(CanPerformGlobalOperations());
+
+  // The next live run sees its pause end.
+  UpdateNormalBalancingPause();
+  ASSERT_FALSE(CanPerformGlobalOperations());
+}
+
+TEST_F(LoadBalancerRF1DrainMockedTest, DrainWaitsRatherThanUnbalanceTable) {
+  PrepareUnevenBootstrapSpeeds();
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  const auto& ts1 = ts_descs_[1]->permanent_uuid();
+  std::string tablet_id, from_ts, to_ts;
+
+  // The average is 4. ts1 has free slots, but a 7th replica would put it 3 above the average, so
+  // the waiting replicas stay on ts0 until ts2 or ts3 has room.
+  ASSERT_FALSE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+
+  // With a bound of 3, ts1 takes one more. The average is then 13 / 3, and an 8th would put ts1
+  // more than 3 above it.
+  GetOptions()->kMaxDrainLoadAboveAverage = 3;
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_OK(TestAddLoad("", ts_descs_[0]->permanent_uuid(), ts1));
+  ASSERT_FALSE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+
+  // Without a bound, ts1 takes replicas until its inbound slots are full.
+  GetOptions()->kMaxDrainLoadAboveAverage = std::numeric_limits<uint32_t>::max();
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(TestAddLoad("", ts_descs_[0]->permanent_uuid(), ts1));
+  }
+  ASSERT_FALSE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+}
+
+TEST_F(LoadBalancerRF1DrainMockedTest, DrainUsesTserverAboveBoundWhenNoOtherCanHost) {
+  PrepareUnevenBootstrapSpeeds();
+  for (const auto& tablet : tablets_) {
+    SetTabletReplicaSizes(tablet, 10_MB);
+  }
+  // ts2 and ts3 are too full to host another replica, so waiting for their slots would never
+  // place the replicas on ts0. ts1 takes them although it is above the bound.
+  SetTsDiskUsage(ts_descs_[2], 96_MB, 100_MB);
+  SetTsDiskUsage(ts_descs_[3], 96_MB, 100_MB);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_OK(TestAddLoad("", ts_descs_[0]->permanent_uuid(), ts_descs_[1]->permanent_uuid()));
 }
 
 } // namespace master

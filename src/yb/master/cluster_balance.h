@@ -198,6 +198,13 @@ class ClusterLoadBalancer {
   // error if there are transient errors in updating the internal state.
   Status AnalyzeTablets(const TableInfoPtr& table);
 
+  // Whether normal tablet moves wait for blacklisted tservers to drain this run.
+  bool IsNormalBalancingPaused(const Options& options) const;
+
+  // Logs when normal balancing is paused for a drain, and resets can_perform_global_operations_
+  // once a pause ends.
+  void UpdateNormalBalancingPause(const Options& options);
+
   // Finds all under-replicated tablets and processes them in order of priority.
   void ProcessUnderReplicatedTablets(
       int& remaining_adds, bool& task_added, TabletId& out_tablet_id, TabletServerId& out_to_ts);
@@ -442,8 +449,14 @@ class ClusterLoadBalancer {
   // Check if we are able to balance global load. With the current algorithm, we only allow for
   // global load balancing once all tables are themselves balanced.
   // This value is only set to true once ClusterBalancerActivityInfo::CanPerformGlobalMoves()
-  // becomes true, and this value is only set to false once we perform a non-global move.
+  // becomes true, and this value is only set to false once we perform a non-global move, or when a
+  // pause of normal balancing for a drain ends.
   bool can_perform_global_operations_ = false;
+
+  // Whether the previous run of the live placement paused normal balancing for a drain. A paused
+  // run can leave can_perform_global_operations_ set with tables still unbalanced, since their
+  // moves were held back, so it is reset when the pause ends.
+  bool normal_balancing_paused_last_run_ = false;
 
   typedef rw_spinlock LockType;
   mutable LockType mutex_;

@@ -153,6 +153,21 @@ class LoadBalancerMockedBase : public YBTest {
     cb_.can_perform_global_operations_ = can_perform;
   }
 
+  bool CanPerformGlobalOperations() const { return cb_.can_perform_global_operations_; }
+
+  size_t NumBlacklistedReplicas() const { return cb_.global_state_->num_blacklisted_replicas_; }
+
+  void UpdateNormalBalancingPause() NO_THREAD_SAFETY_ANALYSIS /* disabling for controlled test */ {
+    cb_.UpdateNormalBalancingPause(*cb_.state_->options_);
+  }
+
+  // Table states created after this treat tservers without recent heartbeats as dead.
+  void SetCheckTsLiveness(bool check_ts_liveness) { cb_.check_ts_liveness_ = check_ts_liveness; }
+
+  void MarkTabletAddedForTest(const TabletId& tablet_id) {
+    cb_.state_->tablets_added_.insert(tablet_id);
+  }
+
   void SetNumTabletsInSkippedTables(size_t num_tablets) {
     cb_.global_state_->num_tablets_in_skipped_tables_ = num_tablets;
   }
@@ -165,6 +180,11 @@ class LoadBalancerMockedBase : public YBTest {
   void ResumeTsHeartbeat(std::shared_ptr<TSDescriptor> ts_desc) {
     std::lock_guard l(ts_desc->mutex_);
     ts_desc->last_heartbeat_ = MonoTime::Now();
+  }
+
+  void SetFaultyDrive(const TSDescriptorPtr& ts_desc) {
+    std::lock_guard l(ts_desc->mutex_);
+    ts_desc->has_faulty_drive_ = true;
   }
 
   void AddLeaderBlacklist(const ::std::string& host_uuid) {
