@@ -34,6 +34,7 @@ char	   *ssl_passphrase_command;
 bool		ssl_passphrase_command_supports_reload;
 bool		ssl_loaded_verify_locations;
 char	   *SSLCipherSuites;
+char	   *SSLCipherList;
 char	   *SSLECDHCurve;
 bool		SSLPreferServerCiphers;
 int			ssl_min_protocol_version;
@@ -95,7 +96,9 @@ static void yb_mm_tls_bind_pg_ssl_globals(mm_tls_t *tls)
 	ssl_dh_params_file = mm_tls_pg_str(tls->yb_dh_params_file);
 	ssl_passphrase_command = mm_tls_pg_str(tls->yb_passphrase_command);
 	ssl_passphrase_command_supports_reload = false;
-	SSLCipherSuites = mm_tls_pg_str(tls->yb_cipher_list);
+	SSLCipherList = mm_tls_pg_str(tls->yb_cipher_list);
+	/* No setting for the TLS 1.3 suites: empty keeps OpenSSL's default. */
+	SSLCipherSuites = ssl_empty_string;
 	SSLECDHCurve = mm_tls_pg_str(tls->yb_ecdh_curve);
 	SSLPreferServerCiphers = tls->yb_prefer_server_ciphers != 0;
 	/* Unset min matches Postgres's TLS 1.2 default. */

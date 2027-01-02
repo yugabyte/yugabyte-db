@@ -387,8 +387,8 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
    * Validates that only the cipher suites listed in ssl_ciphers can be used. The GUC maps to
    * SSL_CTX_set_cipher_list(), which governs TLSv1.2 and older, so the client is pinned to TLSv1.2.
    *
-   * The accepted handshake also carries the client certificate check. be_tls_init() asks for a
-   * client certificate whenever a root store is configured, without ever requiring one: it sets
+   * The accepted handshake also carries the client certificate check. yb_be_tls_take_context()
+   * asks for a certificate whenever a root store is configured, without ever requiring one: it sets
    * SSL_VERIFY_PEER and SSL_VERIFY_CLIENT_ONCE but not SSL_VERIFY_FAIL_IF_NO_PEER_CERT, because
    * PostgreSQL decides whether a certificate was required from pg_hba.conf. Conn mgr does not run
    * that check yet, so both halves matter: the CertificateRequest must name the configured root

@@ -53,10 +53,10 @@
 
 /* YB includes */
 #include "common/base64.h"
-#ifndef YB_CONN_MGR
-#include "yb_ysql_conn_mgr_helper.h"
+#ifdef YB_CONN_MGR
+#include "yb_pg_tls_backend.h"
 #else
-#include <assert.h>
+#include "yb_ysql_conn_mgr_helper.h"
 #endif
 
 #ifndef YB_CONN_MGR
@@ -176,6 +176,13 @@ yb_pg_tls_ignore_errcode(int sqlerrcode)
  */
 #undef Assert
 #define Assert(p) assert(p)
+
+/*
+ * Conn mgr serves one certificate per listener, so it has no use for choosing
+ * one in the ClientHello callback.  Without the callback be_tls_init() returns
+ * the default host's context, with the certificate loaded, as SSL_context.
+ */
+#undef HAVE_SSL_CTX_SET_CLIENT_HELLO_CB
 #endif /* YB_CONN_MGR */
 
 /* default init hook can be overridden by a shared library */
@@ -266,325 +273,6 @@ static int	yb_be_tls_set_peer_cert_info(Port *port);
  * run_ssl_passphrase_command() and ssl_protocol_version_to_openssl() are manually copied
  * into conn mgr.
  */
-#ifdef YB_CONN_MGR
-/*
- * YB: Conn mgr build of be_tls_init().  This function was originally written to create SSL context for postgres TLS connection.
- * It is now called by conn mgr during the initial handshake.
- * Conn mgr links to only be-secure-openssl.c to re-use context creation implementation.
- * The functions which are out of this file check_ssl_key_file_permissions(),
- * run_ssl_passphrase_command() and ssl_protocol_version_to_openssl() are manually copied
- * into conn mgr.
- */
-int
-be_tls_init(bool isServerStart)
-{
-	SSL_CTX    *context;
-	int			ssl_ver_min = -1;
-	int			ssl_ver_max = -1;
-
-	/*
-	 * Create a new SSL context into which we'll load all the configuration
-	 * settings.  If we fail partway through, we can avoid memory leakage by
-	 * freeing this context; we don't install it as active until the end.
-	 *
-	 * We use SSLv23_method() because it can negotiate use of the highest
-	 * mutually supported protocol version, while alternatives like
-	 * TLSv1_2_method() permit only one specific version.  Note that we don't
-	 * actually allow SSL v2 or v3, only TLS protocols (see below).
-	 */
-	context = SSL_CTX_new(SSLv23_method());
-	if (!context)
-	{
-		ereport(isServerStart ? FATAL : LOG,
-				(errmsg("could not create SSL context: %s",
-						SSLerrmessage(ERR_get_error()))));
-		goto error;
-	}
-
-	/*
-	 * Disable OpenSSL's moving-write-buffer sanity check, because it causes
-	 * unnecessary failures in nonblocking send cases.
-	 */
-	SSL_CTX_set_mode(context, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-
-	/*
-	 * Call init hook (usually to set password callback)
-	 */
-	(*openssl_tls_init_hook) (context, isServerStart);
-
-	/* used by the callback */
-	ssl_is_server_start = isServerStart;
-
-	/*
-	 * Load and verify server's certificate and private key
-	 */
-	if (SSL_CTX_use_certificate_chain_file(context, ssl_cert_file) != 1)
-	{
-		ereport(isServerStart ? FATAL : LOG,
-				(errcode(ERRCODE_CONFIG_FILE_ERROR),
-				 errmsg("could not load server certificate file \"%s\": %s",
-						ssl_cert_file, SSLerrmessage(ERR_get_error()))));
-		goto error;
-	}
-
-	if (!check_ssl_key_file_permissions(ssl_key_file, isServerStart))
-		goto error;
-
-	/*
-	 * OK, try to load the private key file.
-	 */
-	dummy_ssl_passwd_cb_called = false;
-
-	if (SSL_CTX_use_PrivateKey_file(context,
-									ssl_key_file,
-									SSL_FILETYPE_PEM) != 1)
-	{
-		if (dummy_ssl_passwd_cb_called)
-			ereport(isServerStart ? FATAL : LOG,
-					(errcode(ERRCODE_CONFIG_FILE_ERROR),
-					 errmsg("private key file \"%s\" cannot be reloaded because it requires a passphrase",
-							ssl_key_file)));
-		else
-			ereport(isServerStart ? FATAL : LOG,
-					(errcode(ERRCODE_CONFIG_FILE_ERROR),
-					 errmsg("could not load private key file \"%s\": %s",
-							ssl_key_file, SSLerrmessage(ERR_get_error()))));
-		goto error;
-	}
-
-	if (SSL_CTX_check_private_key(context) != 1)
-	{
-		ereport(isServerStart ? FATAL : LOG,
-				(errcode(ERRCODE_CONFIG_FILE_ERROR),
-				 errmsg("check of private key failed: %s",
-						SSLerrmessage(ERR_get_error()))));
-		goto error;
-	}
-
-	if (ssl_min_protocol_version)
-	{
-		ssl_ver_min = ssl_protocol_version_to_openssl(ssl_min_protocol_version);
-
-		if (ssl_ver_min == -1)
-		{
-			ereport(isServerStart ? FATAL : LOG,
-			/*- translator: first %s is a GUC option name, second %s is its value */
-					(errmsg("\"%s\" setting \"%s\" not supported by this build",
-							"ssl_min_protocol_version",
-							GetConfigOption("ssl_min_protocol_version",
-											false, false))));
-			goto error;
-		}
-
-		if (!SSL_CTX_set_min_proto_version(context, ssl_ver_min))
-		{
-			ereport(isServerStart ? FATAL : LOG,
-					(errmsg("could not set minimum SSL protocol version")));
-			goto error;
-		}
-	}
-
-	if (ssl_max_protocol_version)
-	{
-		ssl_ver_max = ssl_protocol_version_to_openssl(ssl_max_protocol_version);
-
-		if (ssl_ver_max == -1)
-		{
-			ereport(isServerStart ? FATAL : LOG,
-			/*- translator: first %s is a GUC option name, second %s is its value */
-					(errmsg("\"%s\" setting \"%s\" not supported by this build",
-							"ssl_max_protocol_version",
-							GetConfigOption("ssl_max_protocol_version",
-											false, false))));
-			goto error;
-		}
-
-		if (!SSL_CTX_set_max_proto_version(context, ssl_ver_max))
-		{
-			ereport(isServerStart ? FATAL : LOG,
-					(errmsg("could not set maximum SSL protocol version")));
-			goto error;
-		}
-	}
-
-	/* Check compatibility of min/max protocols */
-	if (ssl_min_protocol_version &&
-		ssl_max_protocol_version)
-	{
-		/*
-		 * No need to check for invalid values (-1) for each protocol number
-		 * as the code above would have already generated an error.
-		 */
-		if (ssl_ver_min > ssl_ver_max)
-		{
-			ereport(isServerStart ? FATAL : LOG,
-					(errmsg("could not set SSL protocol version range"),
-					 errdetail("\"%s\" cannot be higher than \"%s\"",
-							   "ssl_min_protocol_version",
-							   "ssl_max_protocol_version")));
-			goto error;
-		}
-	}
-
-	/*
-	 * Disallow SSL session tickets. OpenSSL use both stateful and stateless
-	 * tickets for TLSv1.3, and stateless ticket for TLSv1.2. SSL_OP_NO_TICKET
-	 * is available since 0.9.8f but only turns off stateless tickets. In
-	 * order to turn off stateful tickets we need SSL_CTX_set_num_tickets,
-	 * which is available since OpenSSL 1.1.1. LibreSSL 3.5.4 (from OpenBSD
-	 * 7.1) introduced this API for compatibility, but doesn't support session
-	 * tickets at all so it's a no-op there.
-	 */
-#ifdef HAVE_SSL_CTX_SET_NUM_TICKETS
-	SSL_CTX_set_num_tickets(context, 0);
-#endif
-	SSL_CTX_set_options(context, SSL_OP_NO_TICKET);
-
-	/* disallow SSL session caching, too */
-	SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_OFF);
-
-	/* disallow SSL compression */
-	SSL_CTX_set_options(context, SSL_OP_NO_COMPRESSION);
-
-#ifdef SSL_OP_NO_RENEGOTIATION
-
-	/*
-	 * Disallow SSL renegotiation, option available since 1.1.0h.  This
-	 * concerns only TLSv1.2 and older protocol versions, as TLSv1.3 has no
-	 * support for renegotiation.
-	 */
-	SSL_CTX_set_options(context, SSL_OP_NO_RENEGOTIATION);
-#endif
-
-	/* set up ephemeral DH and ECDH keys */
-	if (!initialize_dh(context, isServerStart))
-		goto error;
-	if (!initialize_ecdh(context, isServerStart))
-		goto error;
-
-	/* set up the allowed cipher list */
-	if (SSL_CTX_set_cipher_list(context, SSLCipherSuites) != 1)
-	{
-		ereport(isServerStart ? FATAL : LOG,
-				(errcode(ERRCODE_CONFIG_FILE_ERROR),
-				 errmsg("could not set the cipher list (no valid ciphers available)")));
-		goto error;
-	}
-
-	/* Let server choose order */
-	if (SSLPreferServerCiphers)
-		SSL_CTX_set_options(context, SSL_OP_CIPHER_SERVER_PREFERENCE);
-
-	/*
-	 * Load CA store, so we can verify client certificates if needed.
-	 */
-	if (ssl_ca_file[0])
-	{
-		STACK_OF(X509_NAME) * root_cert_list;
-
-		if (SSL_CTX_load_verify_locations(context, ssl_ca_file, NULL) != 1 ||
-			(root_cert_list = SSL_load_client_CA_file(ssl_ca_file)) == NULL)
-		{
-			ereport(isServerStart ? FATAL : LOG,
-					(errcode(ERRCODE_CONFIG_FILE_ERROR),
-					 errmsg("could not load root certificate file \"%s\": %s",
-							ssl_ca_file, SSLerrmessage(ERR_get_error()))));
-			goto error;
-		}
-
-		/*
-		 * Tell OpenSSL to send the list of root certs we trust to clients in
-		 * CertificateRequests.  This lets a client with a keystore select the
-		 * appropriate client certificate to send to us.  Also, this ensures
-		 * that the SSL context will "own" the root_cert_list and remember to
-		 * free it when no longer needed.
-		 */
-		SSL_CTX_set_client_CA_list(context, root_cert_list);
-
-		/*
-		 * Always ask for SSL client cert, but don't fail if it's not
-		 * presented.  We might fail such connections later, depending on what
-		 * we find in pg_hba.conf.
-		 */
-		SSL_CTX_set_verify(context,
-						   (SSL_VERIFY_PEER |
-							SSL_VERIFY_CLIENT_ONCE),
-						   verify_cb);
-	}
-
-	/*----------
-	 * Load the Certificate Revocation List (CRL).
-	 * http://searchsecurity.techtarget.com/sDefinition/0,,sid14_gci803160,00.html
-	 *----------
-	 */
-	if (ssl_crl_file[0] || ssl_crl_dir[0])
-	{
-		X509_STORE *cvstore = SSL_CTX_get_cert_store(context);
-
-		if (cvstore)
-		{
-			/* Set the flags to check against the complete CRL chain */
-			if (X509_STORE_load_locations(cvstore,
-										  ssl_crl_file[0] ? ssl_crl_file : NULL,
-										  ssl_crl_dir[0] ? ssl_crl_dir : NULL)
-				== 1)
-			{
-				X509_STORE_set_flags(cvstore,
-									 X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
-			}
-			else if (ssl_crl_dir[0] == 0)
-			{
-				ereport(isServerStart ? FATAL : LOG,
-						(errcode(ERRCODE_CONFIG_FILE_ERROR),
-						 errmsg("could not load SSL certificate revocation list file \"%s\": %s",
-								ssl_crl_file, SSLerrmessage(ERR_get_error()))));
-				goto error;
-			}
-			else if (ssl_crl_file[0] == 0)
-			{
-				ereport(isServerStart ? FATAL : LOG,
-						(errcode(ERRCODE_CONFIG_FILE_ERROR),
-						 errmsg("could not load SSL certificate revocation list directory \"%s\": %s",
-								ssl_crl_dir, SSLerrmessage(ERR_get_error()))));
-				goto error;
-			}
-			else
-			{
-				ereport(isServerStart ? FATAL : LOG,
-						(errcode(ERRCODE_CONFIG_FILE_ERROR),
-						 errmsg("could not load SSL certificate revocation list file \"%s\" or directory \"%s\": %s",
-								ssl_crl_file, ssl_crl_dir,
-								SSLerrmessage(ERR_get_error()))));
-				goto error;
-			}
-		}
-	}
-
-	/*
-	 * Success!  Install the new SSL_context.  Conn mgr takes ownership via
-	 * yb_be_tls_take_context() and caches the context per worker thread, so
-	 * this global never owns one.  Never free one that a worker is serving
-	 * connections with.
-	 */
-	SSL_context = context;
-
-	/*
-	 * Set flag to remember whether CA store has been loaded into SSL_context.
-	 */
-	if (ssl_ca_file[0])
-		ssl_loaded_verify_locations = true;
-	else
-		ssl_loaded_verify_locations = false;
-
-	return 0;
-
-	/* Clean up by releasing working context. */
-error:
-	if (context)
-		SSL_CTX_free(context);
-	return -1;
-}
-#else							/* !YB_CONN_MGR */
 int
 be_tls_init(bool isServerStart)
 {
@@ -599,7 +287,9 @@ be_tls_init(bool isServerStart)
 	SSL_CTX    *context = NULL;
 	int			ssl_ver_min = -1;
 	int			ssl_ver_max = -1;
+#ifndef YB_CONN_MGR
 	host_cache_hash *host_cache = NULL;
+#endif							/* YB_CONN_MGR */
 	int			nloaded = 0;
 
 	/*
@@ -685,6 +375,7 @@ be_tls_init(bool isServerStart)
 	 */
 	if (res == HOSTSFILE_LOAD_OK)
 	{
+#ifndef YB_CONN_MGR				/* conn mgr does not read pg_hosts.conf */
 		Assert(ssl_sni);
 
 		foreach(line, pg_hosts)
@@ -779,6 +470,7 @@ be_tls_init(bool isServerStart)
 
 		if (nloaded == 0)
 			goto error;
+#endif							/* YB_CONN_MGR */
 	}
 
 	/*
@@ -1296,24 +988,6 @@ error:
 	return false;
 }
 
-#endif							/* YB_CONN_MGR */
-
-#ifdef YB_CONN_MGR
-/*
- * Detach the SSL_CTX installed by the last be_tls_init() so the caller can
- * cache it.  The next be_tls_init() will not free that context.
- */
-SSL_CTX *
-yb_be_tls_take_context(void)
-{
-	SSL_CTX    *ctx = SSL_context;
-
-	SSL_context = NULL;
-	return ctx;
-}
-#endif /* YB_CONN_MGR */
-
-#ifndef YB_CONN_MGR
 void
 be_tls_destroy(void)
 {
@@ -1330,6 +1004,31 @@ be_tls_destroy(void)
 	}
 }
 
+#ifdef YB_CONN_MGR
+/*
+ * Detach the SSL_CTX installed by the last be_tls_init() so the caller can
+ * cache it.  The next be_tls_init() will not free that context.
+ */
+SSL_CTX *
+yb_be_tls_take_context(void)
+{
+	SSL_CTX    *ctx = SSL_context;
+
+	/*
+	 * Ask for a client certificate if there is a CA, as be_tls_open_server()
+	 * does per connection.  Not with verify_cb(), which leaves its message in
+	 * a struct that only the backend attaches to the connection; NULL accepts
+	 * the default checks just the same.
+	 */
+	if (ctx && SSL_hosts->default_host->ssl_ca[0])
+		SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE, NULL);
+
+	/* Drops only the host configuration, and its reference to the context. */
+	SSL_context = NULL;
+	be_tls_destroy();
+	return ctx;
+}
+#else							/* !YB_CONN_MGR */
 /*
  * YB: If yb_b64_client_cert_of_logical_conn is set, then we came for validating/
  * parsing the certificate of the logical connection created to conn mgr. Skip TLS
@@ -2190,17 +1889,7 @@ dummy_ssl_passwd_cb(char *buf, int size, int rwflag, void *userdata)
 	return 0;
 }
 
-#ifdef YB_CONN_MGR
-/*
- * YB: Conn mgr build: no certificate logging, which needs backend StringInfo
- * and palloc.  Accept the default checks.
- */
-static int
-verify_cb(int ok, X509_STORE_CTX *ctx)
-{
-	return ok;
-}
-#else							/* !YB_CONN_MGR */
+#ifndef YB_CONN_MGR
 /*
  * Examines the provided certificate name, and if it's too long to log or
  * contains unprintable ASCII, escapes and truncates it. The return value is
