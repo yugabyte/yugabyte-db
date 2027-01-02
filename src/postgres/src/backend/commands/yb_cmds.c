@@ -2632,6 +2632,9 @@ YBCDropColumn(Relation rel, AttrNumber attnum)
 		List	   *cmds = list_make1(cmd);
 
 		EventTriggerAlterTableStart((Node *) rawstmt->stmt);
+		/* AlterTableInternal() does not fire table_rewrite event triggers. */
+		EventTriggerTableRewrite((Node *) rawstmt->stmt, RelationGetRelid(rel),
+								 YB_AT_REWRITE_ALTER_PRIMARY_KEY);
 		AlterTableInternal(RelationGetRelid(rel), cmds, true);
 		EventTriggerAlterTableEnd();
 
