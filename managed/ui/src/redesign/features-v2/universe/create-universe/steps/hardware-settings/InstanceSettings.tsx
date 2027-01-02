@@ -1,4 +1,4 @@
-import { forwardRef, useContext, useEffect, useImperativeHandle } from 'react';
+import { forwardRef, ReactNode, useContext, useEffect, useImperativeHandle } from 'react';
 import { FormProvider, useForm } from 'react-hook-form';
 import { yupResolver } from '@hookform/resolvers/yup';
 import { useQuery } from 'react-query';
@@ -138,6 +138,10 @@ export type InstanceSettingsProps = {
   onValidated?: (data: InstanceSettingProps) => void;
   /** Skip step chrome + context persistence (Configure Instances modal). */
   embedded?: boolean;
+  /** Rendered right under the non-K8s T-Server volume count x size row (e.g. a cool-down warning). */
+  volumeInfoNote?: ReactNode;
+  /** Same as `volumeInfoNote`, under the dedicated Master volume row. */
+  masterVolumeInfoNote?: ReactNode;
 };
 
 export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
@@ -150,7 +154,9 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
       regionsOverride,
       formDefaults,
       onValidated,
-      embedded = false
+      embedded = false,
+      volumeInfoNote,
+      masterVolumeInfoNote
     },
     forwardRef
   ) => {
@@ -417,6 +423,7 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
             provider={provider}
             useDedicatedNodes={useDedicatedNodes}
             regions={effectiveRegions}
+            volumeInfoNote={volumeInfoNote}
           />
         </>
       )}
@@ -518,6 +525,7 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
               provider={provider}
               useDedicatedNodes={useDedicatedNodes}
               regions={effectiveRegions}
+              volumeInfoNote={masterVolumeInfoNote}
             />
           </>
         )}

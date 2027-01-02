@@ -18,6 +18,7 @@ export const YBTimeFormats = {
   YB_HOURS_FIRST_TIMESTAMP: 'HH:mm:ss MMM-DD-YYYY [UTC]ZZ',
   YB_ISO8601_TIMESTAMP: 'YYYY-MM-DD[T]HH:mm:ssZZ',
   YB_TIME_ONLY_TIMESTAMP: 'HH:mm:ss',
+  YB_TIME_12H: 'h:mm A',
   YB_LONG_DATETIME: 'MMM D, YYYY h:mm A [UTC]ZZ',
   YB_SHORT_DATETIME: 'YYYY/MM/DD h:mm A [UTC]ZZ'
 } as const;

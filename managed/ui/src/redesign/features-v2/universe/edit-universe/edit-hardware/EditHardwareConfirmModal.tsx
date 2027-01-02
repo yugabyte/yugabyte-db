@@ -1,6 +1,7 @@
 import { FC, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { mui, yba, YBCheckbox } from '@yugabyte-ui-library/core';
+import { mui, yba, YBCheckbox, YBHelper, YBHelperVariants } from '@yugabyte-ui-library/core';
 import { useTranslation } from 'react-i18next';
+import { useFormatDatetime, YBTimeFormats } from '../../../../helpers/DateUtils';
 import pluralize from 'pluralize';
 import { isEqual } from 'lodash';
 import {
@@ -41,6 +42,7 @@ import { createErrorMessage } from '../../../../../utils/ObjectUtils';
 import {
   canUseFullMove,
   canUseRollingResize,
+  getCooldownEndTime,
   HardwareReviewSection,
   HardwareReviewSummary,
   ReviewHardwareChangesModal,
@@ -57,10 +59,7 @@ import {
   toClusterStorageSpec,
   toResizeStorageSpec
 } from './EditHardwareStorageUtils';
-import {
-  getStorageOverrideZoneChips,
-  hasStorageOverrides
-} from './storageOverridesUtils';
+import { getStorageOverrideZoneChips, hasStorageOverrides } from './storageOverridesUtils';
 import { StorageOverrideNote } from './StorageOverridesModal';
 import {
   CloudType,
@@ -171,11 +170,16 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
   const resizeNodes = useResizeNodes();
   const editUniverse = useEditUniverse();
   const checkResizeOptions = useCheckResizeOptions();
+  const probeCooldown = useCheckResizeOptions();
+  const [volumeCooldownEnd, setVolumeCooldownEnd] = useState<Date | undefined>(undefined);
+  const formatDatetime = useFormatDatetime();
   const [pendingInstanceSettings, setPendingInstanceSettings] =
     useState<InstanceSettingProps | null>(null);
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
   const [resizeOptions, setResizeOptions] = useState<ResizeUpdateOption[] | undefined>(undefined);
+  const [resizeRestrictions, setResizeRestrictions] = useState<string[] | undefined>(undefined);
   const [isLoadingResizeOptions, setIsLoadingResizeOptions] = useState(false);
+  const [resizeCheckFailed, setResizeCheckFailed] = useState(false);
   const [inheritPrimary, setInheritPrimary] = useState(false);
   const hasPendingChangesRef = useRef(false);
   const lastSavedInstanceSettingsRef = useRef<InstanceSettingProps | null>(null);
@@ -705,6 +709,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     lastSavedInstanceSettingsRef.current = null;
     setReviewModalOpen(false);
     setResizeOptions(undefined);
+    setResizeRestrictions(undefined);
     setIsLoadingResizeOptions(false);
     setInheritPrimary(false);
     onHide();
@@ -732,6 +737,10 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     if (isLoadingResizeOptions) {
       return undefined;
     }
+    // A failed check says nothing about what is possible, so offer no method rather than full move.
+    if (resizeCheckFailed) {
+      return [];
+    }
     if (!resizeOptions?.length) {
       return [ResizeUpdateOption.FULL_MOVE];
     }
@@ -739,6 +748,7 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
   }, [
     isK8s,
     isLoadingResizeOptions,
+    resizeCheckFailed,
     resizeOptions,
     pendingInstanceSettings,
     targetCluster,
@@ -759,7 +769,9 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
 
     let cancelled = false;
     setIsLoadingResizeOptions(true);
+    setResizeCheckFailed(false);
     setResizeOptions(undefined);
+    setResizeRestrictions(undefined);
 
     checkResizeOptions.mutate(
       {
@@ -774,12 +786,14 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
           if (cancelled) return;
           const options = response?.options ?? [];
           setResizeOptions(options.length ? options : [ResizeUpdateOption.FULL_MOVE]);
+          setResizeRestrictions(response?.resize_restrictions);
           setIsLoadingResizeOptions(false);
         },
         onError: (error: unknown) => {
           if (cancelled) return;
           toast.error(createErrorMessage(error));
-          setResizeOptions([ResizeUpdateOption.FULL_MOVE]);
+          setResizeOptions(undefined);
+          setResizeCheckFailed(true);
           setIsLoadingResizeOptions(false);
         }
       }
@@ -870,10 +884,6 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
     );
   };
 
-  if (!visible || !universeData || !providerRegions || !targetCluster || !regions) {
-    return null;
-  }
-
   const tserverK8sResourceSpec = getK8sResourceSpecFromNodeSpec(
     targetCluster?.node_spec,
     'tserver'
@@ -960,6 +970,90 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
       ...seedSettings?.masterDeviceInfo
     }
   } as InstanceSettingProps;
+
+  // The server tracks the disk-resize cool-down per node and reports it from check-resize-options
+  // only for nodes whose disk would change. Probe with a +1 GB change to the server type being
+  // edited (master in master mode, tserver otherwise) to show it before the user edits.
+  const probesMaster = effectiveMode === 'master';
+  useEffect(() => {
+    setVolumeCooldownEnd(undefined);
+    const volumeSize = (
+      probesMaster ? mergedInstanceSettings.masterDeviceInfo : mergedInstanceSettings.deviceInfo
+    )?.volumeSize;
+    if (
+      !visible ||
+      isK8s ||
+      skipHardwareReviewStep ||
+      !universeUUID ||
+      !targetCluster?.uuid ||
+      !volumeSize ||
+      (providerCode !== CloudType.aws && providerCode !== CloudType.gcp)
+    ) {
+      return;
+    }
+    let cancelled = false;
+    probeCooldown.mutate(
+      {
+        uniUUID: universeUUID,
+        data: {
+          cluster_uuid: targetCluster.uuid,
+          node_spec: buildEditNodeSpec(
+            {
+              ...mergedInstanceSettings,
+              ...(probesMaster
+                ? {
+                    masterDeviceInfo: {
+                      ...mergedInstanceSettings.masterDeviceInfo,
+                      volumeSize: volumeSize + 1
+                    }
+                  }
+                : {
+                    deviceInfo: {
+                      ...mergedInstanceSettings.deviceInfo,
+                      volumeSize: volumeSize + 1
+                    }
+                  })
+            } as InstanceSettingProps,
+            !!useDedicatedNodes
+          )
+        }
+      },
+      {
+        onSuccess: (response) => {
+          if (!cancelled) setVolumeCooldownEnd(getCooldownEndTime(response?.resize_restrictions));
+        }
+        // Best-effort hint: the review step still reports the cool-down, so errors are ignored.
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    visible,
+    universeUUID,
+    targetCluster?.uuid,
+    isK8s,
+    providerCode,
+    useDedicatedNodes,
+    probesMaster,
+    skipHardwareReviewStep
+  ]);
+
+  // Must stay below every hook: an early return above the effect changes the hook count.
+  if (!visible || !universeData || !providerRegions || !targetCluster || !regions) {
+    return null;
+  }
+
+  const volumeCooldownNote = volumeCooldownEnd ? (
+    <Box mt={1}>
+      <YBHelper variant={YBHelperVariants.WARNING}>
+        {t('volumeCooldownWarning', {
+          time: formatDatetime(volumeCooldownEnd, YBTimeFormats.YB_TIME_12H)
+        })}
+      </YBHelper>
+    </Box>
+  ) : null;
 
   // Compute the Total Nodes badge label and count based on the effective edit mode.
   const masterTserverCounts =
@@ -1106,6 +1200,8 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
               viewMode={instanceSettingsViewMode}
               disableTserverFields={isInheritingPrimary}
               ref={instanceSettingsRef}
+              volumeInfoNote={probesMaster ? undefined : volumeCooldownNote}
+              masterVolumeInfoNote={probesMaster ? volumeCooldownNote : undefined}
             />
           </CreateUniverseContext.Provider>
           {showStorageOverrideNote && (
@@ -1129,7 +1225,9 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
         sections={reviewSections}
         isSubmitting={resizeNodes.isLoading || editUniverse.isLoading}
         resizeOptions={effectiveResizeOptions}
+        resizeRestrictions={resizeRestrictions}
         isLoadingOptions={isLoadingResizeOptions}
+        optionsCheckFailed={resizeCheckFailed}
         replicationFactor={targetCluster.replication_factor}
         isK8s={isK8s}
         isAws={providerCode === CloudType.aws}
