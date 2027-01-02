@@ -602,7 +602,6 @@ _jumbleWindowFunc(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(winref);
 }
 
-#if 0
 static void
 _jumbleWindowFuncRunCondition(YbJumbleState *jstate, Node *node)
 {
@@ -621,7 +620,6 @@ _jumbleMergeSupportFunc(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(msftype);
 	JUMBLE_FIELD(msfcollid);
 }
-#endif
 
 static void
 _jumbleSubscriptingRef(YbJumbleState *jstate, Node *node)
@@ -958,10 +956,6 @@ _jumbleXmlExpr(YbJumbleState *jstate, Node *node)
 	/* JUMBLE_FIELD(indent); */
 }
 
-/*
- * Node types not yet supported in YB (based on PG18).
- */
-#if 0
 static void
 _jumbleJsonFormat(YbJumbleState *jstate, Node *node)
 {
@@ -1001,6 +995,11 @@ _jumbleJsonConstructorExpr(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(func);
 	JUMBLE_NODE(coercion);
 	JUMBLE_NODE(returning);
+	/*
+	 * orig_query and format are deparse-only copies of what func holds, and
+	 * eval_const_expressions replaces a JSCTOR_JSON_ARRAY_QUERY node with its
+	 * func before the plan ID is computed.
+	 */
 	JUMBLE_FIELD(absent_on_null);
 	JUMBLE_FIELD(unique);
 }
@@ -1014,6 +1013,7 @@ _jumbleJsonIsPredicate(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(format);
 	JUMBLE_FIELD(item_type);
 	JUMBLE_FIELD(unique_keys);
+	JUMBLE_FIELD(exprBaseType);
 }
 
 static void
@@ -1077,7 +1077,6 @@ _jumbleJsonTableSiblingJoin(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(lplan);
 	JUMBLE_NODE(rplan);
 }
-#endif
 
 static void
 _jumbleNullTest(YbJumbleState *jstate, Node *node)
@@ -1162,7 +1161,6 @@ _jumbleInferenceElem(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(inferopclass);
 }
 
-#if 0
 static void
 _jumbleReturningExpr(YbJumbleState *jstate, Node *node)
 {
@@ -1172,7 +1170,6 @@ _jumbleReturningExpr(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(retold);
 	JUMBLE_NODE(retexpr);
 }
-#endif
 
 static int
 cmpUint64(const void *p1, const void *p2)
@@ -1723,7 +1720,6 @@ _jumbleRangeTblEntry(YbJumbleState *jstate, Node *node)
 	JUMBLE_STRING(enrname);
 }
 
-#if 0
 static void
 _jumbleRTEPermissionInfo(YbJumbleState *jstate, Node *node)
 {
@@ -1737,7 +1733,6 @@ _jumbleRTEPermissionInfo(YbJumbleState *jstate, Node *node)
 	JUMBLE_BITMAPSET(insertedCols);
 	JUMBLE_BITMAPSET(updatedCols);
 }
-#endif
 
 static void
 _jumbleRangeTblFunction(YbJumbleState *jstate, Node *node)
@@ -1892,7 +1887,6 @@ _jumbleMergeWhenClause(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(values);
 }
 
-#if 0
 static void
 _jumbleReturningOption(YbJumbleState *jstate, Node *node)
 {
@@ -1910,7 +1904,6 @@ _jumbleReturningClause(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(options);
 	JUMBLE_NODE(exprs);
 }
-#endif
 
 static void
 _jumbleTriggerTransition(YbJumbleState *jstate, Node *node)
@@ -1922,7 +1915,6 @@ _jumbleTriggerTransition(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(isTable);
 }
 
-#if 0
 static void
 _jumbleJsonOutput(YbJumbleState *jstate, Node *node)
 {
@@ -2098,7 +2090,6 @@ _jumbleJsonArrayAgg(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(arg);
 	JUMBLE_FIELD(absent_on_null);
 }
-#endif
 
 static void
 _jumbleInsertStmt(YbJumbleState *jstate, Node *node)
@@ -2246,7 +2237,6 @@ _jumbleAlterTableCmd(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(recurse);
 }
 
-#if 0
 static void
 _jumbleATAlterConstraint(YbJumbleState *jstate, Node *node)
 {
@@ -2261,7 +2251,6 @@ _jumbleATAlterConstraint(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(alterInheritability);
 	JUMBLE_FIELD(noinherit);
 }
-#endif
 
 static void
 _jumbleReplicaIdentityStmt(YbJumbleState *jstate, Node *node)
@@ -3425,7 +3414,6 @@ _jumbleExecuteStmt(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(params);
 }
 
-#if 0
 static void
 _jumbleDeallocateStmt(YbJumbleState *jstate, Node *node)
 {
@@ -3434,7 +3422,6 @@ _jumbleDeallocateStmt(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(isall);
 	JUMBLE_LOCATION(location);
 }
-#endif
 
 static void
 _jumbleDropOwnedStmt(YbJumbleState *jstate, Node *node)
@@ -3553,7 +3540,6 @@ _jumbleDropSubscriptionStmt(YbJumbleState *jstate, Node *node)
 	JUMBLE_FIELD(behavior);
 }
 
-#if 0
 static void
 _jumbleGroupByOrdering(YbJumbleState *jstate, Node *node)
 {
@@ -3562,7 +3548,6 @@ _jumbleGroupByOrdering(YbJumbleState *jstate, Node *node)
 	JUMBLE_NODE(pathkeys);
 	JUMBLE_NODE(clauses);
 }
-#endif
 
 static void
 _jumbleResult(YbJumbleState *jstate, Node *node)
@@ -4857,14 +4842,12 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_WindowFunc:
 			_jumbleWindowFunc(jstate, expr);
 			break;
-#if 0
 		case T_WindowFuncRunCondition:
 			_jumbleWindowFuncRunCondition(jstate, expr);
 			break;
 		case T_MergeSupportFunc:
 			_jumbleMergeSupportFunc(jstate, expr);
 			break;
-#endif
 		case T_SubscriptingRef:
 			_jumbleSubscriptingRef(jstate, expr);
 			break;
@@ -4946,7 +4929,6 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_XmlExpr:
 			_jumbleXmlExpr(jstate, expr);
 			break;
-#if 0
 		case T_JsonFormat:
 			_jumbleJsonFormat(jstate, expr);
 			break;
@@ -4977,7 +4959,6 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_JsonTableSiblingJoin:
 			_jumbleJsonTableSiblingJoin(jstate, expr);
 			break;
-#endif
 		case T_NullTest:
 			_jumbleNullTest(jstate, expr);
 			break;
@@ -5005,11 +4986,9 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_InferenceElem:
 			_jumbleInferenceElem(jstate, expr);
 			break;
-#if 0
 		case T_ReturningExpr:
 			_jumbleReturningExpr(jstate, expr);
 			break;
-#endif
 		case T_TargetEntry:
 			_jumbleTargetEntry(jstate, expr);
 			break;
@@ -5130,11 +5109,9 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_RangeTblEntry:
 			_jumbleRangeTblEntry(jstate, expr);
 			break;
-#if 0
 		case T_RTEPermissionInfo:
 			_jumbleRTEPermissionInfo(jstate, expr);
 			break;
-#endif
 		case T_RangeTblFunction:
 			_jumbleRangeTblFunction(jstate, expr);
 			break;
@@ -5177,18 +5154,15 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_MergeWhenClause:
 			_jumbleMergeWhenClause(jstate, expr);
 			break;
-#if 0
 		case T_ReturningOption:
 			_jumbleReturningOption(jstate, expr);
 			break;
 		case T_ReturningClause:
 			_jumbleReturningClause(jstate, expr);
 			break;
-#endif
 		case T_TriggerTransition:
 			_jumbleTriggerTransition(jstate, expr);
 			break;
-#if 0
 		case T_JsonOutput:
 			_jumbleJsonOutput(jstate, expr);
 			break;
@@ -5237,7 +5211,6 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_JsonArrayAgg:
 			_jumbleJsonArrayAgg(jstate, expr);
 			break;
-#endif
 		case T_InsertStmt:
 			_jumbleInsertStmt(jstate, expr);
 			break;
@@ -5271,11 +5244,9 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_AlterTableCmd:
 			_jumbleAlterTableCmd(jstate, expr);
 			break;
-#if 0
 		case T_ATAlterConstraint:
 			_jumbleATAlterConstraint(jstate, expr);
 			break;
-#endif
 		case T_ReplicaIdentityStmt:
 			_jumbleReplicaIdentityStmt(jstate, expr);
 			break;
@@ -5585,11 +5556,9 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_ExecuteStmt:
 			_jumbleExecuteStmt(jstate, expr);
 			break;
-#if 0
 		case T_DeallocateStmt:
 			_jumbleDeallocateStmt(jstate, expr);
 			break;
-#endif
 		case T_DropOwnedStmt:
 			_jumbleDropOwnedStmt(jstate, expr);
 			break;
@@ -5623,11 +5592,9 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_DropSubscriptionStmt:
 			_jumbleDropSubscriptionStmt(jstate, expr);
 			break;
-#if 0
 		case T_GroupByOrdering:
 			_jumbleGroupByOrdering(jstate, expr);
 			break;
-#endif
 		case T_Result:
 			_jumbleResult(jstate, expr);
 			break;
@@ -5809,7 +5776,7 @@ YbJumbleNode(YbJumbleState *jstate, Node *node)
 		case T_List:
 		case T_IntList:
 		case T_OidList:
-			/* case T_XidList: */
+		case T_XidList:
 			_jumbleList(jstate, expr);
 			break;
 
@@ -5864,12 +5831,10 @@ _jumbleList(YbJumbleState *jstate, Node *node)
 			foreach(l, expr)
 				AppendJumble32(jstate, (const unsigned char *) &lfirst_oid(l));
 			break;
-#if 0
 		case T_XidList:
 			foreach(l, expr)
 				AppendJumble32(jstate, (const unsigned char *) &lfirst_xid(l));
 			break;
-#endif
 		default:
 			elog(ERROR, "unrecognized list node type: %d",
 				 (int) expr->type);
@@ -5923,10 +5888,8 @@ _jumbleVariableSetStmt(YbJumbleState *jstate, Node *node)
 	 * Account for the list of arguments in query jumbling only if told by the
 	 * parser.
 	 */
-#if 0
 	if (expr->jumble_args)
 		JUMBLE_NODE(args);
-#endif
 	JUMBLE_FIELD(is_local);
 	/* JUMBLE_LOCATION(location); */
 }

@@ -182,4 +182,71 @@ public class TestYbPlanId extends BasePgSQLTest {
                         "AND y.b1=z.b1 AND y.c1=1 AND z.c1=2", true));
     return arr;
   }
+
+  /**
+   * SQL/JSON expressions and RETURNING old/new of a view expression (gh-40288).
+   */
+  @Test
+  public void testYbPlanIdJsonAndReturning() throws Exception {
+    Statement stmt = connection.createStatement();
+
+    stmt.execute("CREATE TABLE t61(id int PRIMARY KEY, a int)");
+    stmt.execute("CREATE VIEW v61 AS SELECT id, a, a * 2 AS a2 FROM t61");
+
+    ArrayList<Triple<String, String, Boolean>> arr = new ArrayList<>();
+
+    arr.add(Triple.of("SELECT JSON_ARRAY(1)",
+                      "SELECT JSON_ARRAY(2)", true));
+    arr.add(Triple.of("SELECT JSON_ARRAY(1)",
+                      "SELECT JSON_OBJECT('a': 1)", false));
+    arr.add(Triple.of("SELECT JSON_SCALAR(1)",
+                      "SELECT JSON_SCALAR(2)", true));
+    arr.add(Triple.of("SELECT JSON_SCALAR(1)",
+                      "SELECT JSON_ARRAY(1)", false));
+    arr.add(Triple.of("SELECT '{\"a\":1}'::jsonb IS JSON",
+                      "SELECT '{\"b\":2}'::jsonb IS JSON", true));
+    arr.add(Triple.of("SELECT '{\"a\":1}'::jsonb IS JSON",
+                      "SELECT '{\"a\":1}'::jsonb IS JSON ARRAY", false));
+    arr.add(Triple.of("SELECT json_value('{\"a\":1}'::jsonb, '$.a')",
+                      "SELECT json_value('{\"a\":2}'::jsonb, '$.b')", true));
+    arr.add(Triple.of("SELECT json_value('{\"a\":1}'::jsonb, '$.a')",
+                      "SELECT json_query('{\"a\":1}'::jsonb, '$.a')", false));
+    arr.add(Triple.of("SELECT json_value('{\"a\":1}'::jsonb, '$.a')",
+                      "SELECT json_exists('{\"a\":1}'::jsonb, '$.a')", false));
+    arr.add(Triple.of("SELECT json_value('{\"a\":1}'::jsonb, '$.a' RETURNING int)",
+                      "SELECT json_value('{\"a\":1}'::jsonb, '$.a' RETURNING text)", false));
+    arr.add(Triple.of("SELECT JSON_ARRAYAGG(a) FROM t61",
+                      "SELECT JSON_OBJECTAGG(a: a) FROM t61", false));
+    arr.add(Triple.of(
+        "SELECT * FROM json_table('[{\"a\":1}]'::json, '$[*]' " +
+            "COLUMNS (a int PATH '$.a')) jt",
+        "SELECT * FROM json_table('[{\"a\":2}]'::json, '$[*]' " +
+            "COLUMNS (a int PATH '$.a')) jt", true));
+    arr.add(Triple.of(
+        "SELECT * FROM json_table('[{\"a\":1}]'::json, '$[*]' " +
+            "COLUMNS (a int PATH '$.a')) jt",
+        "SELECT * FROM json_table('[{\"a\":1}]'::json, '$[*]' " +
+            "COLUMNS (a text PATH '$.a')) jt", false));
+    arr.add(Triple.of(
+        "UPDATE v61 SET a = 1 WHERE id = 1 RETURNING old.a2, new.a2",
+        "UPDATE v61 SET a = 2 WHERE id = 2 RETURNING old.a2, new.a2", true));
+    arr.add(Triple.of(
+        "UPDATE v61 SET a = 1 WHERE id = 1 RETURNING old.a2",
+        "UPDATE v61 SET a = 1 WHERE id = 1 RETURNING new.a2", false));
+    arr.add(Triple.of(
+        "UPDATE v61 SET a = 1 WHERE id = 1 RETURNING old.a",
+        "UPDATE v61 SET a = 1 WHERE id = 1 RETURNING old.a2", false));
+
+    for (int i = 0; i < arr.size(); ++i) {
+      Triple<String, String, Boolean> testInstance = arr.get(i);
+
+      LOG.info(testInstance.getLeft());
+      LOG.info(testInstance.getMiddle());
+
+      long planId1 = getExplainPlanId(stmt, testInstance.getLeft());
+      long planId2 = getExplainPlanId(stmt, testInstance.getMiddle());
+
+      assertTrue((planId1 == planId2) == testInstance.getRight());
+    }
+  }
 }
