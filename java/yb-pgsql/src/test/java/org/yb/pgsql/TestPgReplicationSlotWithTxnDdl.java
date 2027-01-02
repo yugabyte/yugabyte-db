@@ -806,6 +806,66 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     conn.close();
   }
 
+  // The publication refresh caused by the first rewrite reads the catalog between the two rewrites,
+  // where the transient table of the first one is still in pg_class. A publication of all tables
+  // must not take it for a published table: the slot has no replica identity for it.
+  @Test
+  public void twoRewritesInTransactionWithAllTablesPublication() throws Exception {
+    // pgoutput does not support CHANGE. A rewrite does not keep the identity that ALTER TABLE sets.
+    restartClusterWithFlags(Collections.emptyMap(),
+        Collections.singletonMap("ysql_yb_default_replica_identity", "DEFAULT"));
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int, b int, PRIMARY KEY (a ASC))");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_slot", PG_OUTPUT_PLUGIN_NAME);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO t1 VALUES (1, 10)");
+      stmt.execute("ALTER TABLE t1 ALTER COLUMN b TYPE bigint");
+      stmt.execute("INSERT INTO t1 VALUES (2, 20)");
+      stmt.execute("ALTER TABLE t1 ALTER COLUMN b TYPE text");
+      stmt.execute("INSERT INTO t1 VALUES (3, 'thirty')");
+      stmt.execute("COMMIT");
+    }
+
+    PGReplicationStream stream = startStream(replConnection, "test_slot", "pub");
+    List<PgOutputMessage> result = receiveMessage(stream, 13);
+
+    PgOutputMessage t1WithInt = PgOutputRelationMessage.CreateForComparison(
+        "public", "t1", 'd' /* replicaIdentity */,
+        Arrays.asList(column("a", INT4_OID), column("b", INT4_OID)));
+    PgOutputMessage t1WithBigint = PgOutputRelationMessage.CreateForComparison(
+        "public", "t1", 'd' /* replicaIdentity */,
+        Arrays.asList(column("a", INT4_OID), column("b", INT8_OID)));
+    PgOutputMessage t1WithText = PgOutputRelationMessage.CreateForComparison(
+        "public", "t1", 'd' /* replicaIdentity */,
+        Arrays.asList(column("a", INT4_OID), column("b", TEXT_OID)));
+    // The rows that a rewrite copies are streamed too, followed by the relation once more.
+    List<PgOutputMessage> expectedResult = Arrays.asList(
+        beginMessage(2),
+        t1WithInt,
+        insert("1", "10"),
+        t1WithBigint,
+        insert("1", "10"),
+        t1WithBigint,
+        insert("2", "20"),
+        t1WithText,
+        insert("1", "10"),
+        insert("2", "20"),
+        t1WithText,
+        insert("3", "thirty"),
+        commitMessage());
+    assertMessages(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
   // The publication refresh caused by a table rewrite reads the publication's tables within the
   // transaction. An ALTER PUBLICATION ADD TABLE rolled back to a savepoint earlier in the
   // transaction must not be visible to it, so the rows of that table are not streamed.
