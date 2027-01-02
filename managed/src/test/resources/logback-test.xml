@@ -7,7 +7,11 @@
   <conversionRule conversionWord="coloredLevel" converterClass="play.api.libs.logback.ColoredLevel" />
 
 
-  <if condition='property("cloud").equals("true")'>
+  <condition class="ch.qos.logback.core.boolex.PropertyEqualityCondition">
+    <key>cloud</key>
+    <value>true</value>
+  </condition>
+  <if>
     <then>
       <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
         <encoder class="net.logstash.logback.encoder.LoggingEventCompositeJsonEncoder">
@@ -56,7 +60,11 @@
         </filter>
       </appender>
 
-    <if condition='property("LOGTESTTOFILE").equals("true")'>
+    <condition class="ch.qos.logback.core.boolex.PropertyEqualityCondition">
+      <key>LOGTESTTOFILE</key>
+      <value>true</value>
+    </condition>
+    <if>
     <then>
       <appender name="FILE" class="ch.qos.logback.core.FileAppender">
         <encoder>
@@ -78,7 +86,11 @@
     <neverBlock>true</neverBlock>
   </appender>
 
-<if condition='property("LOGTESTTOFILE").equals("true")'>
+<condition class="ch.qos.logback.core.boolex.PropertyEqualityCondition">
+  <key>LOGTESTTOFILE</key>
+  <value>true</value>
+</condition>
+<if>
     <then>
   <appender name="ASYNCFILE" class="ch.qos.logback.classic.AsyncAppender">
     <appender-ref ref="FILE" />
@@ -115,7 +127,11 @@
   <logger name="io.zonky.test.db.postgres.embedded.EmbeddedPostgres" level="OFF" />
 
 
-    <if condition='property("LOGTESTTOFILE").equals("true")'>
+    <condition class="ch.qos.logback.core.boolex.PropertyEqualityCondition">
+      <key>LOGTESTTOFILE</key>
+      <value>true</value>
+    </condition>
+    <if>
     <then>
   <root level="WARN">
     <appender-ref ref="ASYNCSTDOUT" />

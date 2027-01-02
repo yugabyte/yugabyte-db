@@ -29,6 +29,7 @@ import javax.inject.Singleton;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.slf4j.MarkerFactory;
 import play.libs.Json;
 import play.libs.typedmap.TypedKey;
 import play.mvc.Http;
@@ -226,7 +227,7 @@ public class AuditService {
             userAddress,
             redactedTaskDiff);
     MDC.put("logType", "audit");
-    LOG.info(Json.toJson(entry).toString());
+    LOG.info(MarkerFactory.getMarker("audit"), Json.toJson(entry).toString());
     MDC.remove("logType");
   }
 

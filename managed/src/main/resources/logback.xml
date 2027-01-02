@@ -4,6 +4,26 @@
   <property name="cloud" value="${yb.cloud.enabled}"/>
   <conversionRule conversionWord="coloredLevel" converterClass="play.api.libs.logback.ColoredLevel" />
 
+  <!-- What the filters on the "audit" marker reply. Set here because <sift> does not support <if>. -->
+  <condition class="ch.qos.logback.core.boolex.PropertyEqualityCondition">
+    <key>auditLogOutputToFile</key>
+    <value>false</value>
+  </condition>
+  <if>
+    <then>
+      <property name="auditToFile" value="DENY"/>
+    </then>
+  </if>
+  <condition class="ch.qos.logback.core.boolex.PropertyEqualityCondition">
+    <key>auditLogOutputToStdout</key>
+    <value>true</value>
+  </condition>
+  <if>
+    <then>
+      <property name="auditToStdout" value="NEUTRAL"/>
+    </then>
+  </if>
+
   <condition class="ch.qos.logback.core.boolex.PropertyEqualityCondition">
     <key>cloud</key>
     <value>true</value>
@@ -59,13 +79,10 @@
 
             <!-- for audit logs do not write to file if auditLogOutputToFile is false -->
             <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
-              <evaluator>
-                <expression>
-                  (((String) mdc.get("logType")) == "audit") &amp;&amp;
-                  (${auditLogOutputToFile:-true} == false)
-                </expression>
+              <evaluator class="ch.qos.logback.classic.boolex.OnMarkerEvaluator">
+                <marker>audit</marker>
               </evaluator>
-              <OnMatch>DENY</OnMatch>
+              <onMatch>${auditToFile:-NEUTRAL}</onMatch>
             </filter>
 
           </appender>
@@ -110,13 +127,10 @@
 
             <!-- for audit logs do not write to file if auditLogOutputToFile is false -->
             <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
-              <evaluator>
-                <expression>
-                  (((String) mdc.get("logType")) == "audit") &amp;&amp;
-                  (${auditLogOutputToFile:-true} == false)
-                </expression>
+              <evaluator class="ch.qos.logback.classic.boolex.OnMarkerEvaluator">
+                <marker>audit</marker>
               </evaluator>
-              <OnMatch>DENY</OnMatch>
+              <onMatch>${auditToFile:-NEUTRAL}</onMatch>
             </filter>
 
           </appender>
@@ -168,13 +182,10 @@
 
         <!-- for audit logs do not write to console if auditLogOutputToStdout is false  -->
         <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
-          <evaluator>
-            <expression>
-              (((String) mdc.get("logType")) == "audit") &amp;&amp;
-              (${auditLogOutputToStdout:-false} == false)
-            </expression>
+          <evaluator class="ch.qos.logback.classic.boolex.OnMarkerEvaluator">
+            <marker>audit</marker>
           </evaluator>
-          <OnMatch>DENY</OnMatch>
+          <onMatch>${auditToStdout:-DENY}</onMatch>
         </filter>
       </appender>
     </then>
@@ -190,13 +201,10 @@
 
         <!-- for audit logs do not write to console if auditLogOutputToStdout is false  -->
         <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
-          <evaluator>
-            <expression>
-              (((String) mdc.get("logType")) == "audit") &amp;&amp;
-              (${auditLogOutputToStdout:-false} == false)
-            </expression>
+          <evaluator class="ch.qos.logback.classic.boolex.OnMarkerEvaluator">
+            <marker>audit</marker>
           </evaluator>
-          <OnMatch>DENY</OnMatch>
+          <onMatch>${auditToStdout:-DENY}</onMatch>
         </filter>
       </appender>
     </else>
