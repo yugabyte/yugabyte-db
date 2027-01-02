@@ -196,6 +196,8 @@ MACHINE_API int yb_machine_tls_set_dh_params_file(machine_tls_t *, char *);
 
 MACHINE_API int yb_machine_tls_set_passphrase_command(machine_tls_t *, char *);
 
+MACHINE_API void machine_tls_cache_invalidate(void);
+
 MACHINE_API int yb_machine_tls_validate_server_context(machine_tls_t *, char *,
 						     int);
 
