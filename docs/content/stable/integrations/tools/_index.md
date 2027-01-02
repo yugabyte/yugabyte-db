@@ -107,6 +107,13 @@ The following integration guides were contributed by members of the YugabyteDB c
     </a>
   </li>
 
+  <li>
+    <a href="schemagate/">
+      <img src="/images/develop/tools/schemagate/schemagate-icon.png">
+      schemagate
+    </a>
+  </li>
+
 </ul>
 
 ## YugabyteDB prerequisites
