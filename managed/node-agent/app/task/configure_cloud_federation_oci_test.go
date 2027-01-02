@@ -21,6 +21,7 @@ const (
 	testAudience = "//iam.googleapis.com/projects/1/locations/global/" +
 		"workloadIdentityPools/p/providers/a"
 	testDomain    = "https://idcs-abc123.identity.oraclecloud.com"
+	testRoleArn   = "arn:aws:iam::123456789012:role/r"
 	testHome      = "/home/yugabyte"
 	testBin       = testHome + "/node-agent/pkg/bin/node-agent"
 	testTokenFile = testHome + "/.yugabyte/federation/oci-identity-token.jwt"
@@ -28,7 +29,7 @@ const (
 
 func ociHandler(audience, domain string) *ConfigureCloudFederation {
 	h := gcsHandler(audience)
-	h.param.SourceCloud = pb.ConfigureCloudFederationInput_OCI
+	h.param.SourceCloud = pb.CloudProvider_OCI
 	if domain != "" {
 		h.param.OciSource = &pb.OciSourceConfig{IdentityDomainUrl: domain}
 	}
@@ -56,12 +57,12 @@ func TestDesiredStateHashOciSource(t *testing.T) {
 		t.Error("the hash must be stable and change with the source, audience, domain and home")
 	}
 	ociToS3 := s3Handler("arn:aws:iam::123456789012:role/r", testAudience, "p")
-	ociToS3.param.SourceCloud = pb.ConfigureCloudFederationInput_OCI
+	ociToS3.param.SourceCloud = pb.CloudProvider_OCI
 	for want, h := range map[string]*ConfigureCloudFederation{
 		"ociSource config is required": ociHandler(testAudience, ""),
 		"invalid identity domain":      ociHandler(testAudience, "http://insecure.example.com"),
 		"audience":                     ociHandler("not a valid audience!!", testDomain),
-		"unsupported federation":       {param: &pb.ConfigureCloudFederationInput{}},
+		"no federation targets":        {param: &pb.ConfigureCloudFederationInput{}},
 		"is not supported":             ociToS3,
 	} {
 		if _, err := h.desiredStateHash(testHome); !strings.Contains(fmt.Sprint(err), want) {

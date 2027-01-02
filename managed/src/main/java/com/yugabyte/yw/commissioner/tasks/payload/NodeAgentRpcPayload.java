@@ -57,10 +57,12 @@ import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.YCQLAuditConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
 import com.yugabyte.yw.models.helpers.telemetry.GCPCloudMonitoringConfig;
+import com.yugabyte.yw.nodeagent.CloudProvider;
 import com.yugabyte.yw.nodeagent.ConfigureCloudFederationInput;
 import com.yugabyte.yw.nodeagent.ConfigureNodeExporterInput;
 import com.yugabyte.yw.nodeagent.ConfigureServerInput;
 import com.yugabyte.yw.nodeagent.DownloadSoftwareInput;
+import com.yugabyte.yw.nodeagent.FederationTarget;
 import com.yugabyte.yw.nodeagent.GcsConfig;
 import com.yugabyte.yw.nodeagent.InstallOtelCollectorInput;
 import com.yugabyte.yw.nodeagent.InstallSoftwareInput;
@@ -715,19 +717,19 @@ public class NodeAgentRpcPayload {
 
   /**
    * Builds the node-agent input for cross-cloud federated IAM on a node, filling the audience (and,
-   * for S3-on-GCP, the role ARN) for the given direction. Only static config is passed; credentials
-   * are minted in-process on the node.
+   * for S3, the role ARN) for each target. Only static config is passed; credentials are minted
+   * in-process on the node.
    *
-   * <p>The direction is decided by the caller rather than derived from the provider type here: an
-   * on-prem provider serves both, and only the node's detected physical cloud says which one this
-   * node needs.
+   * <p>The targets are decided by the caller rather than derived from the provider type here: an
+   * on-prem provider serves several clouds, and only the node's detected physical cloud says which
+   * of them this node needs.
    */
   public ConfigureCloudFederationInput setupConfigureCloudFederationBits(
       Universe universe,
       NodeDetails nodeDetails,
       NodeTaskParams taskParams,
       @Nullable CloudType sourceCloud,
-      @Nullable CrossCloudFederationTarget target,
+      List<CrossCloudFederationTarget> targets,
       NodeAgent nodeAgent) {
     ConfigureCloudFederationInput.Builder builder = ConfigureCloudFederationInput.newBuilder();
     Cluster cluster = universe.getCluster(nodeDetails.placementUuid);
@@ -747,25 +749,31 @@ public class NodeAgentRpcPayload {
       // Teardown removes every federation artifact, so it needs neither cloud nor settings.
       return builder.build();
     }
-    if (sourceCloud == null || target == null || target.targetCloud == null) {
+    if (sourceCloud == null || targets.isEmpty()) {
       throw new RuntimeException(
           "Source and target cloud are required to configure cross-cloud federation");
     }
+    builder.setSourceCloud(toProto(sourceCloud));
+    if (sourceCloud == CloudType.oci) {
+      builder.setOciSource(ociSource(provider));
+    }
+    targets.forEach(t -> builder.addTargets(federationTarget(sourceCloud, t)));
+    return builder.build();
+  }
+
+  // Provider-audience mode: YBA passes only static config, never a minted credential. Reaching
+  // GCS renders the external_account JSON from the audience; reaching S3 renders the
+  // AssumeRoleWithWebIdentity credential_process from role ARN + audience.
+  private static FederationTarget federationTarget(
+      CloudType sourceCloud, CrossCloudFederationTarget target) {
     if (!CrossCloudFederationDirections.isSupported(sourceCloud, target.targetCloud)) {
       throw new RuntimeException(
           String.format(
               "Cross-cloud federation from %s to %s is not supported",
               sourceCloud, target.targetCloud));
     }
-    builder.setSourceCloud(toProto(sourceCloud));
-    builder.setTargetCloud(toProto(target.targetCloud));
-    if (sourceCloud == CloudType.oci) {
-      builder.setOciSource(ociSource(provider));
-    }
-
-    // Provider-audience mode: YBA passes only static config, never a minted credential. Reaching
-    // GCS renders the external_account JSON from the audience; reaching S3 renders the
-    // AssumeRoleWithWebIdentity credential_process from role ARN + audience.
+    FederationTarget.Builder builder =
+        FederationTarget.newBuilder().setTargetCloud(toProto(target.targetCloud));
     switch (target.targetCloud) {
       case gcp:
         if (StringUtils.isBlank(target.audience)) {
@@ -803,14 +811,14 @@ public class NodeAgentRpcPayload {
     return OciSourceConfig.newBuilder().setIdentityDomainUrl(identityDomainUrl).build();
   }
 
-  private static ConfigureCloudFederationInput.CloudProvider toProto(CloudType cloud) {
+  private static CloudProvider toProto(CloudType cloud) {
     switch (cloud) {
       case aws:
-        return ConfigureCloudFederationInput.CloudProvider.AWS;
+        return CloudProvider.AWS;
       case gcp:
-        return ConfigureCloudFederationInput.CloudProvider.GCP;
+        return CloudProvider.GCP;
       case oci:
-        return ConfigureCloudFederationInput.CloudProvider.OCI;
+        return CloudProvider.OCI;
       default:
         throw new RuntimeException("Cross-cloud federation does not support cloud " + cloud);
     }

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -113,10 +114,14 @@ func (h *ConfigureCloudFederation) Handle(ctx context.Context) (*pb.DescribeTask
 		util.FileLogger().Error(ctx, err.Error())
 		return nil, err
 	}
+	targetClouds := make([]pb.CloudProvider, 0, len(h.param.GetTargets()))
+	for _, target := range h.param.GetTargets() {
+		targetClouds = append(targetClouds, target.GetTargetCloud())
+	}
 	util.FileLogger().Infof(
 		ctx,
-		"Reconciling cloud federation (direction=%s, enabled=%t)",
-		h.param.GetTargetCloud(),
+		"Reconciling cloud federation (targets=%s, enabled=%t)",
+		targetClouds,
 		h.param.GetEnabled(),
 	)
 
@@ -186,45 +191,66 @@ func (h *ConfigureCloudFederation) restartYbc(ctx context.Context) error {
 // Templates are deterministic, so identical inputs render identical files; comparing the hash to
 // the applied stamp is equivalent to comparing rendered content, without re-rendering here.
 func (h *ConfigureCloudFederation) desiredStateHash(ybHome string) (string, error) {
-	if err := validateFederationDirection(h.param.GetSourceCloud(), h.param.GetTargetCloud()); err != nil {
+	targets := h.param.GetTargets()
+	if len(targets) == 0 {
+		return "", errors.New("no federation targets; YBA and node agent versions differ")
+	}
+	lines := make([]string, 0, len(targets)+1)
+	for _, target := range targets {
+		line, err := h.targetState(ybHome, target)
+		if err != nil {
+			return "", err
+		}
+		lines = append(lines, line)
+	}
+	if h.isOciSource() {
+		oci := h.param.GetOciSource()
+		if err := validateOciSourceInputs(oci); err != nil {
+			return "", err
+		}
+		// The refresher unit is rendered from these once per node, whatever the targets are.
+		lines = append(lines, fmt.Sprintf("v1|oci-source|%s|fips=%t",
+			oci.GetIdentityDomainUrl(), ociFipsEnabled()))
+	}
+	// The order YBA lists the targets in changes nothing on the node.
+	slices.Sort(lines)
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// targetState validates one target and describes what its artifacts are rendered from. An AWS or
+// GCP node with one target hashes to what earlier releases stamped, so it is not re-applied.
+func (h *ConfigureCloudFederation) targetState(
+	ybHome string,
+	target *pb.FederationTarget,
+) (string, error) {
+	if err := validateFederationDirection(
+		h.param.GetSourceCloud(), target.GetTargetCloud()); err != nil {
 		return "", err
 	}
-	var canonical string
-	switch h.param.GetTargetCloud() {
-	case pb.ConfigureCloudFederationInput_GCP:
-		cfg := h.param.GetGcs()
+	switch target.GetTargetCloud() {
+	case pb.CloudProvider_GCP:
+		cfg := target.GetGcs()
 		if err := validateGcsInputs(cfg); err != nil {
 			return "", err
 		}
-		if h.isOciSource() {
-			oci := h.param.GetOciSource()
-			if err := validateOciSourceInputs(oci); err != nil {
-				return "", err
-			}
-			// The FIPS mode is rendered into the refresher unit, so a change must re-apply it.
-			canonical = fmt.Sprintf("v2|gcs-oci|%s|%s|%s|fips=%t",
-				ybHome, cfg.GetAudience(), oci.GetIdentityDomainUrl(), ociFipsEnabled())
-		} else {
-			// Unchanged from before OCI support, so existing nodes are not re-applied.
-			canonical = fmt.Sprintf("v1|gcs|%s|%s", ybHome, cfg.GetAudience())
-		}
-	case pb.ConfigureCloudFederationInput_AWS:
-		cfg := h.param.GetS3()
+		// Unchanged from before OCI support, so existing nodes are not re-applied.
+		return fmt.Sprintf("v1|gcs|%s|%s", ybHome, cfg.GetAudience()), nil
+	case pb.CloudProvider_AWS:
+		cfg := target.GetS3()
 		if err := validateS3Inputs(cfg); err != nil {
 			return "", err
 		}
-		canonical = fmt.Sprintf(
+		return fmt.Sprintf(
 			"v1|s3|%s|%s|%s|%s",
 			ybHome,
 			cfg.GetRoleArn(),
 			cfg.GetAudience(),
 			cfg.GetProfileName(),
-		)
+		), nil
 	default:
-		return "", fmt.Errorf("unsupported federation target cloud: %s", h.param.GetTargetCloud())
+		return "", fmt.Errorf("unsupported federation target cloud: %s", target.GetTargetCloud())
 	}
-	sum := sha256.Sum256([]byte(canonical))
-	return hex.EncodeToString(sum[:]), nil
 }
 
 // inSync reports whether the node is already configured for desiredHash: the applied stamp matches
@@ -243,16 +269,33 @@ func (h *ConfigureCloudFederation) inSync(ybHome, desiredHash string) bool {
 	if err != nil || !federationPathExists(filepath.Join(dropInDir, federationDropInFileName)) {
 		return false
 	}
-	switch h.param.GetTargetCloud() {
-	case pb.ConfigureCloudFederationInput_GCP:
-		if h.isOciSource() {
-			// A token that stopped being refreshed is drift, so re-applying repairs the timer.
-			return federationPathExists(filepath.Join(fedDir, gcpFedCredsFileName)) &&
-				ociTokenFresh(filepath.Join(fedDir, ociTokenFileName)) &&
-				h.ociRefresherComplete()
+	// A token that stopped being refreshed is drift, so re-applying repairs the timer.
+	if h.isOciSource() &&
+		!(ociTokenFresh(filepath.Join(fedDir, ociTokenFileName)) && h.ociRefresherComplete()) {
+		return false
+	}
+	return h.targetFilesPresent(ybHome)
+}
+
+// targetFilesPresent reports whether the files of every target are on the node.
+func (h *ConfigureCloudFederation) targetFilesPresent(ybHome string) bool {
+	for _, target := range h.param.GetTargets() {
+		if !targetArtifactsPresent(ybHome, target.GetTargetCloud()) {
+			return false
 		}
+	}
+	return true
+}
+
+func targetArtifactsPresent(
+	ybHome string,
+	targetCloud pb.CloudProvider,
+) bool {
+	fedDir := federationDir(ybHome)
+	switch targetCloud {
+	case pb.CloudProvider_GCP:
 		return federationPathExists(filepath.Join(fedDir, gcpFedCredsFileName))
-	case pb.ConfigureCloudFederationInput_AWS:
+	case pb.CloudProvider_AWS:
 		// The credential_process script and the managed ~/.aws/config block are the artifacts YBC
 		// depends on; a hand-removed block must count as drift even when the stamp matches.
 		return federationPathExists(filepath.Join(fedDir, awsCredentialProcessScriptName)) &&
@@ -312,8 +355,8 @@ func dirHasEntries(path string) bool {
 	return err == nil && len(entries) > 0
 }
 
-// setup writes the credential artifact(s) for the active flow, the env file consumed by YBC, and
-// the systemd drop-in that points YBC at that env file.
+// setup writes each target's credential artifacts, the env file consumed by YBC and the systemd
+// drop-in that points YBC at that env file, then removes the artifacts of dropped targets.
 func (h *ConfigureCloudFederation) setup(ctx context.Context, ybHome string) error {
 	fedDir := federationDir(ybHome)
 	envFile := filepath.Join(fedDir, federationEnvFileName)
@@ -340,50 +383,19 @@ func (h *ConfigureCloudFederation) setup(ctx context.Context, ybHome string) err
 		return err
 	}
 
-	var envCtx map[string]any
-	switch h.param.GetTargetCloud() {
-	case pb.ConfigureCloudFederationInput_GCP:
-		cfg := h.param.GetGcs()
-		if err := validateGcsInputs(cfg); err != nil {
+	tokenFile := ""
+	if h.isOciSource() {
+		var err error
+		// Once per node: every target reads the same token.
+		if tokenFile, err = h.setupOciToken(ctx, fedDir); err != nil {
 			return err
 		}
-		var credsFile string
-		if h.isOciSource() {
-			var err error
-			if credsFile, err = h.setupOciSource(ctx, fedDir, cfg.GetAudience()); err != nil {
-				return err
-			}
-		} else {
-			credsFile = filepath.Join(fedDir, gcpFedCredsFileName)
-			if err := module.InstallFile(
-				ctx,
-				map[string]any{"audience": cfg.GetAudience()},
-				filepath.Join(module.ServerTemplateSubpath, gcpFedCredsTemplate),
-				credsFile,
-				fs.FileMode(0600),
-				h.username,
-			); err != nil {
-				return err
-			}
-		}
-		envCtx = map[string]any{"flow": "gcs", "gcp_creds_path": credsFile}
-
-	case pb.ConfigureCloudFederationInput_AWS:
-		cfg := h.param.GetS3()
-		if err := validateS3Inputs(cfg); err != nil {
+	}
+	envCtx := map[string]any{}
+	for _, target := range h.param.GetTargets() {
+		if err := h.setupTarget(ctx, ybHome, target, tokenFile, envCtx); err != nil {
 			return err
 		}
-		if err := h.writeS3Artifacts(ctx, ybHome, cfg); err != nil {
-			return err
-		}
-		envCtx = map[string]any{
-			"flow":            "s3",
-			"aws_profile":     cfg.GetProfileName(),
-			"aws_config_path": filepath.Join(ybHome, ".aws", "config"),
-		}
-
-	default:
-		return fmt.Errorf("unsupported federation target cloud: %s", h.param.GetTargetCloud())
 	}
 
 	if err := module.InstallFile(
@@ -397,7 +409,96 @@ func (h *ConfigureCloudFederation) setup(ctx context.Context, ybHome string) err
 		return err
 	}
 
-	return h.writeDropIn(ctx, envFile)
+	if err := h.writeDropIn(ctx, envFile); err != nil {
+		return err
+	}
+
+	// Last, once the env file no longer names them.
+	return module.RunShellSteps(ctx, h.username, h.droppedTargetSteps(ybHome), h.logOut)
+}
+
+// droppedTargetSteps removes the files of a storage cloud dropped while the node keeps another
+// target. A node left with no target gets no call from YBA and keeps its files until federation is
+// disabled.
+func (h *ConfigureCloudFederation) droppedTargetSteps(ybHome string) []struct {
+	Desc string
+	Cmd  string
+} {
+	type step = struct {
+		Desc string
+		Cmd  string
+	}
+	has := map[pb.CloudProvider]bool{}
+	for _, target := range h.param.GetTargets() {
+		has[target.GetTargetCloud()] = true
+	}
+	fedDir := federationDir(ybHome)
+	var steps []step
+	if !has[pb.CloudProvider_GCP] {
+		steps = append(steps, step{"remove-dropped-gcs-creds",
+			"rm -f " + shellSingleQuote(filepath.Join(fedDir, gcpFedCredsFileName))})
+	}
+	if !has[pb.CloudProvider_AWS] {
+		steps = append(steps, step{"remove-dropped-s3-script",
+			"rm -f " + shellSingleQuote(filepath.Join(fedDir, awsCredentialProcessScriptName))})
+		// Only when our block is there, so a config without it is never rewritten.
+		awsConfig := filepath.Join(ybHome, ".aws", "config")
+		if awsManagedBlockPresent(awsConfig) {
+			steps = append(steps, step{"remove-dropped-aws-block",
+				removeManagedBlockCmd(awsConfig, awsConfigBlockBegin, awsConfigBlockEnd)})
+		}
+	}
+	return steps
+}
+
+// setupTarget writes one storage cloud's artifacts and adds the variables YBC needs to envCtx.
+// tokenFile is the identity token of an OCI node, empty elsewhere.
+func (h *ConfigureCloudFederation) setupTarget(
+	ctx context.Context,
+	ybHome string,
+	target *pb.FederationTarget,
+	tokenFile string,
+	envCtx map[string]any,
+) error {
+	switch target.GetTargetCloud() {
+	case pb.CloudProvider_GCP:
+		cfg := target.GetGcs()
+		if err := validateGcsInputs(cfg); err != nil {
+			return err
+		}
+		credsFile := filepath.Join(federationDir(ybHome), gcpFedCredsFileName)
+		template := gcpFedCredsTemplate
+		if h.isOciSource() {
+			template = gcpFedCredsOciTemplate
+		}
+		if err := module.InstallFile(
+			ctx,
+			map[string]any{"audience": cfg.GetAudience(), "token_file": tokenFile},
+			filepath.Join(module.ServerTemplateSubpath, template),
+			credsFile,
+			fs.FileMode(0600),
+			h.username,
+		); err != nil {
+			return err
+		}
+		envCtx["gcp_creds_path"] = credsFile
+
+	case pb.CloudProvider_AWS:
+		// TODO(PLAT-24193): the S3 script gets its token from GCE; an OCI node needs another.
+		cfg := target.GetS3()
+		if err := validateS3Inputs(cfg); err != nil {
+			return err
+		}
+		if err := h.writeS3Artifacts(ctx, ybHome, cfg); err != nil {
+			return err
+		}
+		envCtx["aws_profile"] = cfg.GetProfileName()
+		envCtx["aws_config_path"] = filepath.Join(ybHome, ".aws", "config")
+
+	default:
+		return fmt.Errorf("unsupported federation target cloud: %s", target.GetTargetCloud())
+	}
+	return nil
 }
 
 // writeDropIn installs the systemd drop-in that adds EnvironmentFile to the YBC
@@ -538,29 +639,23 @@ func (h *ConfigureCloudFederation) dropInDir() (string, bool, error) {
 }
 
 type federationDirection struct {
-	source, target pb.ConfigureCloudFederationInput_CloudProvider
+	source, target pb.CloudProvider
 }
 
 // federationDirections lists the (node cloud -> storage cloud) pairs this node-agent can
 // configure. Keep in step with YBA's CrossCloudFederationDirections.
 var federationDirections = map[federationDirection]bool{
 	// GCS-on-AWS: the node presents its AWS identity to GCP Workload Identity Federation.
-	{pb.ConfigureCloudFederationInput_AWS, pb.ConfigureCloudFederationInput_GCP}: true,
+	{pb.CloudProvider_AWS, pb.CloudProvider_GCP}: true,
 	// S3-on-GCP: the node exchanges its GCE token for AWS credentials.
-	{pb.ConfigureCloudFederationInput_GCP, pb.ConfigureCloudFederationInput_AWS}: true,
+	{pb.CloudProvider_GCP, pb.CloudProvider_AWS}: true,
 	// GCS-on-OCI: the node exchanges its instance principal for an identity-domain JWT.
-	{pb.ConfigureCloudFederationInput_OCI, pb.ConfigureCloudFederationInput_GCP}: true,
+	{pb.CloudProvider_OCI, pb.CloudProvider_GCP}: true,
 }
 
 // validateFederationDirection rejects a pair this node-agent has no artifacts for, rather than
-// writing credentials that cannot work. A YBA that predates the source field sends none, and
-// the target alone decides.
-func validateFederationDirection(
-	source, target pb.ConfigureCloudFederationInput_CloudProvider,
-) error {
-	if source == pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED {
-		return nil
-	}
+// writing credentials that cannot work.
+func validateFederationDirection(source, target pb.CloudProvider) error {
 	if !federationDirections[federationDirection{source, target}] {
 		return fmt.Errorf("federation from %s to %s is not supported", source, target)
 	}

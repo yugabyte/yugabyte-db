@@ -3,7 +3,12 @@
 package task
 
 import (
+	"context"
+	"node-agent/app/task/module"
 	pb "node-agent/generated/service"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -11,11 +16,11 @@ import (
 func gcsHandler(audience string) *ConfigureCloudFederation {
 	return &ConfigureCloudFederation{
 		param: &pb.ConfigureCloudFederationInput{
-			SourceCloud: pb.ConfigureCloudFederationInput_AWS,
-			TargetCloud: pb.ConfigureCloudFederationInput_GCP,
-			Config: &pb.ConfigureCloudFederationInput_Gcs{
-				Gcs: &pb.GcsConfig{Audience: audience},
-			},
+			SourceCloud: pb.CloudProvider_AWS,
+			Targets: []*pb.FederationTarget{{
+				TargetCloud: pb.CloudProvider_GCP,
+				Config:      &pb.FederationTarget_Gcs{Gcs: &pb.GcsConfig{Audience: audience}},
+			}},
 		},
 	}
 }
@@ -56,15 +61,15 @@ func TestDesiredStateHash(t *testing.T) {
 func s3Handler(roleArn, audience, profile string) *ConfigureCloudFederation {
 	return &ConfigureCloudFederation{
 		param: &pb.ConfigureCloudFederationInput{
-			SourceCloud: pb.ConfigureCloudFederationInput_GCP,
-			TargetCloud: pb.ConfigureCloudFederationInput_AWS,
-			Config: &pb.ConfigureCloudFederationInput_S3{
-				S3: &pb.S3Config{
+			SourceCloud: pb.CloudProvider_GCP,
+			Targets: []*pb.FederationTarget{{
+				TargetCloud: pb.CloudProvider_AWS,
+				Config: &pb.FederationTarget_S3{S3: &pb.S3Config{
 					RoleArn:     roleArn,
 					Audience:    audience,
 					ProfileName: profile,
-				},
-			},
+				}},
+			}},
 		},
 	}
 }
@@ -90,6 +95,10 @@ func TestDesiredStateHashS3(t *testing.T) {
 	if again := mustHash(s3Handler(roleA, aud, prof), "/home/yugabyte"); base != again {
 		t.Errorf("hash not stable for identical inputs: %s vs %s", base, again)
 	}
+	// Stamped by 2026.2: a change would restart YBC on every node federated from GCP.
+	if base != "d4a997396029a0204517bdcd1037ab969977735eeab3d5f8d26206848ef4c96e" {
+		t.Errorf("GCP-source hash changed: %s", base)
+	}
 	if h := mustHash(s3Handler(roleB, aud, prof), "/home/yugabyte"); base == h {
 		t.Error("hash must change when roleArn changes")
 	}
@@ -111,7 +120,7 @@ func TestValidateS3Inputs(t *testing.T) {
 	aud := "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a"
 	prof := "yb-cross-cloud-federation"
 
-	if err := validateS3Inputs(s3Handler(roleA, aud, prof).param.GetS3()); err != nil {
+	if err := validateS3Inputs(s3Handler(roleA, aud, prof).param.Targets[0].GetS3()); err != nil {
 		t.Errorf("valid inputs rejected: %v", err)
 	}
 	bad := []struct {
@@ -136,14 +145,134 @@ func TestValidateS3Inputs(t *testing.T) {
 	}
 }
 
+func TestDesiredStateHashTargets(t *testing.T) {
+	gcp := gcsHandler(testAudience).param.Targets[0]
+	aws := s3Handler(testRoleArn, testAudience, "p").param.Targets[0]
+	// No cloud pair gives one node two targets yet.
+	pair := federationDirection{pb.CloudProvider_GCP, pb.CloudProvider_GCP}
+	federationDirections[pair] = true
+	defer delete(federationDirections, pair)
+	handler := func(targets ...*pb.FederationTarget) *ConfigureCloudFederation {
+		return &ConfigureCloudFederation{param: &pb.ConfigureCloudFederationInput{
+			SourceCloud: pb.CloudProvider_GCP, Targets: targets}}
+	}
+	of := func(targets ...*pb.FederationTarget) string {
+		got, err := handler(targets...).desiredStateHash(testHome)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if of(gcp, aws) != of(aws, gcp) || of(gcp, aws) == of(gcp) || of(gcp, aws) == of(aws) {
+		t.Error("the hash must depend on which targets are set, not on their order")
+	}
+	bad := handler(gcp, &pb.FederationTarget{TargetCloud: pb.CloudProvider_AWS})
+	if _, err := bad.desiredStateHash(testHome); err == nil {
+		t.Error("expected an error for a target without settings")
+	}
+}
+
+func TestTargetFilesPresent(t *testing.T) {
+	home := t.TempDir()
+	h := &ConfigureCloudFederation{param: &pb.ConfigureCloudFederationInput{
+		Targets: []*pb.FederationTarget{
+			{TargetCloud: pb.CloudProvider_GCP},
+			{TargetCloud: pb.CloudProvider_AWS},
+		}}}
+	write := func(path, content string) {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(federationDir(home), gcpFedCredsFileName), "{}")
+	if h.targetFilesPresent(home) {
+		t.Error("want false with only the GCS file")
+	}
+	write(filepath.Join(federationDir(home), awsCredentialProcessScriptName), "")
+	write(filepath.Join(home, ".aws", "config"), awsConfigBlockBegin)
+	if !h.targetFilesPresent(home) {
+		t.Error("want true with both targets' files")
+	}
+}
+
+func TestDroppedTargetSteps(t *testing.T) {
+	const userProfile = "[default]\nregion = us-west-2\n"
+	block := awsConfigBlockBegin + "\n[profile p]\n" + awsConfigBlockEnd + "\n"
+	for name, tc := range map[string]struct {
+		handler         *ConfigureCloudFederation
+		gcsKept, s3Kept bool
+	}{
+		"gcs only": {gcsHandler(testAudience), true, false},
+		"s3 only":  {s3Handler(testRoleArn, testAudience, "p"), false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			gcs := filepath.Join(federationDir(home), gcpFedCredsFileName)
+			script := filepath.Join(federationDir(home), awsCredentialProcessScriptName)
+			awsConfig := filepath.Join(home, ".aws", "config")
+			for path, content := range map[string]string{
+				gcs: "{}", script: "", awsConfig: userProfile + block,
+			} {
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, step := range tc.handler.droppedTargetSteps(home) {
+				if out, err := exec.Command("sh", "-c", step.Cmd).CombinedOutput(); err != nil {
+					t.Fatalf("%s: %v %s", step.Desc, err, out)
+				}
+			}
+			want := userProfile
+			if tc.s3Kept {
+				want += block
+			}
+			got, err := os.ReadFile(awsConfig)
+			if err != nil || string(got) != want {
+				t.Errorf("aws config: want %q, got %q (%v)", want, got, err)
+			}
+			if federationPathExists(gcs) != tc.gcsKept || federationPathExists(script) != tc.s3Kept {
+				t.Errorf("gcs creds %t, s3 script %t",
+					federationPathExists(gcs), federationPathExists(script))
+			}
+		})
+	}
+}
+
+func TestFederationEnvTemplate(t *testing.T) {
+	const gcs = "GOOGLE_APPLICATION_CREDENTIALS=/c.json"
+	const s3 = "AWS_PROFILE=p\nAWS_CONFIG_FILE=/config"
+	path := filepath.Join("../../resources/templates/server", federationEnvTemplate)
+	for _, c := range []struct {
+		values map[string]any
+		want   string
+	}{
+		{map[string]any{"gcp_creds_path": "/c.json"}, gcs},
+		{map[string]any{"aws_profile": "p", "aws_config_path": "/config"}, s3},
+		{map[string]any{
+			"gcp_creds_path": "/c.json", "aws_profile": "p", "aws_config_path": "/config",
+		}, gcs + "\n" + s3},
+	} {
+		// Strictly, as setup does.
+		got, err := module.ResolveTemplateStrict(context.Background(), c.values, path, true)
+		if err != nil || strings.TrimSpace(got) != c.want {
+			t.Errorf("want %q, got %q (%v)", c.want, got, err)
+		}
+	}
+}
+
 // Every (source, target) pair: a node configured for any other would get credentials that cannot
 // work.
 func TestValidateFederationDirection(t *testing.T) {
-	const none, aws, gcp, oci = pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED,
-		pb.ConfigureCloudFederationInput_AWS, pb.ConfigureCloudFederationInput_GCP,
-		pb.ConfigureCloudFederationInput_OCI
-	for pair, ok := range map[[2]pb.ConfigureCloudFederationInput_CloudProvider]bool{
-		{aws, gcp}: true, {gcp, aws}: true, {oci, gcp}: true, {none, gcp}: true, {none, aws}: true,
+	const none, aws, gcp, oci = pb.CloudProvider_CLOUD_PROVIDER_UNSPECIFIED,
+		pb.CloudProvider_AWS, pb.CloudProvider_GCP, pb.CloudProvider_OCI
+	for pair, ok := range map[[2]pb.CloudProvider]bool{
+		{aws, gcp}: true, {gcp, aws}: true, {oci, gcp}: true, {none, gcp}: false, {none, aws}: false,
 		{aws, aws}: false, {gcp, gcp}: false, {aws, none}: false, {gcp, none}: false,
 		{oci, aws}: false, {aws, oci}: false, {gcp, oci}: false, {oci, oci}: false,
 	} {
