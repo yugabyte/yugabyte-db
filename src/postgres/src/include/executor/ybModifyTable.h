@@ -190,6 +190,18 @@ extern bool YBCExecuteDelete(Relation rel,
 							 EState *estate);
 
 /*
+ * Return the slot to use for DELETE RETURNING.
+ *
+ * A scan through a parent produces planSlot in the root relation's layout.
+ * The single-row path already fills planSlot using the result relation's
+ * layout and does not need conversion.
+ */
+extern TupleTableSlot *YbGetDeleteReturningSlot(ModifyTableState *mtstate,
+												ResultRelInfo *resultRelInfo,
+												TupleTableSlot *planSlot,
+												EState *estate);
+
+/*
  * Delete a tuple (identified by index columns and base table ybctid) from an
  * index's backing YugaByte index table.  'persist_missing_row' is as for
  * YBCExecuteDelete.

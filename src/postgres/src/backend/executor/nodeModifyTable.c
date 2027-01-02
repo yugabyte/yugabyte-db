@@ -2240,7 +2240,14 @@ ldelete:
 		}
 		else if (IsYBRelation(resultRelationDesc))
 		{
-			slot = context->planSlot;
+			slot = YbGetDeleteReturningSlot(context->mtstate, resultRelInfo,
+											context->planSlot, estate);
+
+			/*
+			 * RETURNING expressions might reference the tableoid column, so
+			 * (re)initialize tts_tableOid before evaluating them.
+			 */
+			slot->tts_tableOid = RelationGetRelid(resultRelationDesc);
 		}
 		else
 		{
