@@ -20,3 +20,27 @@ SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
  {"user": "yugabyte", "query": "TRUNCATE foo", "schema": "public", "version": 1, "variables": {"timezone": "America/Los_Angeles", "datestyle": "Postgres, MDY", "search_path": "\"$user\", public", "intervalstyle": "postgres_verbose", "default_tablespace": "", "check_function_bodies": "on", "yb_refresh_matview_in_place": "off", "yb_use_hash_splitting_by_default": "on", "yb_alter_type_reuse_expr_and_partial_indexes": "on"}, "command_tag": "TRUNCATE TABLE", "new_rel_map": [{"rel_name": "foo", "relfile_oid": "***", "rel_namespace": "public"}]}
 (2 rows)
 
+-- The target skips TRUNCATE triggers, so a DDL inside one is rejected.
+CREATE VIEW v AS SELECT 1;
+CREATE FUNCTION drop_v() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  DROP VIEW v;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER drop_v_trigger BEFORE TRUNCATE ON foo
+  FOR EACH STATEMENT EXECUTE FUNCTION drop_v();
+TRUNCATE foo;  -- should fail
+ERROR:  cannot run DROP VIEW inside a TRUNCATE trigger
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not run TRUNCATE triggers on the target.
+HINT:  Run the DDL separately from the TRUNCATE.
+CONTEXT:  SQL statement "DROP VIEW v"
+PL/pgSQL function drop_v() line 3 at SQL statement
+CREATE OR REPLACE TRIGGER drop_v_trigger AFTER TRUNCATE ON foo
+  FOR EACH STATEMENT EXECUTE FUNCTION drop_v();
+TRUNCATE foo;  -- should fail
+ERROR:  cannot run DROP VIEW inside a TRUNCATE trigger
+DETAIL:  This database is being replicated using xCluster automatic mode, which does not run TRUNCATE triggers on the target.
+HINT:  Run the DDL separately from the TRUNCATE.
+CONTEXT:  SQL statement "DROP VIEW v"
+PL/pgSQL function drop_v() line 3 at SQL statement
+DROP TABLE temp_foo;

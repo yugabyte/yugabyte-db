@@ -836,6 +836,18 @@ handle_ddl_start(PG_FUNCTION_ARGS)
 	if (creating_extension && IsInAutomaticMode())
 		ValidateExtensionScriptStatement(trig_data->tag);
 
+	/* The target skips TRUNCATE triggers, so their DDLs would be lost. */
+	if (IsReplicationSource() && !enable_manual_ddl_replication &&
+		InsideProcessedDdlSubtree() && IsA(parsetree, TruncateStmt))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot run %s inside a TRUNCATE trigger",
+						GetCommandTagName(trig_data->tag)),
+				 errdetail("This database is being replicated using xCluster "
+						   "automatic mode, which does not run TRUNCATE "
+						   "triggers on the target."),
+				 errhint("Run the DDL separately from the TRUNCATE.")));
+
 	if (IsDisabled())
 		PG_RETURN_NULL();
 

@@ -61,6 +61,7 @@
 #include "utils/tuplestore.h"
 
 /* YB includes */
+#include "pg_yb_utils.h"
 #include "utils/yb_tuplecache.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 
@@ -3363,6 +3364,10 @@ ExecBSTruncateTriggers(EState *estate, ResultRelInfo *relinfo)
 	int			i;
 	TriggerData LocTriggerData = {0};
 
+	/* YB: The triggers ran on the xCluster source; skip them on the target. */
+	if (yb_xcluster_automatic_mode_target_ddl)
+		return;
+
 	trigdesc = relinfo->ri_TrigDesc;
 
 	if (trigdesc == NULL)
@@ -3407,6 +3412,10 @@ void
 ExecASTruncateTriggers(EState *estate, ResultRelInfo *relinfo)
 {
 	TriggerDesc *trigdesc = relinfo->ri_TrigDesc;
+
+	/* YB: See ExecBSTruncateTriggers. */
+	if (yb_xcluster_automatic_mode_target_ddl)
+		return;
 
 	if (trigdesc && trigdesc->trig_truncate_after_statement)
 		AfterTriggerSaveEvent(estate, relinfo,
