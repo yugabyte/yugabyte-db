@@ -390,7 +390,7 @@ class RaftConsensusITest : public TabletServerIntegrationTestBase {
   // elections the surviving replicas lost to concurrent candidates.
   void CountSlowFailovers(
       double max_jitter_fraction, MonoDelta max_failover_time, int* slow_failovers,
-      int64_t* concurrent_election_losses);
+      int64_t* concurrent_election_losses, int delay_vote_ms);
 
   // Sum of the concurrent-election-loss counters of the given replicas' tservers.
   Result<int64_t> SumConcurrentElectionLosses(const vector<TServerDetails*>& replicas);
@@ -1922,7 +1922,7 @@ Result<int64_t> RaftConsensusITest::SumConcurrentElectionLosses(
 
 void RaftConsensusITest::CountSlowFailovers(
     double max_jitter_fraction, MonoDelta max_failover_time, int* slow_failovers,
-    int64_t* concurrent_election_losses) {
+    int64_t* concurrent_election_losses, int delay_vote_ms) {
   // Successful writes to wait for before each kill.
   constexpr int64_t kMinWrites = 10;
 
@@ -1932,6 +1932,7 @@ void RaftConsensusITest::CountSlowFailovers(
         Format("--leader_failure_max_missed_heartbeat_periods=$0",
                kFailoverTestMissedHeartbeatPeriods),
         Format("--leader_failure_detection_max_jitter_fraction=$0", max_jitter_fraction),
+        Format("--TEST_delay_vote_ms=$0", delay_vote_ms),
         // The scenario needs writes in flight; don't let a nearly full test host reject them.
         "--reject_writes_min_disk_space_pct=0",
       },
@@ -2039,7 +2040,8 @@ TEST_F(RaftConsensusITest, FailoverTimeAfterLeaderKill) {
   int slow_failovers = 0;
   int64_t concurrent_election_losses = 0;
   ASSERT_NO_FATALS(CountSlowFailovers(
-      kMaxJitterFraction, max_failover_time, &slow_failovers, &concurrent_election_losses));
+      kMaxJitterFraction, max_failover_time, &slow_failovers, &concurrent_election_losses,
+      /* delay_vote_ms= */ 0));
   ASSERT_LE(slow_failovers, kFailoverTestMaxSlowFailovers)
       << "Failovers slower than " << max_failover_time << " out of " << kFailoverTestIterations;
 }
@@ -2048,13 +2050,19 @@ TEST_F(RaftConsensusITest, FailoverTimeAfterLeaderKill) {
 // time out together and most failovers hit a split vote. The losing candidates retry within a
 // heartbeat interval instead of after another election timeout.
 TEST_F(RaftConsensusITest, FailoverTimeAfterSplitVote) {
+  // The followers time out a few ms apart. A split vote takes both to win their pre-elections and
+  // start real elections before either handles the other's vote request (#40767), which without
+  // a delay happens only when they time out within an RPC hop. The delay widens that window to
+  // itself.
+  constexpr int kDelayVoteMs = 20;
   const auto max_failover_time = MonoDelta::FromMilliseconds(
       kFailoverTestMinElectionTimeoutMs + kFailoverTestHeartbeatMs +
       kFailoverTestMinElectionTimeoutMs / 2);
   int slow_failovers = 0;
   int64_t concurrent_election_losses = 0;
   ASSERT_NO_FATALS(CountSlowFailovers(/* max_jitter_fraction= */ 0, max_failover_time,
-                                      &slow_failovers, &concurrent_election_losses));
+                                      &slow_failovers, &concurrent_election_losses,
+                                      kDelayVoteMs));
   ASSERT_LE(slow_failovers, kFailoverTestMaxSlowFailovers)
       << "Failovers slower than " << max_failover_time << " out of " << kFailoverTestIterations;
   // Otherwise the test didn't exercise the retry.
