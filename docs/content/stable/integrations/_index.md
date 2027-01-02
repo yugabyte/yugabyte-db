@@ -88,6 +88,7 @@ Version refers to the latest tested version of the integration.
 | pgAdmin         |         | Full    | [pgAdmin](tools/pgadmin/) |
 | SQL Workbench/J |         | Full    | [SQL Workbench/J](tools/sql-workbench/) |
 | TablePlus       | 2.18    | Full    | [TablePlus](tools/tableplus/) |
+| VisuaLeaf       |         | Community | [VisuaLeaf](tools/visualeaf/) |
 
 ### Application frameworks
 
