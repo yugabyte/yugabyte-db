@@ -404,12 +404,14 @@ class YBClient::Data {
   // state, we will update the internal state of the local tablet server if the tablet is in the
   // RUNNING state.
   //
+  // For follower reads, prefer candidates outside leader_blacklist, if there are any.
   // Returns NULL if there are no valid tablet servers.
   internal::RemoteTabletServer* SelectTServer(
       internal::RemoteTablet* rt,
       const ReplicaSelection selection,
       const std::set<std::string>& blacklist,
-      std::vector<internal::RemoteTabletServer*>* candidates);
+      std::vector<internal::RemoteTabletServer*>* candidates,
+      const internal::LeaderBlacklist* leader_blacklist = nullptr);
 
   // Sets 'master_proxy_' from the address specified by
   // 'leader_master_hostport_'.  Called by

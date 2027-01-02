@@ -400,8 +400,7 @@ void AssertPBsEqual(
 
 }  // namespace
 
-// Only a TServer whose cluster config version is behind the master's gets the config version,
-// replication info, and consumer registry.
+// Only a TServer whose cluster config version is behind the master's gets these snapshots.
 TEST_F(MasterTest, HeartbeatClusterConfigVersionGating) {
   auto& catalog_manager = mini_master_->catalog_manager_impl();
   auto cluster_config_info = catalog_manager.ClusterConfig();
@@ -411,6 +410,10 @@ TEST_F(MasterTest, HeartbeatClusterConfigVersionGating) {
     auto& pb = l.mutable_data()->pb;
     pb.set_version(pb.version() + 1);
     pb.mutable_replication_info()->mutable_live_replicas()->set_placement_uuid("live-placement");
+    // No tserver has registered with this address. It must be sent even when the node is down.
+    auto* blacklisted = pb.mutable_leader_blacklist()->add_hosts();
+    blacklisted->set_host("blacklisted.example.com");
+    blacklisted->set_port(9100);
     auto& producer = (*pb.mutable_consumer_registry()->mutable_producer_map())["replication-group"];
     producer.set_disable_stream(true);
     auto& stream = (*producer.mutable_stream_map())["stream-1"];
@@ -434,25 +437,33 @@ TEST_F(MasterTest, HeartbeatClusterConfigVersionGating) {
     ASSERT_EQ(resp.has_cluster_config_version(), expect_cluster_config);
     ASSERT_EQ(resp.has_cluster_replication_info(), expect_cluster_config);
     ASSERT_EQ(resp.has_consumer_registry(), expect_cluster_config);
+    ASSERT_EQ(resp.leader_blacklist_size(), expect_cluster_config ? 1 : 0);
     if (expect_cluster_config) {
       ASSERT_EQ(resp.cluster_config_version(), cluster_config.version());
       ASSERT_NO_FATALS(
           AssertPBsEqual(cluster_config.replication_info(), resp.cluster_replication_info()));
       ASSERT_NO_FATALS(
           AssertPBsEqual(cluster_config.consumer_registry(), resp.consumer_registry()));
+      ASSERT_NO_FATALS(
+          AssertPBsEqual(cluster_config.leader_blacklist().hosts(0), resp.leader_blacklist(0)));
     }
   }
 
   {
     auto l = cluster_config_info->LockForWrite();
-    l.mutable_data()->pb.clear_consumer_registry();
+    auto& pb = l.mutable_data()->pb;
+    pb.set_version(cluster_config.version() + 1);
+    pb.clear_consumer_registry();
+    pb.clear_leader_blacklist();
     l.Commit();
   }
-  req.set_cluster_config_version(cluster_config.version() - 1);
+  req.set_cluster_config_version(cluster_config.version());
   TSHeartbeatResponsePB resp;
   ASSERT_OK(catalog_manager.FillHeartbeatResponse(req, &resp));
+  ASSERT_EQ(resp.cluster_config_version(), cluster_config.version() + 1);
   ASSERT_TRUE(resp.has_cluster_replication_info());
   ASSERT_FALSE(resp.has_consumer_registry());
+  ASSERT_EQ(resp.leader_blacklist_size(), 0);
 }
 
 TEST_F(MasterTest, HeartbeatEncryptionRegistryResend) {
