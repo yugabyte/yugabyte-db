@@ -440,6 +440,9 @@ class SysCatalogTable {
   // Shutdown the tablet peer and apply pool which are not needed in shell mode for this master.
   Status GoIntoShellMode();
 
+  // True if the tablet on disk is a tombstone waiting to be replaced by remote bootstrap.
+  bool IsTombstoned() const;
+
   // Initializes the RaftPeerPB for the local peer.
   // Crashes due to an invariant check if the rpc server is not running.
   void InitLocalRaftPeerPB();
@@ -556,6 +559,8 @@ class SysCatalogTable {
 
   std::unique_ptr<tserver::FullCompactionManager> full_compaction_manager_;
 
+  // Created by the first SetupTabletPeer and shared by every tablet peer it sets up: remote
+  // bootstrap replaces the peer, never the manager. Shut down with the peer in CompleteShutdown.
   std::unique_ptr<consensus::MultiRaftManager> multi_raft_manager_;
 
   // Makes the two-phase StartShutdown / CompleteShutdown run at most once, in order. A removed

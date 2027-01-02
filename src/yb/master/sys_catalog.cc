@@ -58,6 +58,7 @@
 #include "yb/consensus/multi_raft_batcher.h"
 #include "yb/consensus/opid_util.h"
 #include "yb/consensus/quorum_util.h"
+#include "yb/consensus/raft_consensus.h"
 #include "yb/consensus/retryable_requests.h"
 #include "yb/consensus/state_change_context.h"
 
@@ -383,6 +384,20 @@ Status SysCatalogTable::Load(FsManager* fs_manager) {
     }
   }
 
+  // A tombstone, or a remote bootstrap cut short by a restart, cannot be bootstrapped locally. Come
+  // up with an unstarted peer, which only carries the metadata to CatalogManager's
+  // StartRemoteBootstrap. That sets up the peer it copies into with another SetupTabletPeer.
+  const auto data_state = metadata->tablet_data_state();
+  if (data_state == tablet::TABLET_DATA_TOMBSTONED || data_state == tablet::TABLET_DATA_COPYING) {
+    LOG(WARNING) << "SysCatalogTable on disk is " << tablet::TabletDataState_Name(data_state)
+                 << ", waiting for the master leader to remote bootstrap it";
+    // Passing no OpId retains the last logged OpId already in the metadata.
+    RETURN_NOT_OK(tserver::DeleteTabletData(
+        metadata, tablet::TABLET_DATA_TOMBSTONED, fs_manager->uuid(), yb::OpId()));
+    SetupTabletPeer(metadata);
+    return Status::OK();
+  }
+
   return SetupTablet(metadata);
 }
 
@@ -597,6 +612,7 @@ Status SysCatalogTable::GoIntoShellMode() {
   std::shared_ptr<tablet::TabletPeer> null_tablet_peer(nullptr);
   std::atomic_store(&tablet_peer_, null_tablet_peer);
   inform_removed_master_pool_.reset();
+  multi_raft_manager_.reset();
   raft_pool_.reset();
   snapshot_cleanup_pool_.reset();
   tablet_prepare_pool_.reset();
@@ -604,12 +620,18 @@ Status SysCatalogTable::GoIntoShellMode() {
   return Status::OK();
 }
 
+bool SysCatalogTable::IsTombstoned() const {
+  auto peer = tablet_peer();
+  return peer && peer->tablet_metadata()->tablet_data_state() == tablet::TABLET_DATA_TOMBSTONED;
+}
+
 void SysCatalogTable::SetupTabletPeer(const scoped_refptr<tablet::RaftGroupMetadata>& metadata) {
   InitLocalRaftPeerPB();
 
-  multi_raft_manager_ = std::make_unique<consensus::MultiRaftManager>(master_->messenger(),
-                                                                      &master_->proxy_cache(),
-                                                                      local_peer_pb_.cloud_info());
+  if (!multi_raft_manager_) {
+    multi_raft_manager_ = std::make_unique<consensus::MultiRaftManager>(
+        master_->messenger(), &master_->proxy_cache(), local_peer_pb_.cloud_info());
+  }
 
   if (!persistence_gate_) {
     // With the op's term: a catalog write admitted while this master was ready in an earlier term
@@ -756,6 +778,11 @@ Status SysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata
           multi_raft_manager_.get(),
           nullptr /* flush_bootstrap_state_pool */),
       "Failed to Init() TabletPeer");
+
+  VERIFY_RESULT(tablet_peer()->GetRaftConsensus())->SetNeedsRemoteBootstrapCallback(
+      [catalog_manager = master_->catalog_manager_impl()] {
+        catalog_manager->ScheduleSysCatalogTombstone();
+      });
 
   RETURN_NOT_OK_PREPEND(tablet_peer()->Start(consensus_info), "Failed to Start() TabletPeer");
 
