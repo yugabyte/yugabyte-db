@@ -24,6 +24,10 @@
 #include "utils/lsyscache.h"
 #include "utils/selfuncs.h"
 
+/* YB includes */
+#include "optimizer/yb_funcdeps.h"
+#include "pg_yb_utils.h"
+
 /*
  * Data structure for accumulating info about possible range-query
  * clause pairs in clauselist_selectivity.
@@ -127,6 +131,21 @@ clauselist_selectivity_ext(PlannerInfo *root,
 	RangeQueryClause *rqlist = NULL;
 	ListCell   *l;
 	int			listidx;
+
+	/*
+	 * YB: Remove the clauses that the rest of the list implies.  Such a
+	 * clause does not reduce the number of rows.  Counting its selectivity
+	 * would make the estimate too low.  If the rest of the list refutes a
+	 * clause, no row passes.
+	 */
+	if (IsYugaByteEnabled())
+	{
+		bool		yb_refuted;
+
+		clauses = yb_remove_implied_clauses(root, clauses, NIL, &yb_refuted);
+		if (yb_refuted)
+			return 0.0;
+	}
 
 	/*
 	 * If there's exactly one clause, just go directly to
