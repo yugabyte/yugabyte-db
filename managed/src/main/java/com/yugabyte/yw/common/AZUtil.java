@@ -212,14 +212,14 @@ public class AZUtil implements CloudUtil {
     return containerTokenMap;
   }
 
-  private void tryListObjects(BlobContainerClient client, String prefix) throws Exception {
+  private void tryListObjects(BlobContainerClient client, String prefix) {
     ListBlobsOptions blobsOptions = new ListBlobsOptions().setMaxResultsPerPage(1);
     if (StringUtils.isNotBlank(prefix)) {
       blobsOptions.setPrefix(prefix);
     }
     PagedIterable<BlobItem> blobItems = client.listBlobs(blobsOptions, Duration.ofMinutes(5));
     if (blobItems == null) {
-      throw new Exception("Fetched blobs iterable cannot be null");
+      throw new IllegalStateException("Fetched blobs iterable cannot be null");
     }
     blobItems.iterator().hasNext();
   }
@@ -608,14 +608,14 @@ public class AZUtil implements CloudUtil {
   }
 
   /**
-   * Validates create permission on a BlobContainerClient, apart from read, list or delete
-   * permissions if specified.
+   * Validates create and delete permissions on a BlobContainerClient, apart from read or list
+   * permissions if specified. For immutable storage, only checks that the path can be listed.
    */
   public void validateOnBlobContainerClient(
       BlobContainerClient blobContainerClient,
       String cloudPath,
       List<ExtraPermissionToValidate> permissions,
-      boolean skipDelete) {
+      boolean immutableStorage) {
     Optional<ExtraPermissionToValidate> unsupportedPermission =
         permissions.stream()
             .filter(
@@ -632,6 +632,14 @@ public class AZUtil implements CloudUtil {
               + " validation is not supported!");
     }
 
+    // An immutable container may be read-only to YBA, such as one shared only for restores, so only
+    // list it, as YBC does before a restore. Writes are left to the backups' own prechecks,
+    // such as YBC's write test on the DB nodes before a YBC backup.
+    if (immutableStorage) {
+      tryListObjects(blobContainerClient, cloudPath);
+      return;
+    }
+
     String objectName = getRandomUUID().toString() + ".txt";
     String completeObjectPath = BackupUtil.getPathWithPrefixSuffixJoin(cloudPath, objectName);
 
@@ -645,9 +653,7 @@ public class AZUtil implements CloudUtil {
       validateListBlobs(blobContainerClient, completeObjectPath);
     }
 
-    if (!skipDelete) {
-      validateDelete(blobContainerClient, completeObjectPath);
-    }
+    validateDelete(blobContainerClient, completeObjectPath);
   }
 
   /**
