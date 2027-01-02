@@ -283,6 +283,94 @@ TEST_F(CDCSDKCdcTableReaderDdlWalsenderTest, PgoutputStreamsRenamedAndDroppedCol
       kAll);
 }
 
+// An ANALYZE updates pg_class, but only statistics: the walsender does not refresh its catalog,
+// after which pgoutput would send the relation again. A DDL after it, or in one transaction with
+// it, is still followed.
+TEST_F(CDCSDKCdcTableReaderDdlWalsenderTest, PgoutputStreamsAcrossAnalyze) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  ASSERT_OK(CreatePgoutputSlot(conn, "slot1"));
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a')"));
+  ASSERT_OK(conn.Execute("ANALYZE t1"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (2, 'b')"));
+  ASSERT_OK(WaitForChanges(conn, 2, ASSERT_RESULT(TableFilter("t1"))));
+  ASSERT_OK(WaitForChanges(conn, 1, "table_oid = 'pg_class'::regclass"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 ADD COLUMN c INT"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 'c', 3)"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ANALYZE t1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 RENAME COLUMN v TO w"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (4, 'd', 4)"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_OK(WaitForChanges(conn, 4, ASSERT_RESULT(TableFilter("t1"))));
+
+  ASSERT_NO_FATALS(VerifyStreamed(
+      true /* pgoutput */,
+      "BEGIN\n"
+      "t1 RELATION id:23 v:25\n"
+      "t1 INSERT id=1 v=a\n"
+      "COMMIT\n"
+      "BEGIN\n"
+      "t1 INSERT id=2 v=b\n"
+      "COMMIT\n"
+      "BEGIN\n"
+      "t1 RELATION id:23 v:25 c:23\n"
+      "t1 INSERT id=3 v=c c=3\n"
+      "COMMIT\n"
+      "BEGIN\n"
+      "t1 RELATION id:23 w:25 c:23\n"
+      "t1 INSERT id=4 w=d c=4\n"
+      "COMMIT\n"));
+}
+
+// A walsender that stays connected for longer than the sys catalog keeps history, without a DDL in
+// that time, then streams the first change of a table that is not in its caches, which the last DDL
+// emptied. The sys catalog keeps history from the slot's position, which has moved on.
+TEST_F(CDCSDKCdcTableReaderDdlWalsenderTest, WalsenderOutlivesCatalogHistory) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_master_interval_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_retention_barrier_no_revision_interval_secs) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_syscatalog_history_retention_interval_sec) = 1;
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
+  ASSERT_OK(CreateTestTable(conn, "t2", 1 /* num_tablets */));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1, t2"));
+  ASSERT_OK(CreateTextSlot(conn, "slot1"));
+
+  const auto out_file = GetTestPath("walsender.out");
+  auto recvlogical = ASSERT_RESULT(StartRecvlogical(
+      "slot1", out_file, {"--status-interval=1", "--fsync-interval=1", "--no-loop"}));
+  std::string expected;
+  auto last_start = Now();
+  for (int id = 1; id <= 4; ++id) {
+    last_start = Now();
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO t1 VALUES ($0, 'a')", id));
+    expected += Format(
+        "BEGIN\ntable public.t1: INSERT: id[integer]:$0 v[text]:'a'\nCOMMIT\n", id);
+    ASSERT_EQ(ASSERT_RESULT(WaitForOutput(out_file, expected)), expected);
+    if (id == 1) {
+      ASSERT_OK(conn.Execute("CREATE TABLE t3 (id INT PRIMARY KEY)"));
+    }
+  }
+
+  auto sys_catalog = test_cluster()->mini_master()->tablet_peer();
+  ASSERT_OK(LoggedWaitFor(
+      [&] { return sys_catalog->get_cdc_sdk_safe_time() > last_start; },
+      kTimeout, "Wait for the sys catalog's barrier to pass the DDL"));
+  // Past the retention interval too, which the compaction then applies.
+  SleepFor(2s);
+  ASSERT_OK(CompactSystemTable());
+
+  ASSERT_OK(conn.Execute("INSERT INTO t2 VALUES (1, 'x')"));
+  expected += "BEGIN\ntable public.t2: INSERT: id[integer]:1 v[text]:'x'\nCOMMIT\n";
+  ASSERT_EQ(ASSERT_RESULT(WaitForOutput(out_file, expected)), expected);
+  ASSERT_OK(StopRecvlogical(*recvlogical));
+}
+
 // A walsender that reconnects after such a DDL pins the catalog as of the slot's position, from
 // before the DDL, and moves it at the DDL.
 TEST_F(CDCSDKCdcTableReaderDdlWalsenderTest, WalsenderResumesBeforeColumnDdl) {

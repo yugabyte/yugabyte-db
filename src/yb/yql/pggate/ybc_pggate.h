@@ -1129,8 +1129,10 @@ YbcStatus YBCQLValueToDatum(const YbcPgTypeEntity *type_entity, const void *ql_v
 
 // A table reader of the CDC table gets the values it hands to the decoder from the images of the
 // table, as opaque pointers like those of YBCPgGetCDCConsistentChanges. The images and the values
-// in them are held by an object that the caller frees once the batch is consumed.
+// in them are held by an object that the caller resets once a batch is consumed, for the next one.
 void* YBCPgNewCdcTableValues();
+
+void YBCPgResetCdcTableValues(void* values);
 
 void YBCPgFreeCdcTableValues(void* values);
 

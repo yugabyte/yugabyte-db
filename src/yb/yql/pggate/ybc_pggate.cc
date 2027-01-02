@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
 #include <boost/functional/hash.hpp>
 
 #include "yb/cdc/cdc_consumer.pb.h"
@@ -69,6 +70,7 @@
 #include "yb/util/logging.h"
 #include "yb/util/result.h"
 #include "yb/util/signal_util.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/slice.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
@@ -531,8 +533,45 @@ namespace {
 
 // Owns the images that a table reader hands to the decoder, whose columns point into them as
 // opaque QLValuePB pointers. A deque keeps the pointers valid as images are added.
-struct CdcTableValues {
-  std::deque<cdc::CdcTableImagePB> images;
+//
+// The images of a batch are reused for the next one: parsing into a used protobuf keeps the objects
+// that it has allocated, and allocating and freeing them for each row was 8% of the CPU of a
+// walsender. Large values, or the images of a large batch that small ones follow, are not kept.
+class CdcTableValues {
+ public:
+  // Makes the images available for the next batch. The decoder must be done with them.
+  void Reset() {
+    if (parsed_bytes_ > kMaxReusedBytes ||
+        images_.size() > kMaxReusedFactor * std::max(num_used_, kMinReusedImages)) {
+      images_.clear();
+      images_.shrink_to_fit();
+      parsed_bytes_ = 0;
+    }
+    num_used_ = 0;
+  }
+
+  Result<const cdc::CdcTableImagePB*> Parse(const char* bytes, size_t length) {
+    if (num_used_ == images_.size()) {
+      images_.emplace_back();
+    }
+    auto& image = images_[num_used_];
+    parsed_bytes_ += length;
+    if (!image.ParseFromArray(bytes, narrow_cast<int>(length))) {
+      return STATUS(Corruption, "Cannot parse an image of the CDC table");
+    }
+    ++num_used_;
+    return &image;
+  }
+
+ private:
+  // Bounds what the images hold, as strings that they keep are no longer than what was parsed.
+  static constexpr size_t kMaxReusedBytes = 16_MB;
+  static constexpr size_t kMaxReusedFactor = 8;
+  static constexpr size_t kMinReusedImages = 1024;
+
+  std::deque<cdc::CdcTableImagePB> images_;
+  size_t num_used_ = 0;
+  size_t parsed_bytes_ = 0;
 };
 
 // Fills a column of a change for the decoder from its value before and after the change, nullptr
@@ -552,25 +591,14 @@ void FillDatumMessage(
   col->before_op_is_omitted = !before;
 }
 
-Result<const cdc::CdcTableImagePB*> ParseCdcTableImage(
-    CdcTableValues& holder, const char* bytes, size_t length) {
-  if (!bytes) {
-    return nullptr;
-  }
-  auto& image = holder.images.emplace_back();
-  if (!image.ParseFromArray(bytes, narrow_cast<int>(length))) {
-    holder.images.pop_back();
-    return STATUS(Corruption, "Cannot parse an image of the CDC table");
-  }
-  return &image;
-}
-
 Status CdcTableImagesToColumns(
     CdcTableValues& holder, const char* before_bytes, size_t before_length,
     const char* after_bytes, size_t after_length, YbcPgDatumMessage** columns,
     int* column_count) {
-  const auto* before = VERIFY_RESULT(ParseCdcTableImage(holder, before_bytes, before_length));
-  const auto* after = VERIFY_RESULT(ParseCdcTableImage(holder, after_bytes, after_length));
+  const auto* before =
+      before_bytes ? VERIFY_RESULT(holder.Parse(before_bytes, before_length)) : nullptr;
+  const auto* after =
+      after_bytes ? VERIFY_RESULT(holder.Parse(after_bytes, after_length)) : nullptr;
 
   struct Column {
     int32_t attnum;
@@ -579,34 +607,51 @@ Status CdcTableImagesToColumns(
     const QLValuePB* after = nullptr;
   };
   // In the order of the after image, then the columns that only the before image has.
-  std::vector<Column> merged;
-  std::unordered_map<int32_t, size_t> index_of_attnum;
-  auto add = [&merged, &index_of_attnum](
-                 const cdc::CdcTableImagePB* image, bool is_after) -> Status {
-    if (!image) {
-      return Status::OK();
+  boost::container::small_vector<Column, 32> merged;
+  // Whether a column is one of the relation. The ybrowid of a table without a primary key is not,
+  // and the decoder skips it too (YBFindAttributeIndexInDescriptor).
+  auto is_table_column = [](const cdc::CdcTableColumnPB& column) -> Result<bool> {
+    const auto attnum = column.attnum();
+    if (attnum == std::to_underlying(PgSystemAttrNum::kYBRowId)) {
+      return false;
     }
-    for (const auto& column : image->columns()) {
-      const auto attnum = column.attnum();
-      // The ybrowid of a table without a primary key, which is no column of the relation. The
-      // decoder skips it too (YBFindAttributeIndexInDescriptor).
-      if (attnum == std::to_underlying(PgSystemAttrNum::kYBRowId)) {
+    SCHECK_GT(
+        attnum, 0, Corruption,
+        Format("Invalid attribute number $0 in an image of the CDC table", attnum));
+    return true;
+  };
+  // A column without a value is NULL, which IsNull says of the default value.
+  if (after) {
+    for (const auto& column : after->columns()) {
+      if (VERIFY_RESULT(is_table_column(column))) {
+        merged.push_back(Column{
+            .attnum = column.attnum(), .type_oid = column.type_oid(), .after = &column.value()});
+      }
+    }
+  }
+  if (before) {
+    // Both images normally list the columns in the same order, so look for a column first where the
+    // last one was found.
+    const auto num_after = merged.size();
+    size_t next = 0;
+    for (const auto& column : before->columns()) {
+      if (!VERIFY_RESULT(is_table_column(column))) {
         continue;
       }
-      SCHECK_GT(
-          attnum, 0, Corruption,
-          Format("Invalid attribute number $0 in an image of the CDC table", attnum));
-      const auto [it, inserted] = index_of_attnum.emplace(attnum, merged.size());
-      if (inserted) {
-        merged.push_back(Column{.attnum = attnum, .type_oid = column.type_oid()});
+      if (next >= num_after || merged[next].attnum != column.attnum()) {
+        next = 0;
+        while (next < num_after && merged[next].attnum != column.attnum()) {
+          ++next;
+        }
       }
-      // A column without a value is NULL, which IsNull says of the default value.
-      (is_after ? merged[it->second].after : merged[it->second].before) = &column.value();
+      if (next < num_after) {
+        merged[next++].before = &column.value();
+      } else {
+        merged.push_back(Column{
+            .attnum = column.attnum(), .type_oid = column.type_oid(), .before = &column.value()});
+      }
     }
-    return Status::OK();
-  };
-  RETURN_NOT_OK(add(after, true /* is_after */));
-  RETURN_NOT_OK(add(before, false /* is_after */));
+  }
 
   *column_count = narrow_cast<int>(merged.size());
   *columns = nullptr;
@@ -3433,6 +3478,10 @@ YbcStatus YBCQLValueToDatum(
 
 void* YBCPgNewCdcTableValues() {
   return new CdcTableValues;
+}
+
+void YBCPgResetCdcTableValues(void* values) {
+  static_cast<CdcTableValues*>(values)->Reset();
 }
 
 void YBCPgFreeCdcTableValues(void* values) {

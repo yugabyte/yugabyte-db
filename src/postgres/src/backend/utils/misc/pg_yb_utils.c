@@ -457,11 +457,11 @@ YbSetObjectLockingForCurrTxn()
 
 	/*
 	 * A walsender that reads the changes from a table decodes them in a
-	 * transaction of its own per commit group. It only reads, and what it takes
-	 * object locks for is to hold back concurrent DDLs, which it has no need
-	 * to. The locks cost a synchronous RPC to release at the end of every
-	 * replay subtransaction, a fifth of the walsender's time at 50K
-	 * changes/s. Without a pinned yb_read_time it would otherwise take them.
+	 * transaction of its own. It only reads, and what it takes object locks for
+	 * is to hold back concurrent DDLs, which it has no need to. The locks cost
+	 * a synchronous RPC to release at the end of the transaction, a fifth of the
+	 * walsender's time at 50K changes/s with one per commit group. Without a
+	 * pinned yb_read_time it would otherwise take them.
 	 * The reader is active whether yb_use_table_based_cdc or the CDC table's
 	 * test flag put the walsender on it.
 	 *

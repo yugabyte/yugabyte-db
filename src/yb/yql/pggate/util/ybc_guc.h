@@ -280,7 +280,7 @@ extern int yb_walsender_poll_sleep_duration_nonempty_ms;
 /*
  * How many virtual WAL records a walsender sends to the client between one
  * flush of its output and reply check and the next. 1 flushes after every
- * record.
+ * record. 0 batches records only if the walsender reads the CDC table.
  */
 extern int yb_walsender_records_per_flush;
 

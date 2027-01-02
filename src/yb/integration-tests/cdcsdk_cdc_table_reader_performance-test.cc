@@ -10,8 +10,8 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
-// Layer 14 of the CDC table: reader performance. The walsender's output batching and its skip of
-// object locks leave what it streams the same.
+// Layer 14 of the CDC table: reader performance. The walsender's output batching, its skip of
+// object locks and what it keeps between commit groups and batches leave what it streams the same.
 
 #include "yb/integration-tests/cdcsdk_cdc_table_system_test_base.h"
 
@@ -141,12 +141,13 @@ TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderStreamsWithUseTableBasedCdc
   ASSERT_NO_FATALS(TestStreamsWithoutObjectLocks(conn, "-c yb_use_table_based_cdc=on"));
 }
 
-// With yb_walsender_records_per_flush above 1, the walsender sends the records of a batch before
-// it flushes, and the output is the same as with a flush after each record. Each insert is its own
-// commit group, so a batch holds many of them.
+// The walsender sends the records of a batch before it flushes, by default and with
+// yb_walsender_records_per_flush above 1. The output is the same as with a flush after each record.
+// Each insert is its own commit group, so a batch holds many of them.
 TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderBatchesOutput) {
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
-  const std::vector<std::string> kArgs{"--option=include-xids=0", "--option=skip-empty-xacts=1"};
+  ASSERT_OK(CreateTextSlot(conn, "slot2"));
+  ASSERT_OK(CreateTextSlot(conn, "slot3"));
   constexpr int kRows = 500;
   std::string expected;
   for (int i = 1; i <= kRows; ++i) {
@@ -156,9 +157,89 @@ TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderBatchesOutput) {
   }
   ASSERT_OK(WaitForChanges(conn, kRows, ASSERT_RESULT(TableFilter("t1"))));
 
+  const std::pair<std::string, std::string> kSlotOptions[] = {
+      {"slot1", ""},
+      {"slot2", "-c yb_walsender_records_per_flush=1"},
+      {"slot3", "-c yb_walsender_records_per_flush=100"}};
+  for (const auto& [slot, pg_options] : kSlotOptions) {
+    SCOPED_TRACE(slot + " " + pg_options);
+    const auto out_file = GetTestPath(slot + ".out");
+    auto recvlogical = ASSERT_RESULT(StartRecvlogicalWithArgs(
+        slot, out_file, kRecvlogicalArgs, "" /* database */, pg_options));
+    ASSERT_EQ(ASSERT_RESULT(WaitForOutput(out_file, expected)), expected);
+    ASSERT_NO_FATALS(ExpectNoMoreOutput(out_file, expected));
+    ASSERT_OK(StopRecvlogical(*recvlogical));
+  }
+}
+
+// The commit groups of a batch are decoded in one transaction, and the images of a batch are parsed
+// into the protobufs of the one before. The output is the same when a group's columns and the
+// length of its values differ from the last one's, when a DDL or the size of the values ends the
+// transaction within a batch, and when the backlog takes many batches.
+TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderReusesTransactionAndImages) {
+  auto conn = ASSERT_RESULT(SetUpStreamedTable());
+  ASSERT_OK(CreateTextSlot(conn, "slot2"));
+  constexpr int kRows = 240;
+  constexpr int kFirstRowWithC = 120;
+  // 80 of these are several times the memory that the decoder's transaction may hold.
+  const std::string wide(50000, 'w');
+  std::string expected;
+  for (int i = 1; i <= kRows; ++i) {
+    if (i == kFirstRowWithC) {
+      ASSERT_OK(conn.Execute("ALTER TABLE t1 ADD COLUMN c INT"));
+    }
+    const auto value = i % 3 == 0 ? "null" : Format("'$0'", i % 3 == 1 ? wide : "a");
+    const bool has_c = i >= kFirstRowWithC;
+    ASSERT_OK(conn.ExecuteFormat(
+        "INSERT INTO t1 VALUES ($0, $1$2)", i, value, has_c ? Format(", $0", i) : ""));
+    expected += Format(
+        "BEGIN\ntable public.t1: INSERT: id[integer]:$0 v[text]:$1$2\nCOMMIT\n", i, value,
+        has_c ? Format(" c[integer]:$0", i) : "");
+  }
+  ASSERT_OK(WaitForChanges(conn, kRows, ASSERT_RESULT(TableFilter("t1"))));
+
+  const std::pair<std::string, std::string> kSlotOptions[] = {
+      {"slot1", ""},
+      {"slot2", "-c yb_test_cdc_table_reader_batch_rows=7"}};
+  for (const auto& [slot, pg_options] : kSlotOptions) {
+    SCOPED_TRACE(slot + " " + pg_options);
+    const auto out_file = GetTestPath(slot + ".out");
+    auto recvlogical = ASSERT_RESULT(StartRecvlogicalWithArgs(
+        slot, out_file, kRecvlogicalArgs, "" /* database */, pg_options));
+    // Not ASSERT_EQ, which would print megabytes.
+    ASSERT_TRUE(ASSERT_RESULT(WaitForOutput(out_file, expected)) == expected);
+    SleepFor(3s * kTimeMultiplier);
+    ASSERT_TRUE(ASSERT_RESULT(ReadOutput(out_file)) == expected);
+    ASSERT_OK(StopRecvlogical(*recvlogical));
+  }
+}
+
+// A walsender that is behind skips periods of more than a second without changes, which it does not
+// read in windows of the usual length, and streams every change around them in order.
+TEST_F(CDCSDKCdcTableReaderPerformanceTest, WalsenderSkipsQuietPeriods) {
+  auto conn = ASSERT_RESULT(SetUpStreamedTable());
+  std::string expected;
+  int id = 0;
+  for (const auto quiet : {0ms, 2500ms, 4000ms, 9000ms, 17000ms, 1200ms}) {
+    SleepFor(quiet);
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO t1 VALUES ($0, 'a')", ++id));
+      expected += Format(
+          "BEGIN\ntable public.t1: INSERT: id[integer]:$0 v[text]:'a'\nCOMMIT\n", id);
+    }
+  }
+  // The walsender starts behind a quiet period too, up to the safe time.
+  SleepFor(5s);
+  ASSERT_OK(WaitForChanges(conn, id, ASSERT_RESULT(TableFilter("t1"))));
+
   const auto out_file = GetTestPath("walsender.out");
   auto recvlogical = ASSERT_RESULT(StartRecvlogicalWithArgs(
-      "slot1", out_file, kArgs, "" /* database */, "-c yb_walsender_records_per_flush=100"));
+      "slot1", out_file, kRecvlogicalArgs, "" /* database */, "" /* pg_options */));
+  ASSERT_EQ(ASSERT_RESULT(WaitForOutput(out_file, expected)), expected);
+
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO t1 VALUES ($0, 'a')", ++id));
+  expected += Format(
+      "BEGIN\ntable public.t1: INSERT: id[integer]:$0 v[text]:'a'\nCOMMIT\n", id);
   ASSERT_EQ(ASSERT_RESULT(WaitForOutput(out_file, expected)), expected);
   ASSERT_NO_FATALS(ExpectNoMoreOutput(out_file, expected));
   ASSERT_OK(StopRecvlogical(*recvlogical));

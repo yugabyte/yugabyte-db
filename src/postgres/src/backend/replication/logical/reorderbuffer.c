@@ -123,6 +123,7 @@
 #include "pg_yb_utils.h"
 #include "replication/walsender_private.h"
 #include "replication/yb_virtual_wal_client.h"
+#include "replication/yb_virtual_wal_table_reader.h"
 #include "utils/catcache.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 
@@ -619,7 +620,7 @@ ReorderBufferAllocTupleBuf(ReorderBuffer *rb, Size tuple_len)
 	HeapTuple	tuple;
 	Size		alloc_len;
 
-	TimestampTz yb_start_time = GetCurrentTimestamp();
+	TimestampTz yb_start_time = YbWalSndStartTiming();
 
 	alloc_len = tuple_len + SizeofHeapTupleHeader;
 
@@ -630,7 +631,7 @@ ReorderBufferAllocTupleBuf(ReorderBuffer *rb, Size tuple_len)
 	if (IsYugaByteEnabled())
 	{
 		YbWalSndTotalTimeInReorderBufferMicros +=
-			YbCalculateTimeDifferenceInMicros(yb_start_time);
+			YbWalSndMicrosSince(yb_start_time);
 	}
 
 	return tuple;
@@ -845,7 +846,7 @@ ReorderBufferQueueChange(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn,
 {
 	ReorderBufferTXN *txn;
 
-	TimestampTz yb_start_time = GetCurrentTimestamp();
+	TimestampTz yb_start_time = YbWalSndStartTiming();
 
 	txn = ReorderBufferTXNByXid(rb, xid, true, NULL, lsn, true);
 
@@ -901,7 +902,7 @@ ReorderBufferQueueChange(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn,
 
 	if (IsYugaByteEnabled())
 		YbWalSndTotalTimeInReorderBufferMicros +=
-			YbCalculateTimeDifferenceInMicros(yb_start_time);
+			YbWalSndMicrosSince(yb_start_time);
 }
 
 /*
@@ -2280,6 +2281,8 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 	volatile bool stream_started = false;
 	ReorderBufferTXN *volatile curtxn = NULL;
 
+	bool		yb_in_decoder_txn = false;
+
 	if (!IsYugaByteEnabled())
 	{
 		/* build data to be able to lookup the CommandIds of catalog tuples */
@@ -2301,6 +2304,20 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 	 */
 	using_subtxn = IsTransactionOrTransactionBlock();
 
+	/*
+	 * YB: The walsender runs a transaction for nothing but to decode the changes
+	 * of the CDC table (YBLogicalDecodingProcessRecord). Replay in it, rather
+	 * than in a subtransaction of it, which was a tenth of the time of a
+	 * walsender streaming single-row transactions. If replay fails, it is
+	 * aborted, and the caller's memory context goes away with it.
+	 */
+	if (using_subtxn && YbTableReaderIsActive())
+	{
+		yb_in_decoder_txn = true;
+		using_subtxn = false;
+		ccxt = rb->context;
+	}
+
 	PG_TRY();
 	{
 		ReorderBufferChange *change;
@@ -2309,7 +2326,7 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 
 		if (using_subtxn)
 			BeginInternalSubTransaction(streaming ? "stream" : "replay");
-		else
+		else if (!yb_in_decoder_txn)
 			StartTransactionCommand();
 
 		/*
@@ -2826,7 +2843,8 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 		 * reassigned to the parent and we do not want any database access
 		 * have persistent effects.
 		 */
-		AbortCurrentTransaction();
+		if (!yb_in_decoder_txn)
+			AbortCurrentTransaction();
 
 		/* make sure there's no cache pollution */
 		if (rbtxn_distr_inval_overflowed(txn))
@@ -3056,7 +3074,7 @@ ReorderBufferCommit(ReorderBuffer *rb, TransactionId xid,
 {
 	ReorderBufferTXN *txn;
 
-	TimestampTz yb_start_time = GetCurrentTimestamp();
+	TimestampTz yb_start_time = YbWalSndStartTiming();
 
 	txn = ReorderBufferTXNByXid(rb, xid, false, NULL, InvalidXLogRecPtr,
 								false);
@@ -3071,7 +3089,7 @@ ReorderBufferCommit(ReorderBuffer *rb, TransactionId xid,
 
 	if (IsYugaByteEnabled())
 		YbWalSndTotalTimeInReorderBufferMicros +=
-			YbCalculateTimeDifferenceInMicros(yb_start_time);
+			YbWalSndMicrosSince(yb_start_time);
 }
 
 /*
@@ -3382,7 +3400,7 @@ ReorderBufferForget(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn)
 {
 	ReorderBufferTXN *txn;
 
-	TimestampTz yb_start_time = GetCurrentTimestamp();
+	TimestampTz yb_start_time = YbWalSndStartTiming();
 
 	txn = ReorderBufferTXNByXid(rb, xid, false, NULL, InvalidXLogRecPtr,
 								false);
@@ -3414,7 +3432,7 @@ ReorderBufferForget(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn)
 
 	if (IsYugaByteEnabled())
 		YbWalSndTotalTimeInReorderBufferMicros +=
-			YbCalculateTimeDifferenceInMicros(yb_start_time);
+			YbWalSndMicrosSince(yb_start_time);
 }
 
 /*
@@ -3597,7 +3615,7 @@ ReorderBufferImmediateInvalidation(ReorderBuffer *rb, uint32 ninvalidations,
 void
 ReorderBufferProcessXid(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn)
 {
-	TimestampTz yb_start_time = GetCurrentTimestamp();
+	TimestampTz yb_start_time = YbWalSndStartTiming();
 
 	/* many records won't have an xid assigned, centralize check here */
 	if (xid != InvalidTransactionId)
@@ -3605,7 +3623,7 @@ ReorderBufferProcessXid(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn)
 
 	if (IsYugaByteEnabled())
 		YbWalSndTotalTimeInReorderBufferMicros +=
-			YbCalculateTimeDifferenceInMicros(yb_start_time);
+			YbWalSndMicrosSince(yb_start_time);
 }
 
 /*

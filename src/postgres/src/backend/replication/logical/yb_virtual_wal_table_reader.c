@@ -92,7 +92,9 @@
 #include "replication/yb_virtual_wal_client.h"
 #include "replication/yb_virtual_wal_table_reader.h"
 #include "utils/builtins.h"
+#include "utils/datum.h"
 #include "utils/fmgroids.h"
+#include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -131,6 +133,18 @@
 #define YB_TABLE_READER_MIN_TARGET_ROWS 1000
 
 /*
+ * The least work_mem of the reader's queries, in kilobytes. The default of 4 MB
+ * is less than a sort of the target number of small rows takes.
+ */
+#define YB_TABLE_READER_MIN_WORK_MEM_KB (32 * 1024)
+
+/*
+ * What a row takes in the sort besides the columns that the query returns: the
+ * other sort keys and the sort's own bookkeeping.
+ */
+#define YB_TABLE_READER_SORT_ROW_OVERHEAD 128
+
+/*
  * How long one call of YbTableReaderGetChanges reads on, in milliseconds,
  * while it finds nothing to return.
  */
@@ -142,9 +156,15 @@
  * The transaction id is read as the text form of DocDB's TransactionId, NULL
  * for a single shard write. It has no alias, so the ORDER BY still sorts by
  * the uuid column.
+ *
+ * write_id is here only for the sort, which compares it for the rows of one
+ * transaction. Ahead of the columns of variable length its offset in a row is
+ * fixed. As a column that only the ORDER BY names it would come after them, and
+ * every comparison would walk the row to it.
  */
 #define YB_TABLE_READER_SELECT \
-	"SELECT commit_time, record_time, table_oid, op::\"char\", before, after, " \
+	"SELECT commit_time, record_time, write_id, table_oid, op::\"char\", " \
+	"before, after, " \
 	"NULLIF(transaction_id, '00000000-0000-0000-0000-000000000000')::text, " \
 	"aborted_subtxns FROM public.pg_yb_cdc_changes "
 
@@ -158,12 +178,13 @@
  */
 #define YB_COL_COMMIT_TIME 1
 #define YB_COL_RECORD_TIME 2
-#define YB_COL_TABLE_OID 3
-#define YB_COL_OP 4
-#define YB_COL_BEFORE 5
-#define YB_COL_AFTER 6
-#define YB_COL_TRANSACTION_ID 7
-#define YB_COL_ABORTED_SUBTXNS 8
+#define YB_COL_WRITE_ID 3
+#define YB_COL_TABLE_OID 4
+#define YB_COL_OP 5
+#define YB_COL_BEFORE 6
+#define YB_COL_AFTER 7
+#define YB_COL_TRANSACTION_ID 8
+#define YB_COL_ABORTED_SUBTXNS 9
 
 static bool yb_reader_active = false;
 
@@ -195,7 +216,9 @@ static int	yb_reader_prev_num_tables = 0;
  * As the CDC service does for the virtual WAL, a batch stops before a commit
  * group with a change to the catalog tables that a publication depends on, and
  * the caller refreshes the catalog and the table list before the next batch.
- * The catalog is refreshed for the changes up to yb_reader_catalog_refreshed_to.
+ * The pin, yb_reader_catalog_refreshed_to, is the commit time that the reader
+ * looks up the catalog as of. It moves at a refresh, and with the stream as long
+ * as no such change is read, see YbMovePinToPosition.
  */
 static bool yb_reader_needs_catalog_refresh = false;
 static uint64 yb_reader_catalog_change_time = 0;
@@ -220,6 +243,20 @@ static int	yb_reader_batch_rows = YB_TABLE_READER_BATCH_ROWS;
 /* Queries over a window of commit times, with $1 and $2 as its bounds. */
 static char *yb_reader_window_query = NULL;
 static char *yb_reader_group_query = NULL;
+/* Returns a row if the window has any. */
+static char *yb_reader_any_query = NULL;
+
+/* Their plans, prepared at the first use. */
+static SPIPlanPtr yb_reader_window_plan = NULL;
+static SPIPlanPtr yb_reader_group_plan = NULL;
+static SPIPlanPtr yb_reader_any_plan = NULL;
+
+/*
+ * The values that the columns of the last batch point into, see
+ * YBCPgNewCdcTableValues. Outside of the batch's context, so that the next
+ * batch reuses their memory.
+ */
+static void *yb_reader_values = NULL;
 
 void
 YbTableReaderInit(const Oid *table_oids, int num_tables,
@@ -257,6 +294,10 @@ YbTableReaderInit(const Oid *table_oids, int num_tables,
 				 YB_TABLE_READER_ORDER_BY, buckets.data);
 	yb_reader_window_query =
 		psprintf("%s LIMIT %d", yb_reader_group_query, yb_reader_batch_rows);
+	yb_reader_any_query =
+		psprintf("SELECT 1 FROM public.pg_yb_cdc_changes WHERE bucket_id IN (%s) "
+				 "AND commit_time >= $1 AND commit_time < $2 LIMIT 1",
+				 buckets.data);
 	pfree(buckets.data);
 	yb_reader_active = true;
 }
@@ -323,6 +364,17 @@ YbTableReaderDestroy(void)
 	yb_reader_context = NULL;
 	yb_reader_needs_catalog_refresh = false;
 	yb_reader_window_query = yb_reader_group_query = NULL;
+	yb_reader_any_query = NULL;
+	if (yb_reader_window_plan)
+		SPI_freeplan(yb_reader_window_plan);
+	if (yb_reader_group_plan)
+		SPI_freeplan(yb_reader_group_plan);
+	if (yb_reader_any_plan)
+		SPI_freeplan(yb_reader_any_plan);
+	yb_reader_window_plan = yb_reader_group_plan = yb_reader_any_plan = NULL;
+	if (yb_reader_values)
+		YBCPgFreeCdcTableValues(yb_reader_values);
+	yb_reader_values = NULL;
 	yb_reader_active = false;
 }
 
@@ -396,30 +448,46 @@ YbTableReaderReplicaIdentity(Oid table_oid)
 }
 
 /*
- * The replica identity of the table in the catalog that the historical read
- * context is set to. False if that catalog does not have the table. pg_class is
+ * A copy of the table's row of pg_class in the catalog that the historical read
+ * context is set to, NULL if that catalog does not have the table. pg_class is
  * scanned rather than looked up in the syscache, which would keep a negative
- * entry that the decoder's lookups of the table would then hit.
+ * entry that the decoder's lookups of the table would then hit, or a row from
+ * another time than the pin.
  */
-static bool
-YbScanReplicaIdentity(Oid table_oid, char *identity)
+static HeapTuple
+YbScanPgClass(Relation pg_class, Oid table_oid)
 {
-	Relation	pg_class;
 	ScanKeyData key;
 	SysScanDesc scan;
 	HeapTuple	tuple;
-	bool		found;
 
-	pg_class = table_open(RelationRelationId, AccessShareLock);
 	ScanKeyInit(&key, Anum_pg_class_oid, BTEqualStrategyNumber, F_OIDEQ,
 				ObjectIdGetDatum(table_oid));
 	scan = systable_beginscan(pg_class, ClassOidIndexId, true /* indexOK */ ,
 							  NULL, 1, &key);
 	tuple = systable_getnext(scan);
-	found = HeapTupleIsValid(tuple);
-	if (found)
-		*identity = ((Form_pg_class) GETSTRUCT(tuple))->relreplident;
+	if (HeapTupleIsValid(tuple))
+		tuple = heap_copytuple(tuple);
 	systable_endscan(scan);
+	return tuple;
+}
+
+/*
+ * The replica identity of the table in the catalog that the historical read
+ * context is set to. False if that catalog does not have the table.
+ */
+static bool
+YbScanReplicaIdentity(Oid table_oid, char *identity)
+{
+	Relation	pg_class = table_open(RelationRelationId, AccessShareLock);
+	HeapTuple	tuple = YbScanPgClass(pg_class, table_oid);
+	bool		found = HeapTupleIsValid(tuple);
+
+	if (found)
+	{
+		*identity = ((Form_pg_class) GETSTRUCT(tuple))->relreplident;
+		heap_freetuple(tuple);
+	}
 	table_close(pg_class, AccessShareLock);
 	return found;
 }
@@ -598,26 +666,36 @@ YbAddAbortedSubtxnSet(YbcPgChangeRecordBatch *batch, const YbcPgRowMessage *row,
 }
 
 /*
- * Reads an OID column of the image in the given column of the current SPI
- * tuple. False if the image or the column is not there.
+ * The columns of the image in the given column of the current SPI tuple, as the
+ * after values of cols. False if the image is not there.
  */
 static bool
-YbImageOid(HeapTuple tuple, TupleDesc tupdesc, int image_col, int attnum,
-		   void *values, Oid *oid)
+YbImageColumns(HeapTuple tuple, TupleDesc tupdesc, int image_col, void *values,
+			   YbcPgDatumMessage **cols, int *count)
 {
 	bool		isnull;
 	Datum		val = SPI_getbinval(tuple, tupdesc, image_col, &isnull);
 	bytea	   *image;
-	YbcPgDatumMessage *cols = NULL;
-	int			count = 0;
 
+	*cols = NULL;
+	*count = 0;
 	if (isnull)
 		return false;
 	image = DatumGetByteaPP(val);
 	HandleYBStatus(YBCPgCdcTableImagesToColumns(values, NULL, 0,
 												VARDATA_ANY(image),
 												VARSIZE_ANY_EXHDR(image),
-												&cols, &count));
+												cols, count));
+	return true;
+}
+
+/*
+ * Finds an OID column in the columns of an image. False if the column is not
+ * there.
+ */
+static bool
+YbFindOidColumn(const YbcPgDatumMessage *cols, int count, int attnum, Oid *oid)
+{
 	for (int i = 0; i < count; i++)
 	{
 		uint64_t	datum = 0;
@@ -636,6 +714,116 @@ YbImageOid(HeapTuple tuple, TupleDesc tupdesc, int image_col, int attnum,
 		return true;
 	}
 	return false;
+}
+
+static bool
+YbImageOid(HeapTuple tuple, TupleDesc tupdesc, int image_col, int attnum,
+		   void *values, Oid *oid)
+{
+	YbcPgDatumMessage *cols;
+	int			count;
+
+	return YbImageColumns(tuple, tupdesc, image_col, values, &cols, &count) &&
+		YbFindOidColumn(cols, count, attnum, oid);
+}
+
+/*
+ * Whether the current SPI tuple, a change to pg_class, only updates the
+ * statistics that ANALYZE keeps there. Nothing that the reader or the decoder
+ * takes from the catalog depends on them, so the pin can stay: a refresh empties
+ * the catalog caches, and filling them again takes hundreds of reads from the
+ * master. Auto analyze updates every table that is written to.
+ *
+ * The change has no before image, so it is compared with the row as of just
+ * before the commit, as is each change of a transaction that updates the row
+ * more than once. A column that the image lacks did not change. What cannot be
+ * compared counts as a change.
+ */
+static bool
+YbIsStatisticsUpdate(HeapTuple change, TupleDesc change_desc,
+					 uint64 commit_time, void *values)
+{
+	bool		isnull;
+	Datum		op = SPI_getbinval(change, change_desc, YB_COL_OP, &isnull);
+	YbcPgDatumMessage *cols;
+	int			count;
+	Oid			table_oid;
+	Relation	pg_class;
+	HeapTuple	tuple;
+	bool		same;
+
+	/* With packed rows, an UPDATE can come as an INSERT. */
+	if (isnull || (DatumGetChar(op) != 'U' && DatumGetChar(op) != 'I') ||
+		!YbImageColumns(change, change_desc, YB_COL_AFTER, values, &cols,
+						&count) ||
+		!YbFindOidColumn(cols, count, Anum_pg_class_oid, &table_oid))
+		return false;
+
+	YBCSetHistoricalReadContext(commit_time - 1, PG_UINT64_MAX, "", NULL, 0);
+	pg_class = table_open(RelationRelationId, AccessShareLock);
+	tuple = YbScanPgClass(pg_class, table_oid);
+	same = HeapTupleIsValid(tuple);
+	for (int i = 0; same && i < count; i++)
+	{
+		int			attnum = cols[i].column_attr_num;
+		Form_pg_attribute attr;
+		Datum		old_value;
+		bool		old_is_null;
+		uint64_t	new_value = 0;
+		bool		new_is_null = cols[i].after_op_is_null;
+
+		if (attnum == Anum_pg_class_relpages ||
+			attnum == Anum_pg_class_reltuples ||
+			attnum == Anum_pg_class_relallvisible ||
+			attnum == Anum_pg_class_relallfrozen)
+			continue;
+		if (attnum <= 0 || attnum > RelationGetNumberOfAttributes(pg_class))
+		{
+			same = false;
+			break;
+		}
+		attr = TupleDescAttr(RelationGetDescr(pg_class), attnum - 1);
+		old_value = heap_getattr(tuple, attnum, RelationGetDescr(pg_class),
+								 &old_is_null);
+		if (!new_is_null)
+		{
+			if (cols[i].type_entity == NULL)
+			{
+				same = false;
+				break;
+			}
+			HandleYBStatus(YBCQLValueToDatum(cols[i].type_entity,
+											 cols[i].after_op_ql_value,
+											 &new_value, &new_is_null));
+		}
+		same = old_is_null == new_is_null &&
+			(old_is_null || datum_image_eq(old_value, (Datum) new_value,
+										   attr->attbyval, attr->attlen));
+	}
+	if (HeapTupleIsValid(tuple))
+		heap_freetuple(tuple);
+	table_close(pg_class, AccessShareLock);
+	YBCSetHistoricalReadContext(yb_reader_catalog_refreshed_to, PG_UINT64_MAX,
+								"", NULL, 0);
+	return same;
+}
+
+/*
+ * Moves the pin to just before the next commit group to read. Every change up to
+ * there has been read without one that needs a refresh, so the lookups of the
+ * reader find the same there, and the caches stay.
+ *
+ * The sys catalog keeps history from the slot's restart time, for at least
+ * timestamp_syscatalog_history_retention_interval_sec. A pin that stayed at the
+ * last refresh would fall behind that on a walsender that streams for longer
+ * without a DDL, and the next lookup that misses the caches would fail with
+ * "Snapshot too old".
+ */
+static void
+YbMovePinToPosition(void)
+{
+	yb_reader_catalog_refreshed_to = Max(yb_reader_catalog_refreshed_to,
+										 yb_reader_next_commit_time - 1);
 }
 
 /*
@@ -699,27 +887,63 @@ YbCatalogRowAction(Oid catalog_oid, HeapTuple tuple, TupleDesc tupdesc,
 	}
 }
 
+/* The work_mem of the reader's queries, in kilobytes. */
+static int
+YbReaderWorkMem(void)
+{
+	return Max(work_mem, YB_TABLE_READER_MIN_WORK_MEM_KB);
+}
+
 /*
- * The historical read context pins the catalog that the decoder reads, at the
- * last change to the catalog of the publication. pg_yb_cdc_changes is read as
- * of now.
+ * The historical read context has the catalog read as of the pin
+ * (yb_reader_catalog_refreshed_to). pg_yb_cdc_changes is read as of now.
+ *
+ * The plan is kept: parsing and planning a query with every bucket listed for
+ * each window was 4% of the CPU of a walsender streaming single-row
+ * transactions. An invalidation, like the one at a change of the pinned
+ * catalog, makes the plan cache plan it again, here as of now too. The plan is
+ * generic, as one for each window would be planned anew.
  */
 static int
-YbQueryAsOfNow(const char *query, Datum *args, Oid *arg_types)
+YbQueryAsOfNow(SPIPlanPtr *plan, const char *query, Datum *args, Oid *arg_types)
 {
 	volatile int ret = 0;
+	char		sort_mem[32];
+	int			save_nestlevel = NewGUCNestLevel();
+
+	/* If the query fails, the abort of its transaction restores the settings. */
+	snprintf(sort_mem, sizeof(sort_mem), "%d", YbReaderWorkMem());
+	(void) set_config_option("work_mem", sort_mem, PGC_USERSET, PGC_S_SESSION,
+							 GUC_ACTION_SAVE, true, 0, false);
+
+	/*
+	 * A query with a LIMIT of one row looks cheap as a scan of the whole table,
+	 * which it is not when the window has no row.
+	 */
+	(void) set_config_option("enable_seqscan", "off", PGC_USERSET,
+							 PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
 
 	YBCPgSuspendHistoricalReadContext();
 	PG_TRY();
 	{
-		ret = SPI_execute_with_args(query, 2, arg_types, args, NULL,
-									true /* read_only */ , 0);
+		if (!*plan)
+		{
+			SPIPlanPtr	new_plan = SPI_prepare_cursor(query, 2, arg_types,
+													  CURSOR_OPT_GENERIC_PLAN);
+
+			if (!new_plan || SPI_keepplan(new_plan) != 0)
+				elog(ERROR, "preparing a query of pg_yb_cdc_changes failed: %s",
+					 SPI_result_code_string(SPI_result));
+			*plan = new_plan;
+		}
+		ret = SPI_execute_plan(*plan, args, NULL, true /* read_only */ , 0);
 	}
 	PG_FINALLY();
 	{
 		YBCPgResumeHistoricalReadContext();
 	}
 	PG_END_TRY();
+	AtEOXact_GUC(true, save_nestlevel);
 	return ret;
 }
 
@@ -733,13 +957,58 @@ YbSkippedForLongEnough(void)
 }
 
 /*
+ * Moves the next commit_time over a period without rows, up to the safe time at
+ * most, and to within about YB_TABLE_READER_MAX_WINDOW_MICROS of the next row.
+ * A window for the rows themselves cannot grow past that, as it could then end
+ * in a burst of changes and sort all of it. Whether a window has a row at all
+ * costs the same for any length, so this doubles the window until it has one,
+ * then halves it towards that row. In windows of a second, a walsender that
+ * resumed after a night without changes read for a minute before the next one.
+ *
+ * Runs in the transaction of YbReadBatch, which has begun after the safe time
+ * was fetched, so a window without rows is complete.
+ */
+static void
+YbSkipQuietPeriod(uint64 safe_time)
+{
+	uint64		micros = YB_TABLE_READER_MAX_WINDOW_MICROS * 2;
+	bool		found = false;
+
+	while (yb_reader_next_commit_time < safe_time &&
+		   micros > YB_TABLE_READER_MAX_WINDOW_MICROS &&
+		   !YbSkippedForLongEnough())
+	{
+		uint64		end = Min(yb_reader_next_commit_time +
+							  (micros << YB_HYBRID_TIME_LOGICAL_BITS),
+							  safe_time);
+		Datum		args[2];
+		Oid			arg_types[2] = {INT8OID, INT8OID};
+		int			ret;
+
+		args[0] = Int64GetDatum((int64) yb_reader_next_commit_time);
+		args[1] = Int64GetDatum((int64) end);
+		ret = YbQueryAsOfNow(&yb_reader_any_plan, yb_reader_any_query, args,
+							 arg_types);
+		if (ret != SPI_OK_SELECT)
+			elog(ERROR, "querying pg_yb_cdc_changes failed: %d", ret);
+
+		if (SPI_processed > 0)
+			found = true;
+		else
+			yb_reader_next_commit_time = end;
+		micros = found ? micros / 2 : micros * 2;
+	}
+}
+
+/*
  * Reads one query's worth of commit groups into batch. Returns false if the
  * table has nothing complete at or after the next commit_time.
  *
  * A query reads the commit times in a window starting at the next commit_time
  * and ending at the safe time at the latest. A window with no rows is skipped,
- * with a larger window next time. If only such windows are read until
- * YbSkippedForLongEnough, returns true with no rows.
+ * with a larger window next time, and past the largest one by
+ * YbSkipQuietPeriod. If only such windows are read until YbSkippedForLongEnough,
+ * returns true with no rows.
  */
 static bool
 YbReadBatch(YbcPgChangeRecordBatch *batch)
@@ -800,7 +1069,8 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 
 		args[0] = Int64GetDatum((int64) yb_reader_next_commit_time);
 		args[1] = Int64GetDatum((int64) window_end);
-		ret = YbQueryAsOfNow(yb_reader_window_query, args, arg_types);
+		ret = YbQueryAsOfNow(&yb_reader_window_plan, yb_reader_window_query,
+							 args, arg_types);
 		if (ret != SPI_OK_SELECT)
 			elog(ERROR, "querying pg_yb_cdc_changes failed: %d", ret);
 
@@ -815,7 +1085,12 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 
 		/* An empty window is complete, so skip it. */
 		yb_reader_next_commit_time = window_end;
-		caught_up = window_end == safe_time;
+		if (yb_reader_window_micros == YB_TABLE_READER_MAX_WINDOW_MICROS)
+		{
+			YbSkipQuietPeriod(safe_time);
+			MemoryContextSwitchTo(caller_context);
+		}
+		caught_up = yb_reader_next_commit_time == safe_time;
 		if (!caught_up)
 			yb_reader_window_micros = Min(yb_reader_window_micros * 2,
 										  YB_TABLE_READER_MAX_WINDOW_MICROS);
@@ -836,16 +1111,15 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 	/*
 	 * Keep the window near the size that returns the target number of rows:
 	 * as many as sort in half of work_mem, so that the sort of the query stays
-	 * in memory, between a thousand and twenty thousand. A window of 20000
-	 * rows of 600 bytes spilled to disk, which was 4% of the CPU of a
-	 * walsender, and more for the sorting itself. A full batch is always more
-	 * than twice the target, so it shrinks the window.
+	 * in memory, between a thousand and twenty thousand. A sort that spills to
+	 * disk costs the walsender CPU and makes it wait for the files. A full
+	 * batch is always more than twice the target, so it shrinks the window.
 	 */
 	target_rows = YB_TABLE_READER_MAX_TARGET_ROWS;
 	if (SPI_tuptable->vals[0]->t_len > 0)
 	{
-		int64		by_memory = ((int64) work_mem * 1024 / 2) /
-		(SPI_tuptable->vals[0]->t_len + MAXALIGN(SizeofMinimalTupleHeader));
+		int64		by_memory = ((int64) YbReaderWorkMem() * 1024 / 2) /
+			(SPI_tuptable->vals[0]->t_len + YB_TABLE_READER_SORT_ROW_OVERHEAD);
 
 		target_rows = Max(YB_TABLE_READER_MIN_TARGET_ROWS,
 						  Min(by_memory, YB_TABLE_READER_MAX_TARGET_ROWS));
@@ -878,7 +1152,8 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 			SPI_freetuptable(SPI_tuptable);
 			args[0] = Int64GetDatum((int64) first_ct);
 			args[1] = Int64GetDatum((int64) first_ct + 1);
-			ret = YbQueryAsOfNow(yb_reader_group_query, args, arg_types);
+			ret = YbQueryAsOfNow(&yb_reader_group_plan, yb_reader_group_query,
+								 args, arg_types);
 			if (ret != SPI_OK_SELECT)
 				elog(ERROR, "querying pg_yb_cdc_changes failed: %d", ret);
 			MemoryContextSwitchTo(caller_context);
@@ -897,11 +1172,13 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 		Assert(nusable > 0);
 	}
 
+	YbMovePinToPosition();
+
 	/*
 	 * The lookups below are of the pinned catalog. The decoder leaves the
 	 * historical read context of the last record that it decoded, which can be
-	 * part way into the transaction at the pin. pg_class does not change
-	 * between the pin and the next change to it, at which the reader stops,
+	 * part way into the transaction at the pin. But for statistics, pg_class
+	 * does not change between the pin and the change at which the reader stops,
 	 * and the decoder resets the caches after a transaction with DDL, so the
 	 * caches filled since the pin hold the pinned catalog.
 	 */
@@ -943,6 +1220,14 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 		val = SPI_getbinval(tuple, tupdesc, YB_COL_TABLE_OID, &isnull);
 		Assert(!isnull);
 		table_oid = DatumGetObjectId(val);
+
+		if (table_oid == RelationRelationId &&
+			commit_time > yb_reader_catalog_refreshed_to &&
+			YbIsStatisticsUpdate(tuple, tupdesc, commit_time, batch->response))
+		{
+			dropped_commit_time = commit_time;
+			continue;
+		}
 
 		/*
 		 * A change to the catalog of the publication, or of a table that the
@@ -1108,6 +1393,7 @@ YbReadBatchWithRestarts(YbcPgChangeRecordBatch *batch)
 		const TransactionId next_xid = yb_reader_next_xid;
 		const bool	needs_catalog_refresh = yb_reader_needs_catalog_refresh;
 		const uint64 catalog_change_time = yb_reader_catalog_change_time;
+		const uint64 catalog_refreshed_to = yb_reader_catalog_refreshed_to;
 
 		PG_TRY();
 		{
@@ -1141,6 +1427,7 @@ YbReadBatchWithRestarts(YbcPgChangeRecordBatch *batch)
 			yb_reader_next_xid = next_xid;
 			yb_reader_needs_catalog_refresh = needs_catalog_refresh;
 			yb_reader_catalog_change_time = catalog_change_time;
+			yb_reader_catalog_refreshed_to = catalog_refreshed_to;
 			restart = true;
 		}
 		PG_END_TRY();
@@ -1164,17 +1451,17 @@ YbcPgChangeRecordBatch *
 YbTableReaderGetChanges(void)
 {
 	YbcPgChangeRecordBatch *batch = palloc0(sizeof(YbcPgChangeRecordBatch));
-	MemoryContextCallback *free_values = palloc(sizeof(MemoryContextCallback));
 
 	/*
 	 * The values of the records are not converted yet, so they must outlive
-	 * the batch's records. The caller resets the batch's context once the
-	 * records are consumed, which frees them.
+	 * the batch's records. The caller gets a batch only once the records of the
+	 * last one are consumed.
 	 */
-	batch->response = YBCPgNewCdcTableValues();
-	free_values->func = YBCPgFreeCdcTableValues;
-	free_values->arg = batch->response;
-	MemoryContextRegisterResetCallback(CurrentMemoryContext, free_values);
+	if (yb_reader_values)
+		YBCPgResetCdcTableValues(yb_reader_values);
+	else
+		yb_reader_values = YBCPgNewCdcTableValues();
+	batch->response = yb_reader_values;
 
 	/*
 	 * A query whose rows all belong to other tables yields no records. Keep

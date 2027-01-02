@@ -482,7 +482,8 @@ stateDiagram-v2
     [*] --> SafeTime
     SafeTime --> Idle: safe time at or below the next commit time
     SafeTime --> Window: otherwise
-    Window --> Window: empty window, skip it and double it
+    Window --> Window: empty window, skip it and double it, up to 1 s
+    Window --> Window: empty window of 1 s, skip the quiet period
     Window --> Idle: empty window that reaches the safe time
     Window --> Window: restart-read error, read again, at most 20 times
     Window --> Groups: rows
@@ -500,7 +501,12 @@ stateDiagram-v2
 - **Below the safe time only.** Rows of different tablets arrive out of commit order, so the reader reads only
   commit times strictly below a CDC safe time it fetched before the query's snapshot.
 - **Window size.** 10 ms to 1 s of physical time. It grows while queries return few rows and shrinks while
-  they return many, targeting the rows that sort in half of `work_mem`, between 1,000 and 20,000.
+  they return many, targeting the rows that sort in half of `work_mem`, between 1,000 and 20,000. The
+  reader's queries run with at least 32 MB of `work_mem`: with the default 4 MB, a sort of 20,000 small rows
+  spills to disk.
+- **Skipping a quiet period.** A window that returns rows is at most 1 s of commit time, so that it cannot end
+  in a burst and sort all of it. Past an empty one of 1 s, `YbSkipQuietPeriod` only asks whether a window has any
+  row, doubling it until it has and then halving it, so hours without changes take tens of queries.
 - **Skipping other tables' changes.** A walsender far behind can read many windows with nothing for its
   publication. `YbTableReaderGetChanges` returns after 1 s of that, so the walsender handles the client's replies
   and sends keepalives in between.
@@ -509,9 +515,13 @@ stateDiagram-v2
   to 20 times (`YbReadBatchWithRestarts`).
 - **Large transactions.** A commit group over the 100,000-row batch cap is read in one query, so the reader's
   memory grows with the largest transaction.
-- **Output batching.** With `yb_walsender_records_per_flush` > 1, `WalSndLoop` sends records already in hand
+- **Output batching.** A `send()` per message was 55% of the walsender's CPU, so a walsender that reads the CDC
+  table batches its output by default (`yb_walsender_records_per_flush` = 0). `WalSndLoop` sends records already in hand
   (`YBCHasCachedRecord`) before it flushes. `WalSndWriteData` holds output back for up to 64 KB or 5 ms, checked
-  only when output is written, so output can wait for about 10 ms plus the decoding of one record **[inferred]**.
+  only when output is written, so output can wait for about 10 ms plus the decoding of up to 16 records **[inferred]**.
+- **Decoding transaction.** The commit groups of a batch are decoded and replayed in one transaction, without a
+  subtransaction per group. `YBCReadRecord` aborts it before the next batch. It ends earlier after a group with a
+  DDL, or once it holds more than 1 MB.
 - **Object locks.** A walsender whose table reader is active takes none (`YbSetObjectLockingForCurrTxn`,
   `YBCSetCdcTableReaderForCurrTxn`). By hand, they cost a fifth of its time at 50K changes/s.
 - **Images.** The reader converts each entry by its type OID. It skips the `ybrowid` that DocDB adds to a
@@ -637,11 +647,17 @@ sequenceDiagram
     Note over D: aborted_subtxns from the CDC table skip rolled-back savepoints
 ```
 
+- **Statistics.** A pg_class change that only updates what ANALYZE keeps there (relpages, reltuples and the
+  like) neither stops the batch nor becomes a record (`YbIsStatisticsUpdate`): auto analyze makes one per table,
+  and a refresh costs hundreds of reads from the master. The change has no before image, so the reader compares
+  it with the row as of just before its commit.
 - **Watched tables.** pg_type and pg_enum are polled into the table but don't stop the reader: each DML record
   is decoded as of its record time **[inferred]**.
 - **The pin.** pggate applies the historical read context to every read, so `YbQueryAsOfNow` suspends it
   around the reader's own query (`YBCPgSuspendHistoricalReadContext`), and `YbReadBatch` resets the context
-  the decoder left before it starts.
+  the decoder left before it starts. Between refreshes the pin follows the reader's position, without emptying
+  the caches: the sys catalog keeps history only from the slot's restart time, so a pin left at the last DDL
+  would become too old to read.
 - **Which rows become records.** A catalog row without a transaction id is a single-shard write the refresh
   already read, so it becomes no DDL record. The group at a refresh also reads the tables of the list from
   before the refresh (`YbIsGroupTable`), because the decoder decides per change.
@@ -1608,7 +1624,7 @@ writes nothing per row, and costs a new ChangeMetadata field and changes to shar
 | GUC `yb_test_cdc_table_reader_batch_rows` | 0 | PGC_SUSET, test | 7 | Rows per reader query; 0 is the default 100,000. |
 | `cdc_table_poller_local_get_changes` | true | tserver, runtime | 13 | In-process GetChanges in the poller's thread. Off: `GetChangesRpc`. |
 | `cdc_table_poller_skip_empty_apply` | true | tserver, runtime | 13 | Skip the output client for a response with nothing to write. |
-| GUC `yb_walsender_records_per_flush` | 1 | PGC_USERSET, 1–100000 | 14 | Records sent between flushes, for any walsender. |
+| GUC `yb_walsender_records_per_flush` | 0 | PGC_USERSET, 0–100000 | 14 | Records sent between flushes, for any walsender. 0: up to 1,000 if it reads the CDC table, else 1. |
 | `cdc_table_safe_time_persist_interval_secs` | 30 | master, runtime | 15 | How often the master leader persists the CDC safe times; a new leader starts up to this far behind. |
 
 Server counters: `cdc_table_poller_poll_failure_count` and `cdc_table_poller_apply_failure_count` (layer 1),

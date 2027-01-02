@@ -136,6 +136,8 @@ extern PGDLLIMPORT WalSndCtlData *WalSndCtl;
 extern uint64_t YbWalSndTotalTimeInYBDecodeMicros;
 extern uint64_t YbWalSndTotalTimeInReorderBufferMicros;
 extern uint64_t YbWalSndTotalTimeInSendingMicros;
+extern TimestampTz YbWalSndStartTiming(void);
+extern uint64_t YbWalSndMicrosSince(TimestampTz start_time);
 
 extern void WalSndSetState(WalSndState state);
 

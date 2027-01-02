@@ -33,6 +33,7 @@
 #include "replication/walsender_private.h"
 #include "replication/yb_decode.h"
 #include "replication/yb_virtual_wal_client.h"
+#include "replication/yb_virtual_wal_table_reader.h"
 #include "utils/catcache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -65,6 +66,12 @@ static void YBLogTupleDescIfRequested(const YbVirtualWalRecord *yb_record,
 									  TupleDesc tupdesc);
 
 /*
+ * The transaction that commit groups of the CDC table share ends once it holds
+ * more than this. What their decoding allocates is only freed then.
+ */
+#define YB_MAX_SHARED_TXN_MEMORY (1024 * 1024)
+
+/*
  * Take every record received from the YB VirtualWAL and perform the actions
  * required to decode it using the output plugin already setup in the logical
  * decoding context.
@@ -81,7 +88,7 @@ void
 YBLogicalDecodingProcessRecord(LogicalDecodingContext *ctx,
 							   XLogReaderState *record)
 {
-	TimestampTz start_time = GetCurrentTimestamp();
+	TimestampTz start_time = YbWalSndStartTiming();
 
 	YbcPgRowMessageAction action = record->yb_virtual_wal_record->action;
 
@@ -118,8 +125,11 @@ YBLogicalDecodingProcessRecord(LogicalDecodingContext *ctx,
 			 * In the pull model (SQL function API e.g.
 			 * pg_logical_slot_get_changes), we are already inside the
 			 * caller's transaction, so we must not start a new one.
+			 *
+			 * With the table reader, the transaction of the last commit group
+			 * can still be open, see below.
 			 */
-			if (am_walsender)
+			if (am_walsender && !(YbTableReaderIsActive() && IsTransactionState()))
 				StartTransactionCommand();
 
 			ctx->yb_inval_catalog_on_decode_commit = false;
@@ -151,6 +161,9 @@ YBLogicalDecodingProcessRecord(LogicalDecodingContext *ctx,
 
 		case YB_PG_ROW_MESSAGE_ACTION_COMMIT:
 			{
+				bool		keep_txn = YbTableReaderIsActive() &&
+					!ctx->yb_inval_catalog_on_decode_commit;
+
 				YBDecodeCommit(ctx, record);
 				YBCDropAbortedSubtxnSets(record->yb_virtual_wal_record->commit_time_ht);
 
@@ -161,8 +174,19 @@ YBLogicalDecodingProcessRecord(LogicalDecodingContext *ctx,
 				 *
 				 * In the pull model, the caller's transaction is still
 				 * active and must not be aborted.
+				 *
+				 * With the table reader, the commit groups of a batch share
+				 * one transaction, which YBCReadRecord aborts before it reads
+				 * the next batch. It only reads, each time as of the change
+				 * that it decodes, and takes no object locks. One per group was
+				 * a fifth of the CPU of a walsender streaming single-row
+				 * transactions. A group with a DDL still ends it, and so does
+				 * one that leaves it with much memory to free.
 				 */
-				if (am_walsender)
+				if (am_walsender &&
+					(!keep_txn ||
+					 MemoryContextMemAllocated(TopTransactionContext, true) >
+					 YB_MAX_SHARED_TXN_MEMORY))
 				{
 					AbortCurrentTransaction();
 					Assert(!IsTransactionState());
@@ -176,7 +200,7 @@ YBLogicalDecodingProcessRecord(LogicalDecodingContext *ctx,
 	}
 
 	YbWalSndTotalTimeInYBDecodeMicros +=
-		YbCalculateTimeDifferenceInMicros(start_time);
+		YbWalSndMicrosSince(start_time);
 }
 
 /*
