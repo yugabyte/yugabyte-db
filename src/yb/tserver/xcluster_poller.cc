@@ -682,6 +682,7 @@ void XClusterPoller::HandleApplyChangesResponse(XClusterOutputClientResponse res
     auto s = ddl_queue_handler_->ProcessGetChangesResponse(response);
     RETURN_WHEN_OFFLINE;
     if (!s.ok()) {
+      const auto retry_delay_ms = NextDdlQueueRetryDelayMs(s);
       if (s.IsTryAgain()) {
         // The handler will return try again when waiting for safe time to catch up, so can log
         // these errors less frequently.
@@ -703,11 +704,11 @@ void XClusterPoller::HandleApplyChangesResponse(XClusterOutputClientResponse res
       }
 
       // If processing ddl_queue table fails, then retry just this part (don't repeat ApplyChanges).
-      ScheduleFuncWithDelay(
-          FLAGS_xcluster_safe_time_update_interval_secs * MonoTime::kMillisecondsPerSecond,
-          BIND_FUNCTION_AND_ARGS(XClusterPoller::HandleApplyChangesResponse, std::move(response)));
+      RetryDdlQueueAt(
+          MonoTime::Now() + MonoDelta::FromMilliseconds(retry_delay_ms), std::move(response));
       return;
     }
+    ddl_queue_failures_ = 0;
   }
 
   if (FLAGS_enable_xcluster_stat_collection) {
@@ -966,6 +967,42 @@ void XClusterPoller::IncrementPollFailures() {
       std::min(poll_failures_ + 1, FLAGS_replication_failure_delay_exponent);
 
   xcluster_consumer_->IncrementPollFailureCount();
+}
+
+// TryAgain means the batch is waiting for the other pollers to reach its safe time, so it keeps the
+// fixed interval.  Other failures back off exponentially: the handler counts only some of them
+// toward xcluster_ddl_queue_max_retries_per_ddl, and the others never pause DDL replication.
+int64_t XClusterPoller::NextDdlQueueRetryDelayMs(const Status& ddl_queue_status) {
+  const int64_t interval_ms =
+      FLAGS_xcluster_safe_time_update_interval_secs * MonoTime::kMillisecondsPerSecond;
+  if (ddl_queue_status.IsTryAgain()) {
+    ddl_queue_failures_ = 0;
+    return interval_ms;
+  }
+  const int failures = ddl_queue_failures_ =
+      std::min(ddl_queue_failures_ + 1, FLAGS_replication_failure_delay_exponent);
+  const int64_t max_delay_ms = int64_t{1} << FLAGS_replication_failure_delay_exponent;
+  return std::max(interval_ms, std::min(interval_ms << std::max(failures - 1, 0), max_delay_ms));
+}
+
+// Waits for retry_time in steps of xcluster_safe_time_update_interval_secs, so that a replication
+// pause is still seen within one interval while the DDL queue retry backs off: the master's pause
+// waits for this poller to report REPLICATION_PAUSED.
+void XClusterPoller::RetryDdlQueueAt(MonoTime retry_time, XClusterOutputClientResponse response) {
+  if (is_stream_paused_ || is_failed_) {
+    SchedulePoll();
+    return;
+  }
+  const auto remaining = retry_time - MonoTime::Now();
+  if (remaining <= MonoDelta::kZero) {
+    ScheduleFunc(
+        BIND_FUNCTION_AND_ARGS(XClusterPoller::HandleApplyChangesResponse, std::move(response)));
+    return;
+  }
+  const auto step = MonoDelta::FromSeconds(FLAGS_xcluster_safe_time_update_interval_secs);
+  ScheduleFuncWithDelay(
+      std::min(remaining, step).ToMilliseconds(),
+      BIND_FUNCTION_AND_ARGS(XClusterPoller::RetryDdlQueueAt, retry_time, std::move(response)));
 }
 
 }  // namespace tserver

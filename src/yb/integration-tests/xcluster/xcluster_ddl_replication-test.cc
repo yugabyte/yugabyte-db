@@ -2256,6 +2256,8 @@ TEST_F(XClusterDDLReplicationTest, ColocatedHistoricalSchemasWithCompactions) {
   // Pause any processing of DDLs so we can accumulate some pending schemas.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_ddl_queue_max_retries_per_ddl) = 1000;
+  // Keep retrying every second so the failures below show up within kTimeout.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_failure_delay_exponent) = 10;
 
   std::vector<std::string> table_names;
   for (int i = 0; i < kNumTables; i++) {
@@ -2568,6 +2570,56 @@ TEST_F(XClusterDDLReplicationTest, IncrementalSafeTimeBumpDropColumn) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_end) = false;
   ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
   ASSERT_OK(VerifyWrittenRecords(std::vector<TableName>{kTableName}));
+}
+
+// Ensure the poller backs off its retries of a DDL queue failure that the handler doesn't count
+// toward xcluster_ddl_queue_max_retries_per_ddl.  Such a failure never pauses DDL replication, so
+// without a backoff the handler would retry it every second for as long as it lasts.  A replication
+// pause must still be seen promptly while the retry backs off.
+TEST_F(XClusterDDLReplicationTest, BackOffUncountedDdlQueueFailures) {
+  ASSERT_OK(SetUpClustersAndReplication());
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  std::atomic<int> attempts{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "XClusterDDLQueueHandler::ExecuteCommittedDDLs", [&attempts](void*) { ++attempts; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto sync_point_cleanup = ScopeExit([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start) = true;
+  ASSERT_OK(producer_conn_->Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  ASSERT_OK(LoggedWaitFor(
+      [&attempts] { return attempts > 0; }, propagation_timeout_, "first DDL queue attempt"));
+
+  const auto first_attempts = attempts.load();
+  SleepFor(15s);
+  const auto retries = attempts - first_attempts;
+  LOG(INFO) << "DDL queue retries in 15s: " << retries;
+  // A fixed 1s delay gives about 15 retries; a backoff of 1, 2, 4, 8s gives at most 4.
+  ASSERT_GT(retries, 0);
+  ASSERT_LE(retries, 5);
+
+  // After the fourth retry the next one is 16s away.  Pausing replication waits for this poller to
+  // report the pause, so it must not wait out the backoff.
+  ASSERT_OK(LoggedWaitFor(
+      [&attempts, first_attempts] { return attempts >= first_attempts + 4; },
+      30s * kTimeMultiplier, "fourth DDL queue retry"));
+  const auto pause_start = MonoTime::Now();
+  ASSERT_OK(ToggleUniverseReplication(
+      consumer_cluster(), consumer_client(), kReplicationGroupId, /*is_enabled=*/false));
+  const auto pause_duration = MonoTime::Now() - pause_start;
+  LOG(INFO) << "Pausing replication took " << pause_duration;
+  ASSERT_LT(pause_duration, MonoDelta::FromSeconds(8 * kTimeMultiplier));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start) = false;
+  ASSERT_OK(ToggleUniverseReplication(
+      consumer_cluster(), consumer_client(), kReplicationGroupId, /*is_enabled=*/true));
+  propagation_timeout_ += MonoDelta::FromSeconds(60 * kTimeMultiplier);
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRow<int64_t>("SELECT count(*) FROM t")), 0);
 }
 
 // Regression test for #31395. When a batch fails partway through, the safe time has already been
