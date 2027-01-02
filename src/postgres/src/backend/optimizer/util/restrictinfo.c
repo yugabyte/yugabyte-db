@@ -219,6 +219,7 @@ make_plain_restrictinfo(PlannerInfo *root,
 	restrictinfo->parent_ec = NULL;
 
 	restrictinfo->yb_batched_rinfo = NULL;
+	restrictinfo->yb_has_mutable = YB_MUTABILITY_UNKNOWN;
 
 	restrictinfo->eval_cost.startup = -1;
 	restrictinfo->norm_selec = -1;
@@ -754,4 +755,80 @@ join_clause_is_movable_into(RestrictInfo *rinfo,
 		return false;
 
 	return true;
+}
+
+/*
+ * yb_rinfo_contains_mutable_functions
+ *	  contain_mutable_functions() of the clause, determined once for each
+ *	  RestrictInfo.
+ */
+bool
+yb_rinfo_contains_mutable_functions(RestrictInfo *rinfo)
+{
+	if (rinfo->yb_has_mutable == YB_MUTABILITY_UNKNOWN)
+		rinfo->yb_has_mutable =
+			contain_mutable_functions((Node *) rinfo->clause) ?
+			YB_MUTABILITY_MUTABLE : YB_MUTABILITY_IMMUTABLE;
+
+	return rinfo->yb_has_mutable == YB_MUTABILITY_MUTABLE;
+}
+
+/*
+ * yb_or_arm_is_in_clauses
+ *	  Whether the clause is an OR clause that has an arm whose clauses are all
+ *	  in the list.
+ *
+ * clauses is a list of bare clauses.  Each clause of an arm is looked up in
+ * it by pointer.  When all the clauses of one arm are found,
+ * predicate_implied_by() proves the OR clause from the list, because each
+ * clause of the arm is equal() to a clause of the list.  Callers try this
+ * lookup before that proof, because the lookup takes much less time for each
+ * arm than predicate_implied_by() does.
+ *
+ * generate_bitmap_or_paths() matches the sub-RestrictInfos of an arm to the
+ * index, so the arm that a Bitmap Index Scan of a BitmapOr comes from can be
+ * found by comparing pointers with the scan's index conditions.
+ *
+ * The result can be false where the proof succeeds, for example when several
+ * arms have become one array condition (see group_similar_or_args()), when
+ * an index condition is the commuted form of a clause of the arm, or when the
+ * arm has a nested OR clause.
+ */
+bool
+yb_or_arm_is_in_clauses(RestrictInfo *rinfo, List *clauses)
+{
+	ListCell   *lc;
+
+	if (!restriction_is_or_clause(rinfo))
+		return false;
+
+	foreach(lc, ((BoolExpr *) rinfo->orclause)->args)
+	{
+		Node	   *orarg = (Node *) lfirst(lc);
+
+		if (is_andclause(orarg))
+		{
+			bool		all_in_clauses = true;
+			ListCell   *lc2;
+
+			foreach(lc2, ((BoolExpr *) orarg)->args)
+			{
+				Node	   *andarg = (Node *) lfirst(lc2);
+
+				if (!IsA(andarg, RestrictInfo) ||
+					!list_member_ptr(clauses, ((RestrictInfo *) andarg)->clause))
+				{
+					all_in_clauses = false;
+					break;
+				}
+			}
+			if (all_in_clauses)
+				return true;
+		}
+		else if (IsA(orarg, RestrictInfo) &&
+				 list_member_ptr(clauses, ((RestrictInfo *) orarg)->clause))
+			return true;
+	}
+
+	return false;
 }

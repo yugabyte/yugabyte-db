@@ -2120,6 +2120,18 @@ typedef enum YbLockMechanism
 } YbLockMechanism;
 
 /*
+ * YbMutabilityStatus -- allows a RestrictInfo to cache whether its clause
+ * contains a mutable function, as VolatileFunctionStatus does for volatile
+ * functions.  YB_MUTABILITY_UNKNOWN means not yet determined.
+ */
+typedef enum YbMutabilityStatus
+{
+	YB_MUTABILITY_UNKNOWN = 0,
+	YB_MUTABILITY_MUTABLE,
+	YB_MUTABILITY_IMMUTABLE,
+} YbMutabilityStatus;
+
+/*
  * Info propagated for YugabyteDB, for scans.
  *
  * 'yb_uniqkeys' Set of exprs that the path is distinct on. NIL by default.
@@ -3436,6 +3448,9 @@ typedef struct RestrictInfo
 	List	   *yb_batched_rinfo;	/* If there is a batched version of this
 									 * clause, this is a pointer to a list of
 									 * possible batched versions. */
+
+	/* cached contain_mutable_functions() of the clause */
+	YbMutabilityStatus yb_has_mutable pg_node_attr(equal_ignore);
 } RestrictInfo;
 
 /*

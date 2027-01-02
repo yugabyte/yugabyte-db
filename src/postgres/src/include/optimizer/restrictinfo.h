@@ -100,5 +100,7 @@ extern bool yb_can_batch_rinfo(RestrictInfo *rinfo,
 extern RestrictInfo *yb_get_batched_restrictinfo(RestrictInfo *rinfo,
 												 Relids outer_batched_relids,
 												 Relids inner_relids);
+extern bool yb_rinfo_contains_mutable_functions(RestrictInfo *rinfo);
+extern bool yb_or_arm_is_in_clauses(RestrictInfo *rinfo, List *clauses);
 
 #endif							/* RESTRICTINFO_H */
