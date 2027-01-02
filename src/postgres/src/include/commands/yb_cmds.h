@@ -64,7 +64,8 @@ extern void YBCCreateTable(CreateStmt *stmt,
 						   Oid tablespaceId,
 						   Oid relfileNodeId,
 						   Oid oldRelfileNodeId,
-						   bool isTruncate);
+						   bool isTruncate,
+						   char replicaIdentity);
 
 extern void YBCDropTable(Relation rel);
 

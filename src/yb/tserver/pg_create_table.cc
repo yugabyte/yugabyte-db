@@ -32,6 +32,7 @@
 #include "yb/gutil/casts.h"
 
 #include "yb/tserver/pg_client.pb.h"
+#include "yb/tserver/pg_client_session_util.h"
 
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
@@ -122,10 +123,12 @@ Status PgCreateTable::Exec(
       table_properties.SetReplicaIdentity(PgReplicaIdentity::NOTHING);
     } else if (req_.schema_name() == "information_schema") {
       table_properties.SetReplicaIdentity(PgReplicaIdentity::DEFAULT);
+    } else if (req_.has_replica_identity()) {
+      // CDC streams read the replica identity from the DocDB table, so it must match pg_class.
+      table_properties.SetReplicaIdentity(VERIFY_RESULT(
+          GetReplicaIdentityEnumValue(req_.replica_identity().replica_identity())));
     } else {
-      // TODO(#22409): Propagate the default replica identity in the request from PG rather than
-      // having the logic to set default replica identity based on the flag
-      // 'ysql_yb_default_replica_identity' at two places.
+      // Requests without replica_identity fall back to the gflag.
       PgReplicaIdentity replica_identity = PgReplicaIdentity::CHANGE;
       if (!PgReplicaIdentity_Parse(
               FLAGS_ysql_yb_default_replica_identity, &replica_identity)) {

@@ -1176,6 +1176,10 @@ YbcStatus YBCPgCreateTableSetNumTablets(YbcPgStatement handle, int32_t num_table
   return ToYBCStatus(pgapi->CreateTableSetNumTablets(handle, num_tablets));
 }
 
+YbcStatus YBCPgCreateTableSetReplicaIdentity(YbcPgStatement handle, const char identity_type) {
+  return ToYBCStatus(pgapi->CreateTableSetReplicaIdentity(handle, identity_type));
+}
+
 YbcStatus YBCPgAddSplitBoundary(YbcPgStatement handle, YbcPgExpr *exprs, int expr_count) {
   return ToYBCStatus(pgapi->AddSplitBoundary(handle, exprs, expr_count));
 }

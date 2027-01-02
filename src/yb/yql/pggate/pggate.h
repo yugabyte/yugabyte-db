@@ -334,6 +334,8 @@ class PgApiImpl {
 
   Status CreateTableSetNumTablets(PgStatement *handle, int32_t num_tablets);
 
+  Status CreateTableSetReplicaIdentity(PgStatement *handle, char identity_type);
+
   Status AddSplitBoundary(PgStatement *handle, PgExpr **exprs, int expr_count);
 
   Status ExecCreateTable(PgStatement *handle);
