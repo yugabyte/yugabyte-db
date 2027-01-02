@@ -347,6 +347,13 @@ public abstract class EncryptionAtRestService<T extends SupportedAlgorithmInterf
   public abstract void refreshKmsWithService(UUID configUUID, ObjectNode authConfig)
       throws Exception;
 
+  /**
+   * Checks, before a universe key is created with this KMS config, that its master key can be used
+   * for encryption, and throws a PlatformServiceException with a user-facing message if it cannot.
+   * Providers that cannot tell override nothing and the check passes.
+   */
+  public void validateKeyIsUsable(UUID configUUID) {}
+
   public void refreshKms(UUID configUUID) {
     LOG.debug("Starting refresh {} KMS with KMS config '{}'.", this.keyProvider.name(), configUUID);
     try {

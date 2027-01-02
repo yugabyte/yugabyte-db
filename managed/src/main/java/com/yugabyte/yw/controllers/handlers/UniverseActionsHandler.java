@@ -26,11 +26,13 @@ import com.yugabyte.yw.commissioner.tasks.upgrade.ResumeKubernetesUniverse;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.kms.EncryptionAtRestManager;
 import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
 import com.yugabyte.yw.common.operator.KubernetesResourceDetails;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.AdditionalServicesStateData;
 import com.yugabyte.yw.forms.AlertConfigFormData;
+import com.yugabyte.yw.forms.EncryptionAtRestConfig.OpType;
 import com.yugabyte.yw.forms.EncryptionAtRestKeyParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.Customer;
@@ -57,6 +59,8 @@ public class UniverseActionsHandler {
   private final Commissioner commissioner;
   private final RuntimeConfGetter runtimeConfGetter;
 
+  @Inject private EncryptionAtRestManager keyManager;
+
   @Inject
   public UniverseActionsHandler(Commissioner commissioner, RuntimeConfGetter runtimeConfGetter) {
     this.commissioner = commissioner;
@@ -72,6 +76,11 @@ public class UniverseActionsHandler {
 
   public UUID setUniverseKey(
       Customer customer, Universe universe, EncryptionAtRestKeyParams taskParams) {
+    // Outside the try below, which would replace this user-facing message with a generic one.
+    if (taskParams.encryptionAtRestConfig.opType == OpType.ENABLE
+        && taskParams.encryptionAtRestConfig.kmsConfigUUID != null) {
+      keyManager.validateKmsKeyIsUsable(taskParams.encryptionAtRestConfig.kmsConfigUUID);
+    }
     try {
       TaskType taskType = TaskType.SetUniverseKey;
       taskParams.expectedUniverseVersion = universe.getVersion();

@@ -284,6 +284,74 @@ public class AwsEARServiceUtil {
     return getKMSClient(null, authConfig).describeKey(req);
   }
 
+  /**
+   * Fails with a user-facing BAD_REQUEST if the KMS key cannot be used for encryption, for example
+   * because it is scheduled for deletion or disabled. AWS only reports this deep inside
+   * GenerateDataKey/Encrypt as a KMSInvalidStateException, which never reaches the user.
+   *
+   * @param authConfig the AWS KMS config's auth config.
+   * @param cmkId the key id, ARN or alias of the master key.
+   * @param failOnDescribeError whether an error calling DescribeKey itself (for example a missing
+   *     kms:DescribeKey permission) fails the check. When false it is logged and the check passes,
+   *     so a config that can encrypt but not describe keeps working.
+   */
+  public static void validateKeyIsUsable(
+      ObjectNode authConfig, String cmkId, boolean failOnDescribeError) {
+    KeyMetadata keyMetadata;
+    try {
+      keyMetadata = describeKey(authConfig, cmkId).keyMetadata();
+    } catch (NotFoundException e) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "AWS KMS key '%s' was not found. Use a KMS config with an existing key.", cmkId));
+    } catch (RuntimeException e) {
+      if (failOnDescribeError) {
+        throw e;
+      }
+      LOG.warn("Could not describe AWS KMS key '{}', skipping key state check.", cmkId, e);
+      return;
+    }
+    String errMsg = getUnusableKeyStateMessage(cmkId, keyMetadata);
+    if (errMsg != null) {
+      LOG.error(errMsg);
+      throw new PlatformServiceException(BAD_REQUEST, errMsg);
+    }
+  }
+
+  /** Returns why the key cannot be used for encryption, or null if it can. */
+  static String getUnusableKeyStateMessage(String cmkId, KeyMetadata keyMetadata) {
+    if (keyMetadata == null || keyMetadata.keyState() == null) {
+      return null;
+    }
+    switch (keyMetadata.keyState()) {
+      case PENDING_DELETION:
+      case PENDING_REPLICA_DELETION:
+        String deletionDate =
+            keyMetadata.deletionDate() == null
+                ? ""
+                : String.format(" (scheduled for deletion on %s)", keyMetadata.deletionDate());
+        return String.format(
+            "AWS KMS key '%s' is in %s state%s and cannot be used for encryption. Cancel the key"
+                + " deletion in AWS KMS, or use a KMS config with a valid key.",
+            cmkId, keyMetadata.keyStateAsString(), deletionDate);
+      case DISABLED:
+        return String.format(
+            "AWS KMS key '%s' is disabled and cannot be used for encryption. Enable the key in"
+                + " AWS KMS, or use a KMS config with a valid key.",
+            cmkId);
+      case PENDING_IMPORT:
+      case UNAVAILABLE:
+        return String.format(
+            "AWS KMS key '%s' is in %s state and cannot be used for encryption. Use a KMS config"
+                + " with a valid key.",
+            cmkId, keyMetadata.keyStateAsString());
+      default:
+        // Enabled, and transient or unknown states, are left to AWS to accept or reject.
+        return null;
+    }
+  }
+
   public static KeyListEntry getCMK(UUID configUUID, String cmkId) {
     KeyListEntry cmk = null;
     ListKeysRequest.Builder reqBuilder = ListKeysRequest.builder().limit(1000);
