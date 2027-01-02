@@ -1440,7 +1440,8 @@ YBCExecuteUpdate(ResultRelInfo *resultRelInfo,
 			MemoryContext oldContext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
 			YbcPgExpr	ybc_expr = YBCNewEvalExprCall(update_stmt, expr);
 
-			HandleYBStatus(YBCPgDmlAssignColumn(update_stmt, attnum, ybc_expr));
+			HandleYBStatus(YbPgDmlAssignColumnExpr(update_stmt, attnum, ybc_expr,
+												   YbGetExpressionSerializationVersion()));
 
 			pushdown_lc = lnext(mt_plan->ybPushdownTlist, pushdown_lc);
 			MemoryContextSwitchTo(oldContext);

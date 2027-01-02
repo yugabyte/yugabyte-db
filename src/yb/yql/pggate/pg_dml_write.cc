@@ -164,6 +164,12 @@ Status PgDmlWrite::Exec(ForceNonBufferable force_non_bufferable) {
   return Status::OK();
 }
 
+Status PgDmlWrite::AssignColumnExpr(
+    int attr_num, PgExpr* expr, uint32_t serialization_version) {
+  write_req_->set_expression_serialization_version(serialization_version);
+  return AssignColumn(attr_num, expr);
+}
+
 Status PgDmlWrite::SetWriteTime(const HybridTime& write_time) {
   SCHECK(doc_op_.get() != nullptr, RuntimeError, "expected doc_op_ to be initialized");
   down_cast<PgDocWriteOp*>(doc_op_.get())->SetWriteTime(write_time);

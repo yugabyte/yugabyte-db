@@ -199,7 +199,8 @@ YbIncrementMasterDBLogicalClientVersionTableEntryImpl(Oid db_oid)
 	/* INT8 OID. */
 	YbcPgExpr	ybc_expr = YBCNewEvalExprCall(update_stmt, (Expr *) expr);
 
-	HandleYBStatus(YBCPgDmlAssignColumn(update_stmt, attnum, ybc_expr));
+	HandleYBStatus(YbPgDmlAssignColumnExpr(update_stmt, attnum, ybc_expr,
+										   YbGetExpressionSerializationVersion()));
 	YbcPgExpr yb_expr = YBCNewColumnRef(update_stmt, attnum, INT8OID, InvalidOid, &type_attrs);
 	YbAppendPrimaryColumnRef(update_stmt, yb_expr);
 

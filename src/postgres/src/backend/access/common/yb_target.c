@@ -315,8 +315,7 @@ YbApplyPushdownImpl(YbcPgStatement dml, const YbPushdownExprs *pushdown,
 		return;
 
 	YbAppendColumnRefsImpl(dml, pushdown->colrefs, is_for_secondary_index);
-	const uint32_t serialization_version = yb_major_version_upgrade_compatibility > 0
-		? yb_major_version_upgrade_compatibility : YbgGetPgVersion();
+	const uint32_t serialization_version = YbGetExpressionSerializationVersion();
 
 	ListCell   *lc;
 

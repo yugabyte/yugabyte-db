@@ -5398,8 +5398,8 @@ class XClusterDDLReplicationMatViewTest : public XClusterDDLReplicationTest {
 
   // Makes postgres on both clusters believe a major version upgrade is in progress or not.
   Status SetUpgradeInProgress(bool in_progress) {
-    // The only supported compatibility mode is upgrading from PG11.
-    constexpr int32_t kUpgradeCompatibilityVersion = 11;
+    // The only supported compatibility mode is upgrading from PG15.
+    constexpr int32_t kUpgradeCompatibilityVersion = 15;
     const int32_t version = in_progress ? kUpgradeCompatibilityVersion : 0;
     RETURN_NOT_OK(SET_FLAG(ysql_yb_major_version_upgrade_compatibility, version));
     return WaitFor(

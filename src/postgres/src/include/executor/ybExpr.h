@@ -61,6 +61,7 @@ extern bool YbCanPushdownExpr(Expr *pg_expr, List **params, Oid relid);
 extern bool YbIsTransactionalExpr(Node *pg_expr);
 
 YbcPgExpr	YBCNewEvalExprCall(YbcPgStatement ybc_stmt, Expr *pg_expr);
+extern uint32_t YbGetExpressionSerializationVersion(void);
 
 extern YbPgExecOutParam *YbCreateExecOutParam();
 

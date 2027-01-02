@@ -265,6 +265,12 @@ typedef enum VarReturningType
 
 typedef struct Var
 {
+	/*
+	 * YB: custom_read_write to skip varnullingrels and varreturningtype at
+	 * expression version 15
+	 */
+	pg_node_attr(custom_read_write)
+
 	Expr		xpr;
 
 	/*
@@ -921,9 +927,6 @@ typedef OpExpr NullIfExpr;
  */
 typedef struct ScalarArrayOpExpr
 {
-	/* YB: custom_read_write to conditionally skip hashfuncid/negfuncid at expression version 11 */
-	pg_node_attr(custom_read_write)
-
 	Expr		xpr;
 
 	/* PG_OPERATOR OID of the operator */

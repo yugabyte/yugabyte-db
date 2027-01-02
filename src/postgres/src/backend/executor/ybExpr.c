@@ -46,6 +46,7 @@
 #include "utils/rel.h"
 #include "utils/relcache.h"
 #include "utils/syscache.h"
+#include "ybgate/ybgate_api.h"
 
 static Node *yb_expr_instantiate_exprs_mutator(Node *node, EState *estate);
 static bool yb_pushdown_walker(Node *node, List **colrefs);
@@ -413,7 +414,7 @@ yb_can_pushdown_func(Oid funcid)
 	 * Check for mixed mode whitelist at the end, in case we accidentally
 	 * whitelisted something that is disallowed for a reason above.
 	 */
-	if (result && yb_major_version_upgrade_compatibility == 11)
+	if (result && yb_major_version_upgrade_compatibility == 15)
 	{
 		for (int i = 0; i < yb_funcs_safe_for_mixed_mode_pushdown_count; ++i)
 		{
@@ -503,10 +504,14 @@ yb_pushdown_walker(Node *node, List **colrefs)
 				if (!YBCPgFindTypeEntity(var_expr->vartype))
 					return true;
 
-				/* Collation values changed between PG11 and PG15 */
-				if (yb_major_version_upgrade_compatibility == 11)
+				if (yb_major_version_upgrade_compatibility == 15)
 				{
-					if (var_expr->vartype == NAMEOID)
+					/*
+					 * At expression version 15, _outVar() skips the fields
+					 * PG16 and PG18 added, so they must have their defaults.
+					 */
+					if (!bms_is_empty(var_expr->varnullingrels) ||
+						var_expr->varreturningtype != VAR_RETURNING_DEFAULT)
 						return true;
 				}
 				else if (yb_major_version_upgrade_compatibility > 0)
@@ -586,13 +591,8 @@ yb_pushdown_walker(Node *node, List **colrefs)
 				if (!yb_enable_saop_pushdown)
 					return true;
 
-				/* ScalarArrayOpExprs changed serialization in PG15. */
-				if (yb_major_version_upgrade_compatibility == 11)
-				{
-					if (!yb_mixed_mode_saop_pushdown)
-						return true;
-				}
-				else if (yb_major_version_upgrade_compatibility > 0)
+				/* ScalarArrayOpExpr is the same in PG15 and PG19. */
+				if (yb_major_version_upgrade_compatibility > 15)
 					/* YB_UPGRADE: Handle this case for each new PG version. */
 					Assert(false);
 
@@ -620,10 +620,8 @@ yb_pushdown_walker(Node *node, List **colrefs)
 			{
 				CaseExpr   *case_expr = castNode(CaseExpr, node);
 
-				/* CaseExprs changed serialization in PG15 */
-				if (yb_major_version_upgrade_compatibility == 11)
-					return true;
-				else if (yb_major_version_upgrade_compatibility > 0)
+				/* CaseExpr is the same in PG15 and PG19. */
+				if (yb_major_version_upgrade_compatibility > 15)
 					/* YB_UPGRADE: Handle this case for each new PG version. */
 					Assert(false);
 
@@ -702,16 +700,9 @@ YbCanPushdownExpr(Expr *pg_expr, List **colrefs, Oid relid)
 	if (!yb_enable_expression_pushdown)
 		return false;
 
-	if (yb_major_version_upgrade_compatibility == 11)
+	if (yb_major_version_upgrade_compatibility == 15)
 	{
 		if (!yb_mixed_mode_expression_pushdown)
-			return false;
-
-		/*
-		 * System attributes shifted by one in the PG11 -> PG15 upgrade. Until
-		 * we handle that, disable pushdown for all system tables.
-		 */
-		if (OidIsValid(relid) && IsCatalogRelationOid(relid))
 			return false;
 	}
 	else if (yb_major_version_upgrade_compatibility > 0)
@@ -862,6 +853,22 @@ YBCNewEvalExprCall(YbcPgStatement ybc_stmt, Expr *pg_expr)
 
 	HandleYBStatus(YBCPgOperatorAppendArg(ybc_expr, expr));
 	return ybc_expr;
+}
+
+/*
+ * YbGetExpressionSerializationVersion
+ *
+ *	  The format version YBCNewEvalExprCall writes expressions in: the old major
+ *	  version while yb_major_version_upgrade_compatibility holds it, else this
+ *	  one. Every request that carries a serialized expression must name it, so
+ *	  that DocDB of either version reads the expression in the format it was
+ *	  written in.
+ */
+uint32_t
+YbGetExpressionSerializationVersion(void)
+{
+	return yb_major_version_upgrade_compatibility > 0
+		? yb_major_version_upgrade_compatibility : YbgGetPgVersion();
 }
 
 /* ------------------------------------------------------------------------- */

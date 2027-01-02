@@ -535,6 +535,8 @@ class PgApiImpl {
 
   // API for SET clause.
   Status DmlAssignColumn(YbcPgStatement handle, int attr_num, YbcPgExpr attr_value);
+  Status DmlAssignColumnExpr(
+      PgStatement* handle, int attr_num, PgExpr* expr, uint32_t serialization_version);
 
   // This function is to fetch the targets in YBCPgDmlAppendTarget() from the rows that were defined
   // by YBCPgDmlBindColumn().
