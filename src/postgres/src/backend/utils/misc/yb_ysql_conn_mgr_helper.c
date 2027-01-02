@@ -1018,24 +1018,38 @@ YbSendFatalForLogicalConnectionPacket()
 	CHECK_FOR_INTERRUPTS();
 }
 
+static bool object_dropped_sent = false;
+
 void
 YbSendConnMgrObjectDropped(char kind, Oid oid)
 {
-	static bool sent = false;
 	StringInfoData buf;
 
 	/*
 	 * This is sent at-most-once by a normal backend as well
-	 * as parallel workers to their leader.
+	 * as parallel workers to their leader, unless a statement retry
+	 * discards the output (see YbResetConnMgrObjectDropped).
 	 */
-	if (sent || !YbIsClientYsqlConnMgr() || whereToSendOutput != DestRemote)
+	if (object_dropped_sent || !YbIsClientYsqlConnMgr() ||
+		whereToSendOutput != DestRemote)
 		return;
-	sent = true;
+	object_dropped_sent = true;
 
 	pq_beginmessage(&buf, '7');
 	pq_sendbyte(&buf, kind);
 	pq_sendint32(&buf, oid);
 	pq_endmessage(&buf);
+}
+
+/*
+ * Allow YbObjectDropped to be sent again, because the buffered output that may
+ * have held it was discarded. If it had been flushed already, conn mgr ignores
+ * the duplicate.
+ */
+void
+YbResetConnMgrObjectDropped(void)
+{
+	object_dropped_sent = false;
 }
 
 bool
