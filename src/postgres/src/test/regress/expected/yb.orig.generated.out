@@ -1058,3 +1058,46 @@ SELECT * FROM t_virt ORDER BY k;
 (3 rows)
 
 DROP TABLE t_virt;
+-- Virtual generated columns on a relation built by the catalog preload path
+-- (YbApplyAttr) rather than by RelationBuildTupleDesc.  The preload copy must
+-- set has_generated_virtual like the ordinary path does, or the column is
+-- never expanded: it reads NULL, filters on it match the wrong rows, and a
+-- CHECK over it fails with an internal error (#40803).  With the GUC on, each
+-- statement refreshes the catalog caches first, so it sees the relation as
+-- built by the preload path.
+CREATE TABLE t_virt_preload (a INT PRIMARY KEY,
+                             b INT GENERATED ALWAYS AS (a * 2),
+                             c INT GENERATED ALWAYS AS (a * 10) VIRTUAL CHECK (c < 300));
+INSERT INTO t_virt_preload (a) VALUES (1), (2), (3), (4), (5);
+SET yb_test_preload_catalog_tables = true;
+SELECT * FROM t_virt_preload ORDER BY a;
+ a | b  | c  
+---+----+----
+ 1 |  2 | 10
+ 2 |  4 | 20
+ 3 |  6 | 30
+ 4 |  8 | 40
+ 5 | 10 | 50
+(5 rows)
+
+SELECT a FROM t_virt_preload WHERE b = 4;
+ a 
+---
+ 2
+(1 row)
+
+-- The CHECK over the virtual column is enforced like any other CHECK.
+INSERT INTO t_virt_preload (a) VALUES (10);
+INSERT INTO t_virt_preload (a) VALUES (31); -- fails the CHECK
+ERROR:  new row for relation "t_virt_preload" violates check constraint "t_virt_preload_c_check"
+DETAIL:  Failing row contains (31, virtual, virtual).
+-- No row has a NULL b, so this deletes nothing.
+DELETE FROM t_virt_preload WHERE b IS NULL;
+SELECT count(*) FROM t_virt_preload;
+ count 
+-------
+     6
+(1 row)
+
+RESET yb_test_preload_catalog_tables;
+DROP TABLE t_virt_preload;
