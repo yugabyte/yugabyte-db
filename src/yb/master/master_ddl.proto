@@ -900,6 +900,8 @@ message ReleaseObjectLocksGlobalRequestPB {
   // returned deferring the release of object locks to the ddl verifier.
   optional bool wait_for_completion = 8;
   repeated docdb.ObjectLockPB object_locks = 9;
+  // Latest deadline of the transaction's global acquires, only for full releases.
+  optional fixed64 max_acquire_deadline_ht = 10;
 }
 
 message ReleaseObjectLocksGlobalResponsePB {

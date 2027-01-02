@@ -24,7 +24,9 @@
 #include <vector>
 
 #include <boost/container/small_vector.hpp>
+#include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/mem_fun.hpp>
+#include <boost/multi_index/member.hpp>
 
 #include "yb/ash/wait_state.h"
 #include "yb/docdb/local_waiting_txn_registry.h"
@@ -35,6 +37,7 @@
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/thread_pool.h"
 
+#include "yb/server/clock.h"
 #include "yb/server/server_base.h"
 
 #include "yb/util/callsite_profiling.h"
@@ -163,9 +166,6 @@ struct TrackedTransactionLockEntry {
   // Returns true if the acquire request (either being processed for the first time OR being resumed
   // from the wait queue) with the given subtxn can be skipped i.e either the subtxn rolled back or
   // the transaction timedout and released all its locks.
-  //
-  // Note that this still doesn't address the case where an acquire comes in after a release is
-  // processed. That should be addressed by the upstream code.
   bool ShouldSkipAcquireUnlocked(SubTransactionId subtxn) REQUIRES(mutex);
 
   LockState GetLockStateForKeyUnlocked(const ObjectLockPrefix& object_id) REQUIRES(mutex);
@@ -190,6 +190,28 @@ struct TrackedTransactionLockEntry {
 };
 
 using TrackedTxnLockEntryPtr = std::shared_ptr<TrackedTransactionLockEntry>;
+
+struct RecentlyReleasedTransaction {
+  TransactionId txn_id;
+  HybridTime max_acquire_deadline;
+};
+
+struct MaxAcquireDeadlineTag;
+using RecentlyReleasedTransactions = boost::multi_index_container<
+  RecentlyReleasedTransaction,
+  boost::multi_index::indexed_by<
+    boost::multi_index::hashed_unique<
+        boost::multi_index::member<
+            RecentlyReleasedTransaction, TransactionId, &RecentlyReleasedTransaction::txn_id>
+    >,
+    boost::multi_index::ordered_non_unique<
+        boost::multi_index::tag<MaxAcquireDeadlineTag>,
+        boost::multi_index::member<
+            RecentlyReleasedTransaction, HybridTime,
+            &RecentlyReleasedTransaction::max_acquire_deadline>
+    >
+  >
+>;
 
 } // namespace
 
@@ -403,10 +425,11 @@ class WaitForLockersContext {
 class ObjectLockManagerImpl {
  public:
   ObjectLockManagerImpl(
-      ThreadPool* thread_pool, server::RpcServerBase& server, const MetricEntityPtr& metric_entity,
-      ObjectLockSharedStateManager* shared_manager)
+      ThreadPool* thread_pool, server::RpcServerBase& server, const server::ClockPtr& clock,
+      const MetricEntityPtr& metric_entity, ObjectLockSharedStateManager* shared_manager)
     : thread_pool_token_(thread_pool->NewToken(ThreadPool::ExecutionMode::CONCURRENT)),
       server_(server),
+      clock_(clock),
       waiters_amidst_resumption_on_messenger_("ObjectLockManagerImpl: " /* log_prefix */),
       shared_manager_(shared_manager) {
     metric_num_acquires_ = METRIC_object_locking_lock_acquires.Instantiate(metric_entity);
@@ -415,7 +438,8 @@ class ObjectLockManagerImpl {
 
   void Lock(LockData&& data);
 
-  TxnBlockedTableLockRequests Unlock(const ObjectLockOwner& object_lock_owner);
+  TxnBlockedTableLockRequests Unlock(
+      const ObjectLockOwner& object_lock_owner, HybridTime max_acquire_deadline);
 
   void UnlockObjectsForSession(
       const TransactionId& txn, DetermineKeysToLockResult<ObjectLockManager>&& key_to_unlock);
@@ -456,6 +480,7 @@ class ObjectLockManagerImpl {
   size_t TEST_LocksSize(LocksMapType locks_map);
   size_t TEST_GrantedLocksSize();
   size_t TEST_WaitingLocksSize();
+  size_t TEST_ReleasedTxnsSize() EXCLUDES(global_mutex_);
   LockStateMap TEST_GetLockStateMapForTxn(TransactionId txn) const;
   TabletId TEST_GetStatusTabletForTxn(TransactionId txn) const;
 
@@ -474,18 +499,19 @@ class ObjectLockManagerImpl {
 
   TrackedTxnLockEntryPtr GetTransactionEntryIfExists(TransactionId txn_id)
       const EXCLUDES(global_mutex_);
-  TrackedTxnLockEntryPtr GetTransactionEntryUnlocked(TransactionId txn_id)
-      REQUIRES(global_mutex_);
+  Result<TrackedTxnLockEntryPtr> GetTransactionEntryUnlocked(
+      TransactionId txn_id, HybridTime ignore_after = HybridTime::kMax) REQUIRES(global_mutex_);
 
   // Make sure the entries exist in the locks_ map and return pointers so we can access
   // them without holding the global lock. Returns a vector with pointers in the same order
   // as the keys in the batch.
-  TrackedTxnLockEntryPtr Reserve(
-      LockBatchEntrySpan batch, const ObjectLockOwner& object_lock_owner) EXCLUDES(global_mutex_);
+  Result<TrackedTxnLockEntryPtr> Reserve(
+      LockBatchEntrySpan batch, const ObjectLockOwner& object_lock_owner, HybridTime ignore_after)
+      EXCLUDES(global_mutex_);
 
-  TrackedTxnLockEntryPtr DoReserve(
-      LockBatchEntrySpan key_to_intent_type, const ObjectLockOwner& object_lock_owner)
-      REQUIRES(global_mutex_);
+  Result<TrackedTxnLockEntryPtr> DoReserve(
+      LockBatchEntrySpan key_to_intent_type, const ObjectLockOwner& object_lock_owner,
+      HybridTime ignore_after = HybridTime::kMax) REQUIRES(global_mutex_);
 
   // Update refcounts and maybe collect garbage.
   void DoCleanup(std::span<const LockBatchEntry<ObjectLockManager>> key_to_intent_type)
@@ -564,8 +590,11 @@ class ObjectLockManagerImpl {
   // txn => subtxn => object id => entry.
   std::unordered_map<TransactionId, TrackedTxnLockEntryPtr> txn_locks_ GUARDED_BY(global_mutex_);
 
+  RecentlyReleasedTransactions recently_released_txns_ GUARDED_BY(global_mutex_);
+
   std::unique_ptr<ThreadPoolToken> thread_pool_token_;
   server::RpcServerBase& server_;
+  const server::ClockPtr clock_;
   LocalWaitingTxnRegistry* waiting_txn_registry_ = nullptr;
   std::atomic<bool> shutdown_in_progress_{false};
   OperationCounter waiters_amidst_resumption_on_messenger_;
@@ -713,7 +742,13 @@ void ObjectLockManagerImpl::ConsumePendingSharedLockRequestsUnlocked(Transaction
 void ObjectLockManagerImpl::ConsumePendingSharedLockRequestUnlocked(
     ObjectSharedLockRequest& request) {
   auto& lock_entry = request.entry;
-  auto transaction_entry = DoReserve({&lock_entry, 1}, request.owner);
+  auto transaction_entry_result = DoReserve({&lock_entry, 1}, request.owner);
+  if (!transaction_entry_result.ok()) {
+    LOG(DFATAL) << "Attempting to consume locks of a recently released transaction: "
+                << AsString(request.owner) << ": " << transaction_entry_result.status();
+    return;
+  }
+  auto& transaction_entry = *transaction_entry_result;
   if (transaction_entry->HandleRedundantLock({&lock_entry, 1}, request.owner)) {
     return;
   }
@@ -785,21 +820,42 @@ TrackedTxnLockEntryPtr ObjectLockManagerImpl::GetTransactionEntryIfExists(
   }
 }
 
-TrackedTxnLockEntryPtr ObjectLockManagerImpl::GetTransactionEntryUnlocked(TransactionId txn_id) {
+Result<TrackedTxnLockEntryPtr> ObjectLockManagerImpl::GetTransactionEntryUnlocked(
+    TransactionId txn_id, HybridTime ignore_after) {
   // TODO: Should we switch similar logic of allocation and reuse as with lock entries?
-  const auto& [it, _] = txn_locks_.emplace(txn_id, std::make_shared<TrackedTransactionLockEntry>());
+  auto it = txn_locks_.find(txn_id);
+  if (it == txn_locks_.end()) {
+    if (ignore_after != HybridTime::kMax || !recently_released_txns_.empty()) {
+      // We need to read clock here under mutex so that there's no race between deadline check and
+      // the recently released transactions entry being deleted.
+      const auto now = clock_->Now();
+      if (ignore_after <= now) {
+        return ObjectLockManager::kAcquirePastDeadlineStatus;
+      }
+      auto& index = recently_released_txns_.get<MaxAcquireDeadlineTag>();
+      index.erase(index.begin(), index.upper_bound(now));
+      if (recently_released_txns_.contains(txn_id)) {
+        return STATUS_FORMAT(
+            Expired, "Locks of txn $0 were already released, rejecting acquire", txn_id);
+      }
+    }
+    it = txn_locks_.emplace(txn_id, std::make_shared<TrackedTransactionLockEntry>()).first;
+  }
   return it->second;
 }
 
-TrackedTxnLockEntryPtr ObjectLockManagerImpl::Reserve(
-    LockBatchEntrySpan key_to_intent_type, const ObjectLockOwner& object_lock_owner) {
+Result<TrackedTxnLockEntryPtr> ObjectLockManagerImpl::Reserve(
+    LockBatchEntrySpan key_to_intent_type, const ObjectLockOwner& object_lock_owner,
+    HybridTime ignore_after) {
   std::lock_guard lock(global_mutex_);
-  return DoReserve(key_to_intent_type, object_lock_owner);
+  return DoReserve(key_to_intent_type, object_lock_owner, ignore_after);
 }
 
-TrackedTxnLockEntryPtr ObjectLockManagerImpl::DoReserve(
-    LockBatchEntrySpan key_to_intent_type, const ObjectLockOwner& object_lock_owner) {
-  auto transaction_entry = GetTransactionEntryUnlocked(object_lock_owner.txn_id);
+Result<TrackedTxnLockEntryPtr> ObjectLockManagerImpl::DoReserve(
+    LockBatchEntrySpan key_to_intent_type, const ObjectLockOwner& object_lock_owner,
+    HybridTime ignore_after) {
+  auto transaction_entry =
+      VERIFY_RESULT(GetTransactionEntryUnlocked(object_lock_owner.txn_id, ignore_after));
   for (auto& key_and_intent_type : key_to_intent_type) {
     auto& value = locks_[key_and_intent_type.key];
     if (!value) {
@@ -837,7 +893,15 @@ void ObjectLockManagerImpl::DoCleanup(
 
 void ObjectLockManagerImpl::Lock(LockData&& data) {
   TRACE("Locking a batch of $0 keys", data.key_to_lock.lock_batch.size());
-  auto transaction_entry = Reserve(data.key_to_lock.lock_batch, data.object_lock_owner);
+  auto transaction_entry_result =
+      Reserve(data.key_to_lock.lock_batch, data.object_lock_owner, data.ignore_after);
+  if (!transaction_entry_result.ok()) {
+    const auto& status = transaction_entry_result.status();
+    LOG(INFO) << "Acquire of " << AsString(data.object_lock_owner) << " failed: " << status;
+    data.callback(status);
+    return;
+  }
+  auto& transaction_entry = *transaction_entry_result;
   if (transaction_entry->HandleRedundantLock(data.key_to_lock.lock_batch, data.object_lock_owner)) {
     // Session's fastpath buffer might be full, drain pending fastpath requests so that subsequent
     // requests can use the fastpath again. Note that AcquireExclusiveLockIntents must not be called
@@ -922,10 +986,11 @@ std::vector<LockState> ObjectLockManagerImpl::FetchExistingStatesForBgTxn(const 
   TrackedTxnLockEntryPtr bg_txn_entry;
   {
     std::lock_guard lock(global_mutex_);
-    bg_txn_entry = GetTransactionEntryUnlocked(data.background_transaction_id);
-  }
-  if (!bg_txn_entry) {
-    return existing_states;
+    auto bg_txn_entry_result = GetTransactionEntryUnlocked(data.background_transaction_id);
+    if (!bg_txn_entry_result.ok()) {
+      return existing_states;
+    }
+    bg_txn_entry = *bg_txn_entry_result;
   }
   std::lock_guard txn_lock(bg_txn_entry->mutex);
   for (size_t i = 0; i < data.key_to_lock.lock_batch.size(); ++i) {
@@ -1155,7 +1220,7 @@ void ObjectLockManagerImpl::WaitForConflictingLockers(
 }
 
 TxnBlockedTableLockRequests ObjectLockManagerImpl::Unlock(
-    const ObjectLockOwner& object_lock_owner) {
+    const ObjectLockOwner& object_lock_owner, HybridTime max_acquire_deadline) {
   TRACE("Unlocking all keys for owner $0", AsString(object_lock_owner));
 
   TrackedTxnLockEntryPtr txn_entry;
@@ -1165,6 +1230,9 @@ TxnBlockedTableLockRequests ObjectLockManagerImpl::Unlock(
       ConsumePendingSharedLockRequestsUnlocked(object_lock_owner.txn_id);
     } else {
       DropPendingSharedLockRequestsForTransaction(object_lock_owner.txn_id);
+      if (max_acquire_deadline) {
+        recently_released_txns_.emplace(object_lock_owner.txn_id, max_acquire_deadline);
+      }
     }
     auto txn_itr = txn_locks_.find(object_lock_owner.txn_id);
     if (txn_itr == txn_locks_.end()) {
@@ -1693,6 +1761,11 @@ size_t ObjectLockManagerImpl::TEST_WaitingLocksSize() {
   return TEST_LocksSize(LocksMapType::kWaiting);
 }
 
+size_t ObjectLockManagerImpl::TEST_ReleasedTxnsSize() {
+  std::lock_guard lock(global_mutex_);
+  return recently_released_txns_.size();
+}
+
 LockStateMap ObjectLockManagerImpl::TEST_GetLockStateMapForTxn(TransactionId txn) const {
   if (auto txn_entry = GetTransactionEntryIfExists(txn)) {
     std::lock_guard txn_lock(txn_entry->mutex);
@@ -1709,11 +1782,14 @@ TabletId ObjectLockManagerImpl::TEST_GetStatusTabletForTxn(TransactionId txn) co
   return {};
 }
 
+const Status ObjectLockManager::kAcquirePastDeadlineStatus = STATUS(
+    IllegalState, "Ignoring request which is past its deadline.");
+
 ObjectLockManager::ObjectLockManager(
-    ThreadPool* thread_pool, server::RpcServerBase& server, const MetricEntityPtr& metric_entity,
-    ObjectLockSharedStateManager* shared_manager)
+    ThreadPool* thread_pool, server::RpcServerBase& server, const server::ClockPtr& clock,
+    const MetricEntityPtr& metric_entity, ObjectLockSharedStateManager* shared_manager)
     : impl_(std::make_unique<ObjectLockManagerImpl>(
-          thread_pool, server, metric_entity, shared_manager)) {}
+          thread_pool, server, clock, metric_entity, shared_manager)) {}
 
 ObjectLockManager::~ObjectLockManager() = default;
 
@@ -1721,8 +1797,9 @@ void ObjectLockManager::Lock(LockData&& data) {
   impl_->Lock(std::move(data));
 }
 
-TxnBlockedTableLockRequests ObjectLockManager::Unlock(const ObjectLockOwner& object_lock_owner) {
-  return impl_->Unlock(object_lock_owner);
+TxnBlockedTableLockRequests ObjectLockManager::Unlock(
+    const ObjectLockOwner& object_lock_owner, HybridTime max_acquire_deadline) {
+  return impl_->Unlock(object_lock_owner, max_acquire_deadline);
 }
 
 void ObjectLockManager::UnlockObjectsForSession(
@@ -1781,6 +1858,10 @@ size_t ObjectLockManager::TEST_GrantedLocksSize() {
 
 size_t ObjectLockManager::TEST_WaitingLocksSize() {
   return impl_->TEST_WaitingLocksSize();
+}
+
+size_t ObjectLockManager::TEST_ReleasedTxnsSize() {
+  return impl_->TEST_ReleasedTxnsSize();
 }
 
 LockStateMap ObjectLockManager::TEST_GetLockStateMapForTxn(TransactionId txn) const {

@@ -87,7 +87,7 @@ class ObjectLockInfoManager {
       WaitForLockersMultipleGlobalResponsePB& resp,
       rpc::RpcContext rpc);
 
-  void ReleaseLocksForTxn(const TransactionId& txn_id);
+  void ReleaseLocksForTxn(TransactionId txn_id, HybridTime max_acquire_deadline_ht);
 
   Status RefreshYsqlLease(
       const RefreshYsqlLeaseRequestPB& req, RefreshYsqlLeaseResponsePB& resp, rpc::RpcContext& rpc,

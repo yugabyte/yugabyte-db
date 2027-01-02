@@ -1710,7 +1710,8 @@ Status CatalogManager::RunLoaders(SysCatalogLoadingState* state) {
         // phased-DDL session lock release_all, carry a subtxn id. A still running DDL txn keeps
         // its locks and releases them itself when it finishes.
         if (verifier_state.release_all_deferred) {
-          ysql_ddl_txns_release_all_deferred_.insert(txn_id);
+          ysql_ddl_txns_release_all_deferred_.emplace(
+              txn_id, verifier_state.release_all_max_acquire_deadline_ht);
         }
       }
     }
