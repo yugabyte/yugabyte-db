@@ -515,7 +515,9 @@ releaseModulesLocally := {
   status
 }
 
-releaseModulesLocally := (releaseModulesLocally dependsOn buildVenv).value
+// Wait for the download: the node-agent bundle step checks /opt/third-party against the manifest.
+releaseModulesLocally :=
+  (releaseModulesLocally dependsOn (buildVenv, downloadThirdPartyDeps)).value
 
 buildDependentArtifacts / fileInputs += baseDirectory.value.toGlob /
   "node-agent/**"
