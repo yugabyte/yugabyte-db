@@ -109,7 +109,6 @@ class PgsqlVectorFilter {
   Status status_;
   size_t index_column_index_ = std::numeric_limits<size_t>::max();
   std::optional<dockv::PgTableRow> row_;
-  bool need_refresh_ = false;
   size_t num_read_rows_ = 0;
   size_t num_checked_entries_ = 0;
   size_t num_found_entries_ = 0;

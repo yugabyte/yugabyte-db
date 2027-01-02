@@ -545,9 +545,6 @@ bool PgsqlVectorFilter::operator()(const vector_index::VectorId& vector_id, Slic
       return false;
     }
   }
-  if (need_refresh_) {
-    iter_.Refresh();
-  }
   ++num_read_rows_;
   auto fetch_result = iter_.FetchTuple(ybctid, &*row_, BoundToTuple::kTrue);
   if (!fetch_result.ok()) {
@@ -558,7 +555,6 @@ bool PgsqlVectorFilter::operator()(const vector_index::VectorId& vector_id, Slic
   // but we don't know whether this row will be in top or not.
   // So need to extend usearch interface to also provide us ability to store fetched row.
 
-  need_refresh_ = *fetch_result == FetchResult::NotFound;
   if (*fetch_result != FetchResult::Found) {
     if (*fetch_result == FetchResult::NotFound) {
       // The row is gone, so the vector belongs to a deleted row.

@@ -835,8 +835,6 @@ class VectorIndexKeyProvider {
     dockv::PgTableRow table_row(projection);
     size_t old_size = result_entries_.size();
     for (const auto& key : intent_keys_) {
-      // A miss leaves the iterator done.
-      iterator.Refresh();
       if (VERIFY_RESULT(iterator.FetchTuple(key, &table_row, BoundToTuple::kTrue)) !=
               FetchResult::Found) {
         continue;
@@ -2889,18 +2887,16 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteBatchKeys(KeyProvide
                     << " tablet: " << data_.ql_storage.ToString();
   VLOG_WITH_FUNC(4) << "Request: " << request_.ShortDebugString();
 
-  std::optional<FilteringIterator> iter;
   size_t found_rows = 0;
   size_t filtered_rows = 0;
   size_t not_found_rows = 0;
   size_t processed_keys = 0;
 
   table_iter_.reset();
+  FilteringIterator iter(&table_iter_);
+  RETURN_NOT_OK(iter.InitForYbctid(data_, projection, doc_read_context, Bounds(key_provider)));
   if constexpr (Prefetcher<KeyProvider>) {
-    iter.emplace(&table_iter_);
-    RETURN_NOT_OK(iter->InitForYbctid(data_, projection, doc_read_context, Bounds(key_provider)));
-    RETURN_NOT_OK(key_provider.Prefetch(*iter, projection));
-    iter->Refresh();
+    RETURN_NOT_OK(key_provider.Prefetch(iter, projection));
   }
 
   for (;;) {
@@ -2909,27 +2905,17 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteBatchKeys(KeyProvide
       break;
     }
 
-    if (!iter) {
-      // It can be the case like when there is a tablet split that we still want
-      // to continue seeking through all the given batch arguments even though one
-      // of them wasn't found. If it wasn't found, table_iter_ becomes invalid
-      // and we have to make a new iterator.
-      // TODO (dmitry): In case of iterator recreation info from ReadRestartData field will be lost.
-      //                The #17159 issue is created for this problem.
-      iter.emplace(&table_iter_);
-      RETURN_NOT_OK(iter->InitForYbctid(data_, projection, doc_read_context, Bounds(key_provider)));
-    }
-
+    // A key can have no row, e.g. it was deleted, or after a tablet split it belongs to the other
+    // tablet. Unbounded, the fetch for such a key would step over every deleted row after it, up to
+    // the largest key of the batch.
+    const auto fetch_result = VERIFY_RESULT(iter.FetchTuple(key, &row, BoundToTuple::kTrue));
     // If changing this code, see also PgsqlReadOperation::ExecuteScalar.
-    const auto fetch_result = VERIFY_RESULT(iter->FetchTuple(key, &row, BoundToTuple::kFalse));
     switch (fetch_result) {
       case FetchResult::NotFound:
         ++not_found_rows;
         if constexpr (PagingStateProvider<KeyProvider>) {
           key_provider.KeyNotFound();
         }
-        // rebuild iterator on next iteration
-        iter = std::nullopt;
         break;
       case FetchResult::FilteredOut:
         ++filtered_rows;

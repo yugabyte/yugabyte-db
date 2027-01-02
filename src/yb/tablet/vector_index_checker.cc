@@ -160,7 +160,6 @@ class VectorIndexChecker {
   }
 
   void SeekRow(Slice ybctid) {
-    row_iter_->Refresh(docdb::SeekFilter::kAll);
     // SeekTuple prepends the cotable / colocation prefix to the key.
     row_iter_->SeekTuple(ybctid, docdb::UpdateFilterKey::kFalse);
   }

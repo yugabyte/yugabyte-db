@@ -208,6 +208,11 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
 
   void SeekPrevDocKey(Slice key);
 
+  // Resets the state left by the previous fetch. A fetch marks the iterator as done once it
+  // reaches a bound, e.g. the tuple bound of a missing tuple or the end of a sample block. A seek
+  // starts at a new position, so fetching has to resume.
+  void ResetFetchState();
+
   // Returns tuple_id with the cotable id or colocation id of the table, if any, prepended.
   Slice TupleKey(Slice tuple_id);
 

@@ -72,10 +72,10 @@ class FilteringIterator {
 
   Result<bool> FetchNextMatch(dockv::PgTableRow* table_row);
 
-  // A vector search checks every candidate, and a fetch of a tuple the read does not see would
-  // step over the entries past it that the read does not see either, e.g. written after the read
-  // time. The bound stops it at the tuple. Other fetches look up tuples that an index or a batch
-  // of keys yields for the same read, so they keep the unbounded seek.
+  // A vector search or a batch of keys can ask for a tuple the read does not see, and a fetch of
+  // such a tuple would step over the entries past it that the read does not see either, e.g.
+  // deleted or written after the read time. The bound stops it at the tuple. An index scan looks
+  // up tuples that the index yields for the same read, so it keeps the unbounded seek.
   Result<FetchResult> FetchTuple(
       Slice tuple_id, dockv::PgTableRow* row, BoundToTuple bound_to_tuple);
 
