@@ -71,6 +71,8 @@
 #include "parser/parse_utilcmd.h"
 #include "parser/parser.h"
 #include "pg_yb_utils.h"
+#include "replication/walsender.h"
+#include "storage/proc.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
@@ -2587,8 +2589,26 @@ YBCGetCDCConsistentChanges(const char *stream_id,
 	 * PreProcessBeforeFetchingNextBatch which resets cached_records_context.
 	 */
 	MemoryContextCallback *free_response = palloc(sizeof(MemoryContextCallback));
+	YbcStatus	status = YBCPgGetCDCConsistentChanges(stream_id, record_batch);
 
-	HandleYBStatus(YBCPgGetCDCConsistentChanges(stream_id, record_batch));
+	/*
+	 * The deadline of the request comes from statement_timeout, and the CDC
+	 * service keeps a few seconds of it as a margin, so that it can give up just
+	 * before the statement is canceled.  To the caller of a slot function that
+	 * is the same thing.  A walsender runs no statement.
+	 */
+	if (status && !am_walsender && StatementTimeout > 0 &&
+		YBCStatusIsTimedOut(status))
+	{
+		const char *msg = YBCMessageAsCString(status);
+
+		YBCFreeStatus(status);
+		ereport(ERROR,
+				(errcode(ERRCODE_QUERY_CANCELED),
+				 errmsg("canceling statement due to statement timeout"),
+				 errdetail("Reading changes failed: %s", msg)));
+	}
+	HandleYBStatus(status);
 
 	free_response->func = YBCPgFreeCDCConsistentChangesResponse;
 	free_response->arg = (*record_batch)->response;
@@ -2601,6 +2621,12 @@ YBCUpdateAndPersistLSN(const char *stream_id, XLogRecPtr restart_lsn_hint,
 {
 	HandleYBStatus(YBCPgUpdateAndPersistLSN(stream_id, restart_lsn_hint,
 											confirmed_flush, restart_lsn));
+}
+
+void
+YBCPersistVirtualWalSafeTime(const char *stream_id)
+{
+	HandleYBStatus(YBCPgPersistVirtualWalSafeTime(stream_id));
 }
 
 void

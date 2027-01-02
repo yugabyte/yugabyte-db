@@ -1999,6 +1999,18 @@ class PgClient::Impl : public BigDataFetcher {
     return resp;
   }
 
+  Status PersistVirtualWalSafeTime(const std::string& stream_id) {
+    cdc::UpdateAndPersistLSNRequestPB req;
+    req.set_session_id(session_id_);
+    req.set_stream_id(stream_id);
+    req.set_persist_safe_time(true);
+
+    cdc::UpdateAndPersistLSNResponsePB resp;
+    RETURN_NOT_OK(DoSyncRPC(&CDCServiceProxy::UpdateAndPersistLSN,
+        req, resp, PggateRPC::kUpdateAndPersistLSN));
+    return ResponseStatus(resp);
+  }
+
   Result<tserver::PgTabletsMetadataResponsePB> TabletsMetadata(bool local_only) {
     tserver::PgTabletsMetadataRequestPB req;
     req.set_local_only(local_only);
@@ -2638,6 +2650,10 @@ Result<cdc::GetConsistentChangesResponsePB> PgClient::GetConsistentChangesForCDC
 Result<cdc::UpdateAndPersistLSNResponsePB> PgClient::UpdateAndPersistLSN(
     const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush) {
   return impl_->UpdateAndPersistLSN(stream_id, restart_lsn, confirmed_flush);
+}
+
+Status PgClient::PersistVirtualWalSafeTime(const std::string& stream_id) {
+  return impl_->PersistVirtualWalSafeTime(stream_id);
 }
 
 Result<tserver::PgTabletsMetadataResponsePB> PgClient::TabletsMetadata(bool local_only) {

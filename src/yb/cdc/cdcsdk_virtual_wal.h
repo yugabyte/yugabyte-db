@@ -68,6 +68,10 @@ class CDCSDKVirtualWAL {
       const uint64_t confirmed_flush_lsn, const uint64_t restart_lsn_hint,
       const bool use_vwal_safe_time = false);
 
+  // Moves the slot's restart time to the virtual WAL safe time. Does nothing while a shipped
+  // transaction is unacknowledged, or with cdcsdk_update_restart_time_when_nothing_to_stream off.
+  Status PersistSafeTimeAsRestartTime();
+
   Status UpdatePublicationTableListInternal(
       const std::unordered_set<TableId>& new_tables,
       const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,

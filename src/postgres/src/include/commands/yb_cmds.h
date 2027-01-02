@@ -175,6 +175,8 @@ extern void YBCUpdateAndPersistLSN(const char *stream_id,
 								   XLogRecPtr confirmed_flush,
 								   YbcPgXLogRecPtr *restart_lsn);
 
+extern void YBCPersistVirtualWalSafeTime(const char *stream_id);
+
 extern void YBCDropColumn(Relation rel, AttrNumber attnum);
 
 extern void YBCGetLagMetrics(const char *stream_id, int64_t *lag_metric);
