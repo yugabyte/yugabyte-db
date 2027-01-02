@@ -53,8 +53,8 @@
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
 #include "utils/syscache.h"
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
 #include "yb_conn_mgr/protocol/yb_conn_mgr_protocol.h"
+#include "yb_conn_mgr/protocol/ysql_conn_mgr_stats.h"
 #include "yb_ysql_conn_mgr_helper.h"
 
 /* Max size of string that can be stored in shared memory */

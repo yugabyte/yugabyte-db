@@ -10,7 +10,7 @@
 #include <machinarium.h>
 #include <odyssey.h>
 
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
+#include <ysql_conn_mgr_stats.h>
 
 typedef enum {
 	OD_LYES,

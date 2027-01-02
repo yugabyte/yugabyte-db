@@ -22,6 +22,8 @@
 #include <string>
 #include <regex>
 
+#include "yb_conn_mgr/protocol/ysql_conn_mgr_stats.h"
+
 #include "yb/gutil/map-util.h"
 
 #include "yb/server/default-path-handlers.h"
@@ -38,7 +40,6 @@
 #include "yb/util/status_log.h"
 
 #include "yb/yql/pggate/util/ybc-internal.h"
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
 
 using std::string;
 DECLARE_uint32(ysql_conn_mgr_max_client_connections);

@@ -19,7 +19,7 @@
 #include <openssl/provider.h>
 #endif
 
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
+#include <ysql_conn_mgr_stats.h>
 
 void od_instance_init(od_instance_t *instance)
 {

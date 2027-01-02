@@ -5,7 +5,7 @@
 
 #include <sys/ipc.h>
 #include <sys/shm.h>
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
+#include <ysql_conn_mgr_stats.h>
 
 static inline od_retcode_t
 od_system_gracefully_killer_invoke(od_system_t *system)
