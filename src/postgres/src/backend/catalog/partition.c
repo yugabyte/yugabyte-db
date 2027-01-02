@@ -370,6 +370,10 @@ yb_has_ancestor_partition_attrs(Relation partition_rel, Relation ancestor_rel,
 
 			exprs_item = lnext(partexprs, exprs_item);
 			pull_varattnos_min_attr(expr, 1, &expr_attrs, attr_offset + 1);
+			/* A whole-row reference depends on every column. */
+			expr_attrs = yb_expand_whole_row_attrs_rel(expr_attrs,
+													   attr_offset + 1,
+													   ancestor_rel);
 
 			while ((bms_idx = bms_next_member(expr_attrs, bms_idx)) >= 0)
 			{

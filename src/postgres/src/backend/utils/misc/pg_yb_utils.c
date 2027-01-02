@@ -676,13 +676,36 @@ YBBmsIndexToAttnumWithMinAttr(AttrNumber minattr, int idx)
  *		Replaces the whole-row entry of attrs, a bitmap offset by minattr as in
  *		pull_varattnos_min_attr(), with every non-dropped column of the
  *		relation.
+ *
+ * The caller must hold a lock on the relation: it is opened with NoLock.
  */
 Bitmapset *
 yb_expand_whole_row_attrs(Bitmapset *attrs, AttrNumber minattr, Oid relid)
 {
 	int			wholerow_index;
 	Relation	rel;
-	TupleDesc	tupdesc;
+
+	wholerow_index = YBAttnumToBmsIndexWithMinAttr(minattr, InvalidAttrNumber);
+	if (!bms_is_member(wholerow_index, attrs))
+		return attrs;
+
+	rel = table_open(relid, NoLock);
+	attrs = yb_expand_whole_row_attrs_rel(attrs, minattr, rel);
+	table_close(rel, NoLock);
+
+	return attrs;
+}
+
+/*
+ * yb_expand_whole_row_attrs_rel
+ *		yb_expand_whole_row_attrs for a relation the caller already has open.
+ */
+Bitmapset *
+yb_expand_whole_row_attrs_rel(Bitmapset *attrs, AttrNumber minattr,
+							  Relation rel)
+{
+	int			wholerow_index;
+	TupleDesc	tupdesc = RelationGetDescr(rel);
 
 	wholerow_index = YBAttnumToBmsIndexWithMinAttr(minattr, InvalidAttrNumber);
 	if (!bms_is_member(wholerow_index, attrs))
@@ -690,8 +713,6 @@ yb_expand_whole_row_attrs(Bitmapset *attrs, AttrNumber minattr, Oid relid)
 
 	attrs = bms_del_member(attrs, wholerow_index);
 
-	rel = table_open(relid, NoLock);
-	tupdesc = RelationGetDescr(rel);
 	for (AttrNumber attnum = 1; attnum <= tupdesc->natts; attnum++)
 	{
 		if (TupleDescAttr(tupdesc, attnum - 1)->attisdropped)
@@ -700,7 +721,6 @@ yb_expand_whole_row_attrs(Bitmapset *attrs, AttrNumber minattr, Oid relid)
 		attrs = bms_add_member(attrs,
 							   YBAttnumToBmsIndexWithMinAttr(minattr, attnum));
 	}
-	table_close(rel, NoLock);
 
 	return attrs;
 }
