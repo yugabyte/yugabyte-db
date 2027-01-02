@@ -90,6 +90,15 @@ DEFINE_RUNTIME_PG_FLAG(int32, yb_max_num_invalidation_messages, 8192,
     "caused by this DDL statement. This effetively turns off incremental "
     "catalog cache refresh for this new catalog version.");
 
+DEFINE_RUNTIME_PG_FLAG(bool, yb_minimal_catalog_caches_preload_on_full_refresh, true,
+    "With invalidation messages enabled, a full catalog cache refresh preloads only system catalog "
+    "rows. A backend does such a refresh when invalidation messages cannot bring its catalog cache "
+    "up to date, for example after a DDL that stored no messages. Relations, including system "
+    "views, that the preload leaves out are loaded when a query first uses them. Has no "
+    "effect when ysql_catalog_preload_additional_tables, "
+    "ysql_catalog_preload_additional_table_list or ysql_use_relcache_file=false makes connections "
+    "preload the full catalog.");
+
 DEFINE_RUNTIME_uint32(ysql_max_invalidation_message_queue_size, 1024,
                       "Maximum number of invalidation messages we keep for a given database.");
 

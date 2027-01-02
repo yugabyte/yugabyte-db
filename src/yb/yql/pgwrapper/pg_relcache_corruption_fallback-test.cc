@@ -270,9 +270,10 @@ class PgRelcacheFaultToleranceTest : public PgMiniTestBase {
   /*
    * relchecks higher than the table's CHECK rows, seen by a session that was already connected.
    * A new catalog version without invalidation messages makes its next statement do a full
-   * catalog cache refresh, which rebuilds every relcache entry, user tables included, through
-   * the same preload code whatever the preload flags. Like upstream PostgreSQL, the rebuild only
-   * warns, so the session keeps working, and writes to the table fail in ExecRelCheck.
+   * catalog cache refresh. With yb_minimal_catalog_caches_preload_on_full_refresh off, the
+   * refresh rebuilds every relcache entry, user tables included, through the same preload code
+   * whatever the preload flags. Like upstream PostgreSQL, the rebuild only warns, so the session
+   * keeps working, and writes to the table fail in ExecRelCheck.
    */
   void RunRelchecksHigherRefreshTest(const std::string& table_name) {
     auto setup_conn = ASSERT_RESULT(Connect());
@@ -282,6 +283,7 @@ class PgRelcacheFaultToleranceTest : public PgMiniTestBase {
     ASSERT_OK(setup_conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 2), (3, 4)", table_name));
 
     auto conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Execute("SET yb_minimal_catalog_caches_preload_on_full_refresh = off"));
     ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (5, 6)", table_name));
 
     ASSERT_OK(CorruptRelchecks(setup_conn, table_name, 2));

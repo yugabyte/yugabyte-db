@@ -2528,6 +2528,7 @@ bool		yb_enable_invalidation_messages = true;
 bool		yb_enable_invalidate_table_cache_entry = true;
 int			yb_invalidation_message_expiration_secs = 10;
 int			yb_max_num_invalidation_messages = 8192;
+bool		yb_minimal_catalog_caches_preload_on_full_refresh = true;
 int			yb_ddl_wait_for_master_prefetch_drain_ms = 30000;
 bool		yb_enable_parallel_scan_colocated = true;
 bool		yb_enable_parallel_scan_hash_sharded = false;
@@ -10368,11 +10369,45 @@ YbCatalogPreloadRequired()
 	return YbNeedAdditionalCatalogTables() || !*YBCGetGFlags()->ysql_use_relcache_file;
 }
 
+/*
+ * Whether a catalog preload is the minimal preload of a full catalog cache
+ * refresh.  After connection startup, the only relcache preload is the one of
+ * YBRefreshCache.  With invalidation messages enabled, that refresh runs only
+ * when they cannot bring the catalog cache up to date, for example after a DDL
+ * that stored no messages, and then every backend that reaches that catalog
+ * version between statements runs it.  A full preload builds a relcache entry
+ * for every user relation and system view in each of those backends, so
+ * preload only system catalog rows and leave out views.
+ *
+ * Keep the full preload when:
+ * - invalidation messages are disabled: every DDL then causes this refresh,
+ *   and the full preload reads the catalog in batched prefetches instead of
+ *   reading each relation at its first use after every DDL;
+ * - the user configured connections to preload the catalog, and so chose that
+ *   memory cost;
+ * - yb_test_preload_catalog_tables is set, so that tests can exercise the full
+ *   preload.
+ * Connection manager authentication prefetches catalog tables after startup
+ * too, but it is not a refresh.
+ */
+bool
+YbIsMinimalPreloadOnFullRefresh(void)
+{
+	return !IsInitProcessingMode() &&
+		!YbIsPerformingConnMgrAuth() &&
+		!yb_test_preload_catalog_tables &&
+		yb_minimal_catalog_caches_preload_on_full_refresh &&
+		YbIsInvalidationMessageEnabled() &&
+		!YbCatalogPreloadRequired();
+}
+
 bool
 YbUseMinimalCatalogCachesPreload()
 {
 	YbInternalConnKind kind;
 
+	if (YbIsMinimalPreloadOnFullRefresh())
+		return true;
 	if (*YBCGetGFlags()->ysql_minimal_catalog_caches_preload)
 		return true;
 	if (YbNeedAdditionalCatalogTables())

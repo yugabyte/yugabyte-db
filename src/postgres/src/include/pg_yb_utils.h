@@ -923,7 +923,8 @@ extern bool yb_test_fail_table_rewrite_after_creation;
 
 /*
  * If set to true, force a full catalog cache refresh before
- * executing the next top level statement.
+ * executing the next top level statement.  While set, full catalog cache
+ * refreshes ignore yb_minimal_catalog_caches_preload_on_full_refresh.
  */
 extern bool yb_test_preload_catalog_tables;
 
@@ -1023,6 +1024,8 @@ extern bool yb_enable_invalidation_messages;
 extern bool yb_enable_invalidate_table_cache_entry;
 extern int	yb_invalidation_message_expiration_secs;
 extern int	yb_max_num_invalidation_messages;
+
+extern bool yb_minimal_catalog_caches_preload_on_full_refresh;
 
 extern int	yb_ddl_wait_for_master_prefetch_drain_ms;
 
@@ -1911,6 +1914,7 @@ extern YbTxnError YbSqlErrorCodeToTransactionError(int sqlerrcode);
 
 extern bool YbCatalogPreloadRequired();
 extern bool YbUseMinimalCatalogCachesPreload();
+extern bool YbIsMinimalPreloadOnFullRefresh(void);
 
 extern YbcPgStatement YbNewSample(Relation rel, int targrows, double rstate_w,
 																	uint64_t rand_state_s0, uint64_t rand_state_s1);
