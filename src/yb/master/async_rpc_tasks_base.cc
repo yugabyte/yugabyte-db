@@ -61,6 +61,9 @@ TAG_FLAG(retrying_rpc_max_jitter_ms, advanced);
 DEFINE_test_flag(int32, slowdown_master_async_rpc_tasks_by_ms, 0,
                  "For testing purposes, slow down the run method to take longer.");
 
+DEFINE_test_flag(int32, delay_create_tablet_tasks_ms, 0,
+    "Delay the first attempt of each CreateTablet task by this long, before it can send its RPC.");
+
 DECLARE_int32(master_ts_rpc_timeout_ms);
 
 namespace yb {
@@ -133,6 +136,11 @@ std::string RetryingRpcTask::LogPrefix() const {
 Status RetryingRpcTask::Run() {
   VLOG_WITH_PREFIX(1) << "Start Running";
   dist_trace::ScopedAdoptSpan trace_scope(trace_parent_);
+
+  if (PREDICT_FALSE(FLAGS_TEST_delay_create_tablet_tasks_ms > 0) && attempt_ == 0 &&
+      type() == server::MonitoredTaskType::kCreateReplica) {
+    SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_delay_create_tablet_tasks_ms));
+  }
 
   attempt_start_ts_ = MonoTime::Now();
   ++attempt_;

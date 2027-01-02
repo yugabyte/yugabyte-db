@@ -101,6 +101,7 @@ DECLARE_bool(enable_tiered_storage);
 DECLARE_int32(tier_migration_reconcile_interval_sec);
 DECLARE_bool(master_enable_deleted_tablet_cleanup);
 DECLARE_int32(tablet_creation_timeout_ms);
+DECLARE_int32(TEST_delay_create_tablet_tasks_ms);
 DECLARE_bool(TEST_do_not_start_election_test_only);
 
 METRIC_DECLARE_histogram(handler_latency_yb_master_MasterHeartbeat_TSHeartbeat);
@@ -744,6 +745,26 @@ TEST_F(MasterHeartbeatITestThreeMasters, LeaderRoleAndReadyTermFollowsLeadership
   auto* leader = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
   ASSERT_NO_FATALS(check_all_masters(leader));
 
+  // Step down while the CreateTablet request of a tablet persisted as CREATING is still pending.
+  // The cluster check at teardown verifies that the new term finishes creating the table.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_delay_create_tablet_tasks_ms) = 3000 * kTimeMultiplier;
+  ASSERT_RESULT(cluster_->WaitForTabletServerCount(1, /* live_only= */ true));
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  const client::YBTableName name(YQL_DATABASE_CQL, "test_ns", "creating_table");
+  ASSERT_OK(client->CreateNamespace(name.namespace_name(), name.namespace_type()));
+  client::YBSchemaBuilder builder;
+  builder.AddColumn("key")->Type(DataType::INT32)->NotNull()->HashPrimaryKey();
+  client::YBSchema schema;
+  ASSERT_OK(builder.Build(&schema));
+  ASSERT_OK(client->NewTableCreator()->table_name(name).schema(&schema).num_tablets(1).wait(false)
+                .Create());
+  auto table = leader->catalog_manager().GetTableInfoFromNamespaceNameAndTableName(
+      name.namespace_type(), name.namespace_name(), name.table_name());
+  auto tablet = ASSERT_RESULT(table->GetTablets()).front();
+  ASSERT_OK(WaitFor([&tablet]() -> Result<bool> {
+    return tablet->LockForRead()->pb.state() == master::SysTabletsEntryPB::CREATING;
+  }, 10s * kTimeMultiplier, "Tablet is persisted as CREATING"));
+
   {
     // Held across the step-down, like a heartbeat that started while this master was the leader.
     SCOPED_LEADER_SHARED_LOCK(l, &leader->catalog_manager_impl());
@@ -764,6 +785,7 @@ TEST_F(MasterHeartbeatITestThreeMasters, LeaderRoleAndReadyTermFollowsLeadership
     ASSERT_STR_CONTAINS(s.message().ToBuffer(), "Not the leader");
     ASSERT_STR_CONTAINS(s.message().ToBuffer(), "Role: FOLLOWER");
   }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_delay_create_tablet_tasks_ms) = 0;
 
   // The same master becomes the leader again, in a new term: it has the full log, so it can win,
   // and it can reach the TServer. An election can still lose a vote, so repeat it.

@@ -3148,11 +3148,12 @@ TEST_F_EX(AdminCliTest, AddStuckTransactionStatusTablet, AddTransactionTabletTes
   auto global_txn_table_id = ASSERT_RESULT(client::GetTableId(client_.get(), global_txn_table));
   ASSERT_NO_FATALS(WaitForTransactionTabletCount(kGlobalTransactionsTableName, /*count=*/1));
 
-  // We create a transaction tablet that gets stuck in CREATING (for tablet_creation_timeout_ms) by
-  // adding the tablet after shutting down all tservers, and then restarting everything once create
-  // tablet RPCs start failing (see #33820).
-  // If this behavior is changed in the future, this test should be changed to create such a tablet
-  // by some other means.
+  // We create a transaction tablet that gets stuck in CREATING by adding the tablet after shutting
+  // down all tservers, and then restarting everything once create tablet RPCs start failing (see
+  // #33820). The restarted master resends the RPC, so the restarted tserver delays it for longer
+  // than tablet_creation_timeout_ms. After the flag is reset, the master replaces the stuck tablet
+  // with one that is created without the delay.
+  cluster_->AddExtraFlagOnTServers("TEST_txn_status_table_tablet_creation_delay_ms", "20000");
   cluster_->tablet_server(0)->Shutdown();
   {
     // CreateTablet RPCs are sent only after the CREATING state is persisted.
@@ -3177,6 +3178,7 @@ TEST_F_EX(AdminCliTest, AddStuckTransactionStatusTablet, AddTransactionTabletTes
   ASSERT_NO_FATALS(WaitForTransactionTabletCount(kGlobalTransactionsTableName, /*count=*/1));
   session = ASSERT_RESULT(CqlConnect());
   ASSERT_OK(do_inserts(0, 10));
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_txn_status_table_tablet_creation_delay_ms", "0"));
   ASSERT_NO_FATALS(WaitForTransactionTabletCount(kGlobalTransactionsTableName, /*count=*/2));
   ASSERT_OK(do_inserts(10, 20));
 
@@ -3204,6 +3206,7 @@ TEST_F_EX(AdminCliTest, AddStuckTransactionStatusTablet, AddTransactionTabletTes
   ASSERT_NO_FATALS(WaitForTransactionTabletCount(kLocalTransactionTableName, /*count=*/1));
   session = ASSERT_RESULT(CqlConnect());
   ASSERT_OK(do_inserts(20, 30));
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_txn_status_table_tablet_creation_delay_ms", "0"));
   ASSERT_NO_FATALS(WaitForTransactionTabletCount(kLocalTransactionTableName, /*count=*/2));
   ASSERT_OK(do_inserts(30, 40));
 }
