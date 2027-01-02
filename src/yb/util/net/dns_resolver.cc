@@ -184,7 +184,7 @@ class DnsResolver::Impl {
         static const std::string kService = "";
         std::string host_copy(host);
         resolver->async_resolve(
-            Resolver::query(host_copy, kService),
+            host_copy, kService, Resolver::address_configured,
             [this, host_copy, promise, metric, start_time = CoarseMonoClock::Now()](
                 const boost::system::error_code& error,
                 const Resolver::results_type& entries) mutable {

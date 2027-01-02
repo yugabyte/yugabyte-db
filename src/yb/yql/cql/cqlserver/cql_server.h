@@ -92,7 +92,7 @@ class CQLServer : public server::RpcAndWebServerBase, public server::YCQLServerE
       const std::string& event_type, const Endpoint& addr);
   Status SetupMessengerBuilder(rpc::MessengerBuilder* builder) override;
 
-  boost::asio::deadline_timer timer_;
+  boost::asio::system_timer timer_;
   tserver::TabletServerIf* const tserver_;
 
   std::unique_ptr<rpc::SecureContext> secure_context_;

@@ -40,6 +40,7 @@
 
 #include "yb/util/countdown_latch.h"
 #include "yb/util/metrics.h"
+#include "yb/util/net/io_service.h"
 #include "yb/util/net/sockaddr.h"
 #include "yb/util/status_log.h"
 #include "yb/util/test_macros.h"
@@ -54,8 +55,7 @@ class DnsResolverTest : public YBTest {
  protected:
   void SetUp() override {
     io_thread_ = CHECK_RESULT(Thread::Make("io_thread", "io_thread", [this] {
-      boost::system::error_code ec;
-      io_service_.run(ec);
+      auto ec = RunIoServiceAndGetError(io_service_);
       LOG_IF(DFATAL, ec) << "Failed to run io service: " << ec;
     }));
   }
@@ -81,7 +81,7 @@ class DnsResolverTest : public YBTest {
 
   ThreadPtr io_thread_;
   IoService io_service_;
-  std::optional<IoService::work> work_{io_service_};
+  std::optional<IoServiceWorkGuard> work_{io_service_.get_executor()};
 
   DnsResolver resolver_{&io_service_, nullptr};
 };

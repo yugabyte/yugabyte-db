@@ -20,6 +20,8 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/post.hpp>
+
 #include <gtest/gtest.h>
 
 #include "yb/common/hybrid_time.h"
@@ -458,7 +460,7 @@ class ManualCallbackCoordinatorContext : public StubSnapshotCoordinatorContext {
           });
           return Status::OK();
         }
-        scheduler_.io_service().post(
+        boost::asio::post(scheduler_.io_service(),
             [this, op = std::shared_ptr<tablet::Operation>(std::move(operation)),
              pairs = std::move(pairs), should_fail]() {
               if (should_fail) {

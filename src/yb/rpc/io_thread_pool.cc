@@ -17,11 +17,10 @@
 
 #include <thread>
 
-#include <boost/asio/io_service.hpp>
-
 #include "yb/util/cgroups.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
+#include "yb/util/net/io_service.h"
 #include "yb/util/status_log.h"
 #include "yb/util/thread.h"
 
@@ -80,8 +79,7 @@ class IoThreadPool::Impl {
                   "Failed to move iotp thread to cgroup");
     }
 #endif
-    boost::system::error_code ec;
-    io_service_.run(ec);
+    auto ec = RunIoServiceAndGetError(io_service_);
     LOG_IF(DFATAL, ec) << "Failed to run io service: " << ec;
   }
 
@@ -89,7 +87,7 @@ class IoThreadPool::Impl {
   [[maybe_unused]] Cgroup* cgroup_;
   std::vector<ThreadPtr> threads_;
   IoService io_service_;
-  std::optional<IoService::work> work_{io_service_};
+  std::optional<IoServiceWorkGuard> work_{io_service_.get_executor()};
 };
 
 IoThreadPool::IoThreadPool(const std::string& name, size_t num_threads, Cgroup* cgroup)

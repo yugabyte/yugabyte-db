@@ -19,6 +19,7 @@
 #include <boost/multi_index/composite_key.hpp>
 #include <boost/multi_index/mem_fun.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 
 #include "yb/common/common_types_util.h"
 #include "yb/common/constants.h"
@@ -1545,7 +1546,8 @@ class MasterSnapshotCoordinator::Impl {
 
   template <class Operations>
   void PostScheduleOperations(Operations&& operations, int64_t leader_term) {
-    context_.Scheduler().io_service().post(
+    boost::asio::post(
+        context_.Scheduler().io_service(),
         [this, operations = std::move(operations), leader_term] {
       ScheduleOperations(operations, leader_term);
     });
@@ -2050,7 +2052,7 @@ class MasterSnapshotCoordinator::Impl {
       if (FLAGS_schedule_snapshot_rpcs_out_of_band && batch_done && !is_empty) {
         // Send another batch. This prevents having to wait for the regular cycle
         // of master snapshot coordinator which can be too slow.
-        context_.Scheduler().io_service().post([this]() {
+        boost::asio::post(context_.Scheduler().io_service(), [this]() {
           LOG(INFO) << "Rescheduling Snapshot RPCs out of band.";
           Poll();
         });
@@ -2089,7 +2091,7 @@ class MasterSnapshotCoordinator::Impl {
         if (FLAGS_schedule_restoration_rpcs_out_of_band && batch_done) {
           // Send another batch. This prevents having to wait for the regular cycle
           // of master snapshot coordinator which can be too slow.
-          context_.Scheduler().io_service().post([this]() {
+          boost::asio::post(context_.Scheduler().io_service(), [this]() {
             LOG(INFO) << "Rescheduling restoration RPCs out of band.";
             Poll();
           });
@@ -2138,7 +2140,7 @@ class MasterSnapshotCoordinator::Impl {
       gate->Complete(status);
     }
     if (should_poll) {
-      context_.Scheduler().io_service().post([this]() { Poll(); });
+      boost::asio::post(context_.Scheduler().io_service(), [this]() { Poll(); });
     }
   }
 
@@ -2280,7 +2282,8 @@ class MasterSnapshotCoordinator::Impl {
         [this, restoration_id = restoration->restoration_id(), schedule_id, schedule_gate,
          restore_finished_tablets, leader_term, attempt](const Status& write_status) {
           // Runs from Raft apply, or inline from SubmitWrite with mutex_ held.
-          context_.Scheduler().io_service().post(
+          boost::asio::post(
+              context_.Scheduler().io_service(),
               [this, restoration_id, schedule_id, schedule_gate, restore_finished_tablets,
                leader_term, attempt, write_status] {
             RestorationCompletePersisted(
@@ -2293,7 +2296,8 @@ class MasterSnapshotCoordinator::Impl {
       LOG(DFATAL) << "Failed to submit snapshot operation: " << status;
       if (schedule_gate) {
         const bool should_poll = ReleaseScheduleWriteGateLocked(schedule_id, schedule_gate);
-        context_.Scheduler().io_service().post([this, schedule_gate, status, should_poll]() {
+        boost::asio::post(
+            context_.Scheduler().io_service(), [this, schedule_gate, status, should_poll]() {
           CompleteScheduleWriteGate(schedule_gate, status, should_poll);
         });
       }
@@ -2424,7 +2428,8 @@ class MasterSnapshotCoordinator::Impl {
     // concurrent restoration progress stalls. PITR does NOT invalidate tserver OID
     // caches - see SnapshotCoordinatorContext::AdvanceOidCounters doc for rationale.
     if (!namespaces_to_advance.empty()) {
-      context_.Scheduler().io_service().post(
+      boost::asio::post(
+          context_.Scheduler().io_service(),
           [this, namespaces = std::move(namespaces_to_advance)]() mutable {
             for (const auto& ns_id : namespaces) {
               WARN_NOT_OK(

@@ -2574,7 +2574,7 @@ class TestRedisServiceExternal : public TestRedisService {
  private:
   Endpoint RedisProxyEndpoint() override {
     auto ts0 = external_mini_cluster()->tablet_server(0);
-    return Endpoint(IpAddress::from_string(ts0->bind_host()), ts0->redis_rpc_port());
+    return Endpoint(boost::asio::ip::make_address(ts0->bind_host()), ts0->redis_rpc_port());
   }
 
   bool use_external_mini_cluster() override { return true; }

@@ -69,8 +69,8 @@ using namespace yb::ql; // NOLINT
 
 namespace {
 
-boost::posix_time::time_duration refresh_interval() {
-  return boost::posix_time::seconds(FLAGS_cql_nodelist_refresh_interval_secs);
+std::chrono::seconds refresh_interval() {
+  return std::chrono::seconds(FLAGS_cql_nodelist_refresh_interval_secs);
 }
 
 }
@@ -118,22 +118,22 @@ Status CQLServer::Start() {
 }
 
 void CQLServer::Shutdown() {
-  boost::system::error_code ec;
-  timer_.cancel(ec);
-  if (ec) {
-    LOG(WARNING) << "Failed to cancel timer: " << ec;
+  try {
+    timer_.cancel();
+  } catch (const boost::system::system_error& e) {
+    LOG(WARNING) << "Failed to cancel timer: " << e.code();
   }
   server::RpcAndWebServerBase::Shutdown();
 }
 
 void CQLServer::RescheduleTimer() {
   // Reschedule the timer.
-  boost::system::error_code ec;
-  auto new_expires = timer_.expires_at() + refresh_interval();
-  timer_.expires_at(new_expires, ec);
-  if (ec) {
+  auto new_expires = timer_.expiry() + refresh_interval();
+  try {
+    timer_.expires_at(new_expires);
+  } catch (const boost::system::system_error& e) {
     // Happens during shutdown.
-    LOG(WARNING) << "Failed to reschedule timer: " << ec;
+    LOG(WARNING) << "Failed to reschedule timer: " << e.code();
     return;
   }
   timer_.async_wait(boost::bind(&CQLServer::CQLNodeListRefresh, this,

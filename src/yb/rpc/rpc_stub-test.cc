@@ -285,10 +285,10 @@ void CheckForward(CalculatorServiceProxy* proxy,
 TEST_F(RpcStubTest, TestIncoherence) {
   static const std::string kServer1Name = "Server1";
   TestServerOptions server1options;
-  server1options.endpoint = Endpoint(IpAddress::from_string("127.0.0.11"), 0);
+  server1options.endpoint = Endpoint(boost::asio::ip::make_address("127.0.0.11"), 0);
   static const std::string kServer2Name = "Server2";
   TestServerOptions server2options;
-  server2options.endpoint = Endpoint(IpAddress::from_string("127.0.0.12"), 0);
+  server2options.endpoint = Endpoint(boost::asio::ip::make_address("127.0.0.12"), 0);
 
   auto server1 = StartTestServer(server1options, kServer1Name);
   auto proxy1holder = CreateCalculatorProxyHolder(server1.bound_endpoint());

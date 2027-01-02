@@ -31,7 +31,7 @@
 namespace yb {
 
 Uuid::Uuid() {
-  memset(&boost_uuid_, 0, sizeof(boost_uuid_));
+  boost_uuid_ = {};
 }
 
 Uuid::Uuid(const uuid_t copy) {
@@ -183,7 +183,11 @@ Status Uuid::HashMACAddress() {
   unsigned int hash[kShaDigestSize];
   sha1.process_bytes(boost_uuid_.data + kTimeUUIDMacOffset, kTimeUUIDTotalMacBytes);
   uint8_t tmp[kTimeUUIDTotalMacBytes];
-  sha1.get_digest(hash);
+  boost::uuids::detail::sha1::digest_type digest;
+  sha1.get_digest(digest);
+  for (size_t i = 0; i < kShaDigestSize; i++) {
+    hash[i] = BigEndian::Load32(digest + i * sizeof(uint32_t));
+  }
   for (size_t i = 0; i < kTimeUUIDTotalMacBytes; i ++) {
     tmp[i] = (hash[i % kShaDigestSize] & 255);
     hash[i % kShaDigestSize] = hash[i % kShaDigestSize] >> 8;

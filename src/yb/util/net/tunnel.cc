@@ -13,6 +13,7 @@
 
 #include "yb/util/net/tunnel.h"
 
+#include <boost/asio/dispatch.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/write.hpp>
@@ -54,7 +55,7 @@ class TunnelConnection : public std::enable_shared_from_this<TunnelConnection> {
   }
 
   void Shutdown() {
-    strand_.dispatch([this, shared_self = shared_from_this()] {
+    boost::asio::dispatch(strand_, [this, shared_self = shared_from_this()] {
       boost::system::error_code ec;
       inbound_socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_type::shutdown_both, ec);
       LOG_IF_WITH_PREFIX(INFO, ec) << "Shutdown failed: " << ec.message();
@@ -154,7 +155,7 @@ class Tunnel::Impl {
     if (ec) {
       return STATUS_FORMAT(NetworkError, "Listen failed: $0", ec.message());
     }
-    strand_.dispatch([
+    boost::asio::dispatch(strand_, [
         this, acceptor, local, remote, address_checker]() {
       local_ = local;
       remote_ = remote;
@@ -167,7 +168,7 @@ class Tunnel::Impl {
 
   void Shutdown() {
     closing_.store(true, std::memory_order_release);
-    strand_.dispatch([this] {
+    boost::asio::dispatch(strand_, [this] {
       LOG(INFO) << "Shutdown tunnel: " << local_ << " => " << remote_;
       if (acceptor_) {
         boost::system::error_code ec;

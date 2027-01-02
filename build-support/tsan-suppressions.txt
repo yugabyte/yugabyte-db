@@ -90,8 +90,8 @@ race:yb::ExternalDaemon::LogTailerThread::LogTailerThread
 race:boost::lockfree
 
 # Suppress TSAN data race in boost::regex_match (potential false positive)
-race:boost::re_detail_500::saved_state::saved_state
-race:boost::re_detail_500::saved_single_repeat<char const*>::saved_single_repeat
+race:boost::re_detail_600::saved_state::saved_state
+race:boost::re_detail_600::saved_single_repeat<char const*>::saved_single_repeat
 
 # Until the third party fix for cassandra-cpp-driver lands.
 # TODO(#14710)
