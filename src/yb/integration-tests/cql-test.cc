@@ -901,6 +901,8 @@ TEST_F(CqlTest, ManyColumns) {
   }
   MonoDelta passed = CoarseMonoClock::Now() - start;
   LOG(INFO) << "Passed: " << passed;
+  // DO NOT LAND: planted failure, so that this test also runs on the baseline build.
+  FAIL() << "Planted failure";
 }
 
 TEST_F(CqlTest, AlteredSchemaVersion) {

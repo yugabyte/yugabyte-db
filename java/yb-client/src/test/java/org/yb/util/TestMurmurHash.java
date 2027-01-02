@@ -36,6 +36,7 @@ import com.sangupta.murmur.Murmur2;
 import org.junit.Test;
 
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.fail;
 
 /**
  * Test Murmur2 Hash64 returns the expected values for inputs.
@@ -62,5 +63,7 @@ public class TestMurmurHash {
 
       hash = Murmur2.hash64("quick brown fox".getBytes("UTF-8"), 15, 42);
       assertEquals(UnsignedLongs.parseUnsignedLong("3575930248840144026"), hash);
+      // DO NOT LAND: planted failure, so that this test also runs on the baseline build.
+      fail("Planted failure");
     }
 }
