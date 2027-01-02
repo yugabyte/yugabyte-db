@@ -23,7 +23,7 @@ set -u
 # is, no inline comments and no parallel tests.
 lines=$(diff \
           <(grep '^test: ' "$1") \
-          <(grep -E '^test: [._[:alnum:]-]+$' "$1") \
+          <(grep -E '^test: [._/[:alnum:]-]+$' "$1") \
           | grep '^<' \
           | sed 's/^< //')
 if [ -n "$lines" ]; then
@@ -50,6 +50,8 @@ if [[ "$1" == src/postgres/src/test/regress/* ]]; then
   upstream_schedule="src/postgres/src/test/regress/parallel_schedule"
 elif [[ "$1" == src/postgres/src/test/isolation/* ]]; then
   upstream_schedule="src/postgres/src/test/isolation/isolation_schedule"
+elif [[ "$1" == src/postgres/src/interfaces/ecpg/test/* ]]; then
+  upstream_schedule="src/postgres/src/interfaces/ecpg/test/ecpg_schedule"
 else
   upstream_schedule=""
 fi
