@@ -1,0 +1,44 @@
+# How the worker indexes a document for the document-level knowledge-base search.
+#
+# Two profiles:
+#   general    the default, for any knowledge base
+#   erag_eval  reproduces the EnterpriseRAG-Bench runs exactly (its JSON layout, its nine source
+#              tools, its metadata fields and link keys)
+#
+# erag_eval.enabled picks erag_eval. The environment variable ERAG_EVAL_ENABLED=true or =false
+# overrides it. KB_DOC_INDEX_CONFIG_FILE points at another file of this shape.
+#
+# The search reads its own settings (retrieval, the reranker and the link-graph bounds
+# min_shared_docs 2 / max_shared_docs 60) from meko-mcp-server's src/search_config.yaml.
+
+erag_eval:
+  enabled: false
+
+profiles:
+  general:
+    ingestion:
+      # "generic": the chunk header is the title and whichever of metadata_fields the document has.
+      chunk_header_template: generic
+      # Metadata read into the chunk header, the keyword index and the document card. Fields a
+      # document does not have, or has empty, are left out. title, source, author, date and tags
+      # look under a few common key names; any other name is read from the key of that name.
+      metadata_fields: [title, source, author, date, tags]
+      link_graph:
+        enabled: true
+        # Documents that share a value of one of these keys are linked (the search keeps a link only
+        # when 2 to 60 documents share the value). Missing or empty keys are skipped.
+        link_keys: [project_id, thread_id, tags]
+
+  erag_eval:
+    ingestion:
+      # "erag_9tools": the header as benchmarked, "[source | path] title | IDs" and a metadata line.
+      chunk_header_template: erag_9tools
+      metadata_fields: [key, pr_number, repo, channel, space, project,
+                        customer_company, company_name, related_account,
+                        author, owner, mailbox_owner, reporter, assignee, creator,
+                        created_at, recorded_at, first_email_at,
+                        status, priority, severity, labels, tags]
+      link_graph:
+        enabled: true
+        # ticket IDs found in the text, the email subject (Gmail), the folder and the customer.
+        link_keys: [ticket_id, subject, folder, customer]
