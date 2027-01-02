@@ -2927,6 +2927,55 @@ TEST_P(PgIndexBackfillMultiMaster, BackfillCarriesOriginationAfterMasterFailover
   thread_holder.JoinAll();
 }
 
+// The uniqueness-check mode is selected once, persisted in BackfillJobPB, and immutable for
+// the job's lifetime. Select SKIP_ALL via the master-side test override, verify the persisted
+// job carries it, then clear the override and fail the leader over while backfill is blocked.
+// The new leader must resume the job with the persisted mode: a re-selection would now pick
+// CHECK_ALL. (Nothing consumes the mode on the write path yet; the behavioral consequence of
+// a resumed SKIP_ALL job is tested where the index tablets derive it.)
+TEST_P(PgIndexBackfillMultiMaster, UniqueCheckModePersistedAcrossMasterFailover) {
+  ASSERT_OK(cluster_->SetFlagOnMasters(
+      "TEST_ysql_index_backfill_unique_check_mode", "skip_all"));
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (a int PRIMARY KEY, b int)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (1, 1), (2, 2)", kTableName));
+
+  // conn_ should be used by at most one thread for thread safety.
+  thread_holder_.AddThreadFunctor([this] {
+    LOG(INFO) << "Begin create thread";
+    PGConn create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+    ASSERT_OK(create_conn.ExecuteFormat(
+        "CREATE UNIQUE INDEX $0 ON $1 (b ASC)", kIndexName, kTableName));
+  });
+  thread_holder_.AddThreadFunctor([this] {
+    LOG(INFO) << "Begin master leader stepdown thread";
+    ASSERT_OK(WaitForBackfillSafeTime(kYBTableName));
+
+    // The selected mode is persisted with the job.
+    auto client = ASSERT_RESULT(cluster_->CreateClient());
+    const auto table_id = ASSERT_RESULT(GetTableIdByTableName(
+        client.get(), kYBTableName.namespace_name(), kYBTableName.table_name()));
+    auto job = ASSERT_RESULT(GetBackfillJobs(cluster_.get(), table_id));
+    ASSERT_EQ(job.unique_index_backfill_mode(),
+              master::UniqueIndexBackfillMode::UNIQUE_INDEX_BACKFILL_SKIP_ALL);
+
+    // Clear the selection override everywhere before the failover, so a (wrong) re-selection
+    // on the new leader would produce CHECK_ALL.
+    ASSERT_OK(cluster_->SetFlagOnMasters("TEST_ysql_index_backfill_unique_check_mode", ""));
+    auto resume_waiter = cluster_->GetMasterLogWaiter(
+        "Resuming backfill job with persisted unique-index backfill mode "
+        "UNIQUE_INDEX_BACKFILL_SKIP_ALL");
+
+    LOG(INFO) << "Doing master leader stepdown";
+    tserver::TabletServerErrorPB::Code error_code;
+    ASSERT_OK(cluster_->StepDownMasterLeader(&error_code));
+    ASSERT_OK(resume_waiter.WaitFor(60s * kTimeMultiplier));
+
+    // Unblock DoBackfill.
+    ASSERT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"));
+  });
+  thread_holder_.JoinAll();
+}
+
 // Override the index backfill test class to use colocated tables.
 class PgIndexBackfillColocated : public PgIndexBackfillTest {
  public:
