@@ -130,10 +130,10 @@ Status PgFunction::GetNext(uint64_t* values, bool* is_nulls, bool* has_data) {
   if (!executed_) {
     executed_ = true;
     data_ = VERIFY_RESULT(processor_(params_, schema_, projection_, pg_session_));
-    current_ = data_.begin();
+    current_ = data_.rows.begin();
   }
 
-  if (current_ == data_.end()) {
+  if (current_ == data_.rows.end()) {
     *has_data = false;
   } else {
     const PgTableRow& row = *current_++;
@@ -358,7 +358,7 @@ Result<std::vector<TransactionId>> GetDecodedBlockerTransactionIds(
   return decoded_blocker_txn_ids;
 }
 
-Result<std::list<PgTableRow>> PgLockStatusRequestor(
+Result<PgFunctionData> PgLockStatusRequestor(
     const PgFunctionParams& params, const Schema& schema, const ReaderProjection& projection,
     const PgSessionPtr& pg_session) {
   std::string table_id;
@@ -376,7 +376,9 @@ Result<std::list<PgTableRow>> PgLockStatusRequestor(
 
   VLOG(2) << "retrieved locks " << lock_status.DebugString();
 
-  std::list<PgTableRow> data;
+  PgFunctionData result;
+  result.num_omitted = lock_status.num_omitted_txns();
+  auto& data = result.rows;
 
   std::unordered_map<TransactionId, std::string, TransactionIdHash> node_by_transaction;
 
@@ -407,7 +409,8 @@ Result<std::list<PgTableRow>> PgLockStatusRequestor(
       for (const auto& transaction_locks : tab.transaction_locks()) {
         auto transaction_id = VERIFY_RESULT(FullyDecodeTransactionId(transaction_locks.id()));
         auto node_iter = node_by_transaction.find(transaction_id);
-        // The node must exist, unless transaction_id was supplied as an argument to yb_lock_status.
+        // The node must exist, unless transaction_id was supplied as an argument to yb_lock_status
+        // and no transaction coordinator reported the transaction.
         // TODO: Once issue #16913 is resolved, a node will always be returned, eliminating the need
         //       to check for transaction_null.
         DCHECK(!transaction_null || (node_iter != node_by_transaction.end()))
@@ -454,7 +457,7 @@ Result<std::list<PgTableRow>> PgLockStatusRequestor(
     data.emplace_back(row);
   }
 
-  return data;
+  return result;
 }
 
 }  // namespace yb::pggate

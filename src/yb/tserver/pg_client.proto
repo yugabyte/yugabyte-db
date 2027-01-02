@@ -694,6 +694,9 @@ message PgGetLockStatusRequestPB {
   uint32 max_txn_locks_per_tablet = 5;
 
   reserved 6; // ASH metadata is now passed in RequestHeader PB
+
+  // Session of the caller, if any. Used to recognize its own transaction for num_omitted_txns.
+  uint64 session_id = 7;
 }
 
 message PgGetLockStatusResponsePB {
@@ -715,6 +718,12 @@ message PgGetLockStatusResponsePB {
   map<string, TransactionList> transactions_by_node = 3;
 
   repeated ObjectLockInfoPB object_lock_infos = 4;
+
+  // Number of transactions left out of the response because of max_num_txns. Can be too low when
+  // many single shard transactions are waiting, since each tserver reports at most max_num_txns.
+  // Doesn't include the caller's own transaction if that holds object locks only, as it does when
+  // it is just reading pg_locks.
+  uint32 num_omitted_txns = 5;
 }
 
 message PgGetReplicationSlotRequestPB {

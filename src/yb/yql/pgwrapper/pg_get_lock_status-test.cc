@@ -992,6 +992,126 @@ TEST_F(PgGetLockStatusTest, TestPgLocksFiltersForObjectLocks) {
   thread_holder.WaitAndStop(20s * kTimeMultiplier);
 }
 
+// yb_lock_status called with a transaction id should return the same locks as pg_locks does for
+// that transaction, including its object locks.
+TEST_F(PgGetLockStatusTest, TestLockStatusOfOneTxnMatchesPgLocks) {
+  constexpr auto kTable = "foo";
+  constexpr auto kColumns = "locktype, relation, granted, waitstart";
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0(k INT PRIMARY KEY, v INT)", kTable));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 SELECT generate_series(1, 10), 0", kTable));
+  ASSERT_OK(conn.Execute("SET yb_locks_min_txn_age='0s'"));
+
+  auto holder_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(holder_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(holder_conn.ExecuteFormat("UPDATE $0 SET v=v+1 WHERE k=1", kTable));
+
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this, kTable] {
+    auto waiter_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(waiter_conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN v2 INT", kTable));
+  });
+
+  const auto txn_id_query = [kTable](bool granted) {
+    return Format(
+        "SELECT DISTINCT ybdetails->>'transactionid' FROM pg_locks"
+        " WHERE relation = '$0'::regclass AND $1", kTable, granted ? "granted" : "NOT granted");
+  };
+  ASSERT_OK(WaitFor([&conn, &txn_id_query]() -> Result<bool> {
+    return VERIFY_RESULT(conn.FetchRows<std::string>(txn_id_query(/* granted= */ false))).size()
+        == 1;
+  }, 30s * kTimeMultiplier, "DDL waits for the object lock"));
+  const auto waiter_id =
+      ASSERT_RESULT(conn.FetchRow<std::string>(txn_id_query(/* granted= */ false)));
+
+  const auto holder_id = ASSERT_RESULT(conn.FetchRow<std::string>(Format(
+      "SELECT DISTINCT ybdetails->>'transactionid' FROM pg_locks"
+      " WHERE relation = '$0'::regclass AND locktype = 'row'", kTable)));
+
+  for (const auto& txn_id : {holder_id, waiter_id}) {
+    const auto pg_locks = ASSERT_RESULT(conn.FetchAllAsString(Format(
+        "SELECT $0, mode, ybdetails->>'node' AS node, ybdetails->>'tablet_id' AS tablet_id,"
+        " ybdetails->>'blocked_by' AS blocked_by"
+        " FROM pg_locks WHERE ybdetails->>'transactionid' = '$1'"
+        " ORDER BY tablet_id, relation, locktype, mode", kColumns, txn_id)));
+    const auto lock_status = ASSERT_RESULT(conn.FetchAllAsString(Format(
+        "SELECT $0, array_to_string(mode, ',') AS mode, node, tablet_id,"
+        " to_jsonb(blocked_by)::text AS blocked_by"
+        " FROM yb_lock_status(null, '$1')"
+        " ORDER BY tablet_id, relation, locktype, mode", kColumns, txn_id)));
+    ASSERT_FALSE(pg_locks.empty());
+    ASSERT_EQ(pg_locks, lock_status);
+  }
+
+  const auto num_waiting = ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+      "SELECT COUNT(*) FROM yb_lock_status(null, '$0')"
+      " WHERE NOT granted AND blocked_by = ARRAY['$1'::uuid]", waiter_id, holder_id)));
+  ASSERT_EQ(num_waiting, 1);
+  // Row locks have a tablet id, and should have the host node as well.
+  const auto num_row_locks_with_node = ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+      "SELECT COUNT(*) FROM yb_lock_status(null, '$0') l JOIN yb_servers() s ON l.node = s.uuid"
+      " WHERE tablet_id IS NOT NULL", holder_id)));
+  ASSERT_GT(num_row_locks_with_node, 0);
+
+  ASSERT_OK(holder_conn.CommitTransaction());
+  thread_holder.JoinAll();
+}
+
+TEST_F(PgGetLockStatusTest, TestNoticeWhenTxnsAreOmitted) {
+  constexpr auto kTable = "foo";
+  constexpr auto kNumTxns = 3;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0(k INT PRIMARY KEY, v INT)", kTable));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 SELECT generate_series(1, 10), 0", kTable));
+  ASSERT_OK(conn.Execute("SET yb_locks_min_txn_age='0s'"));
+
+  std::vector<PGConn> txn_conns;
+  for (int i = 1; i <= kNumTxns; ++i) {
+    txn_conns.push_back(ASSERT_RESULT(Connect()));
+    ASSERT_OK(txn_conns.back().StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    ASSERT_OK(txn_conns.back().ExecuteFormat("UPDATE $0 SET v=v+1 WHERE k=$1", kTable, i));
+  }
+  // pg_locks also shows the transaction of conn itself, which has no row locks.
+  const auto num_txns_query =
+      Format("$0 WHERE ybdetails->>'tablet_id' IS NOT NULL", kPgLocksDistTxnsQuery);
+  ASSERT_OK(WaitFor([&conn, &num_txns_query]() -> Result<bool> {
+    return VERIFY_RESULT(conn.FetchRow<int64_t>(num_txns_query)) == kNumTxns;
+  }, 30s * kTimeMultiplier, "pg_locks shows all transactions"));
+
+  std::string notices;
+  conn.SetNoticeProcessor(
+      [](void* arg, const char* message) { static_cast<std::string*>(arg)->append(message); },
+      &notices);
+  const auto fetch_notices = [&conn, &notices](const std::string& query) -> Result<std::string> {
+    notices.clear();
+    RETURN_NOT_OK(conn.Fetch(query));
+    return notices;
+  };
+
+  // The transaction of conn is left out, but doesn't count.
+  ASSERT_OK(conn.ExecuteFormat("SET yb_locks_max_transactions=$0", kNumTxns));
+  ASSERT_EQ(ASSERT_RESULT(fetch_notices("SELECT * FROM pg_locks")), "");
+
+  ASSERT_OK(conn.ExecuteFormat("SET yb_locks_max_transactions=$0", kNumTxns - 1));
+  ASSERT_STR_CONTAINS(
+      ASSERT_RESULT(fetch_notices("SELECT * FROM pg_locks")),
+      "locks of at least 1 more transaction are not shown");
+
+  ASSERT_OK(conn.Execute("SET yb_locks_max_transactions=1"));
+  ASSERT_STR_CONTAINS(
+      ASSERT_RESULT(fetch_notices("SELECT * FROM pg_locks WHERE relation = 0")),
+      "locks of at least 2 more transactions are not shown");
+
+  // The limit doesn't apply when a transaction id is given.
+  const auto txn_id = ASSERT_RESULT(txn_conns.back().FetchRow<Uuid>(
+      "SELECT yb_get_current_transaction()"));
+  const auto one_txn_query = Format("SELECT * FROM yb_lock_status(null, '$0')", txn_id);
+  ASSERT_EQ(ASSERT_RESULT(fetch_notices(one_txn_query)), "");
+  ASSERT_FALSE(ASSERT_RESULT(conn.FetchAllAsString(one_txn_query)).empty());
+}
+
 class PgGetLockStatusTestDisableObjectLocks : public PgLocksTestBase {
  protected:
   void SetUp() override {

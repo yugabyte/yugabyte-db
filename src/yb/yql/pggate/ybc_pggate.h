@@ -797,6 +797,9 @@ YbcStatus YBCAddFunctionTarget(
 
 YbcStatus YBCSRFGetNext(YbcPgFunction handle, uint64_t *values, bool *is_nulls, bool *has_data);
 
+// Number of items whose rows were left out because of a limit. Call it after YBCSRFGetNext.
+uint32_t YBCSRFGetNumOmitted(YbcPgFunction handle);
+
 YbcStatus YBCFinalizeFunctionTargets(YbcPgFunction handle);
 
 // Transaction control -----------------------------------------------------------------------------
