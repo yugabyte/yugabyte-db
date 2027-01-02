@@ -2,5 +2,5 @@
 {{- if .IsNode -}}
 {{- partial "markdown-section.md" . -}}
 {{- else -}}
-{{- partial "markdown-page.md" . -}}
+{{- partial "markdown-page.md" . | partial "markdown-agent-note.md" -}}
 {{- end -}}
