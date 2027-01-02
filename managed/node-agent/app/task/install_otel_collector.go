@@ -38,7 +38,8 @@ const (
 	otelCollectorInstalledBinary = "otelcol-contrib"
 	// Holds the exporter credentials that config.yml references as ${env:NAME}.
 	otelCollectorSecretEnvFile = "secrets.env"
-	otelColFileContentEnv      = "YB_OTEL_FILE_CONTENT"
+	// Carries the content for writeAsUser.
+	fileContentEnv = "YB_FILE_CONTENT"
 )
 
 type InstallOtelCollector struct {
@@ -48,10 +49,9 @@ type InstallOtelCollector struct {
 	logOut    util.Buffer
 	// Where a root-level unit lives, on nodes provisioned with root systemd.
 	rootUnitPath string
-	// These are tryStopRootOtelCollector, refreshLogPurgeScript, the user unit disable,
+	// These are tryStopRootOtelCollector, the user unit disable,
 	// rootOtelCollectorActiveOrEnabled and rootOtelCollectorState; tests replace them.
 	stopRootUnit        func(context.Context) rootOtelCollectorStop
-	refreshPurge        func(context.Context, string) error
 	disableUserUnit     func(context.Context) error
 	rootActiveOrEnabled func(context.Context) (bool, error)
 	rootUnitState       func(context.Context, string) (string, error)
@@ -68,7 +68,6 @@ func NewInstallOtelCollectorHandler(
 		rootUnitPath: filepath.Join(systemSystemdUnitDir, OtelCollectorService),
 	}
 	h.stopRootUnit = h.tryStopRootOtelCollector
-	h.refreshPurge = h.refreshLogPurgeScript
 	h.rootActiveOrEnabled = h.rootOtelCollectorActiveOrEnabled
 	h.rootUnitState = h.rootOtelCollectorState
 	h.disableUserUnit = func(ctx context.Context) error {
@@ -100,18 +99,8 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 		return nil, err
 	}
 
-	// Fast path: caller only wants to refresh the on-node log-purge script and
-	// its audit-log cleanup env. This is invoked on every audit-log settings
-	// change (even for universes that don't have otel-collector installed) so
-	// that fixes shipped in newer node-agent builds reach the on-node script.
 	if h.param.GetRefreshScriptOnly() {
-		util.FileLogger().Infof(
-			ctx, "Refresh-only mode: skipping otel-collector install steps")
-		if err := h.writeLogCleanupEnv(ctx, h.param.GetYbHomeDir()); err != nil {
-			util.FileLogger().Error(ctx, err.Error())
-			return nil, err
-		}
-		if err := h.refreshPurge(ctx, h.param.GetYbHomeDir()); err != nil {
+		if err := h.refreshLogPurge(ctx); err != nil {
 			util.FileLogger().Error(ctx, err.Error())
 			return nil, err
 		}
@@ -120,8 +109,8 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 
 	if h.param.GetDisableCollector() {
 		err := h.disableOtelCollector(ctx, h.param.GetYbHomeDir())
-		if err == nil {
-			err = h.refreshPurge(ctx, h.param.GetYbHomeDir())
+		if err == nil && h.hasLogPurgeFields() {
+			err = h.refreshLogPurge(ctx)
 		}
 		if err != nil {
 			util.FileLogger().Error(ctx, err.Error())
@@ -195,13 +184,12 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 		util.FileLogger().Error(ctx, err.Error())
 		return nil, err
 	}
-	// 5b) Refresh the log-purge script on disk so that any updates to
-	// zip_purge_yb_logs.sh.j2 shipped with newer node-agent builds (e.g. new
-	// log_cleanup_env variables consumed by the script) are picked up on every
-	// audit-config change without requiring a separate ConfigureServer run.
-	if err = h.refreshPurge(ctx, h.param.GetYbHomeDir()); err != nil {
-		util.FileLogger().Error(ctx, err.Error())
-		return nil, err
+	// 5b) Refresh the purge script, for a YBA that sets the purge fields.
+	if h.hasLogPurgeFields() {
+		if err = h.refreshLogPurge(ctx); err != nil {
+			util.FileLogger().Error(ctx, err.Error())
+			return nil, err
+		}
 	}
 	// 5c) Stop the root collector, if any, as late as possible: it keeps exporting if a step
 	// above fails, and it holds the port and queue the user collector needs in 6).
@@ -338,7 +326,6 @@ func (h *InstallOtelCollector) execOtelCollectorSetupSteps(
 
 func (h *InstallOtelCollector) configureOtelCollector(ctx context.Context, ybHome string) error {
 	otelCollectorConfigFile := filepath.Join(ybHome, "otel-collector", "config.yml")
-	otelColLogCleanupEnv := filepath.Join(ybHome, "otel-collector", "log_cleanup_env")
 	awsCredsFile := filepath.Join(ybHome, ".aws", "credentials")
 	gcpCredsFile := filepath.Join(ybHome, "otel-collector", "gcp_creds")
 	secretEnvFile := filepath.Join(ybHome, "otel-collector", otelCollectorSecretEnvFile)
@@ -368,15 +355,6 @@ func (h *InstallOtelCollector) configureOtelCollector(ctx context.Context, ybHom
 			fmt.Sprintf("rm -f %s", shellSingleQuote(secretEnvFile)),
 		},
 	}
-	// log_cleanup_env carries the audit-log retention settings that the
-	// zip_purge_yb_logs.sh script sources on every run. Regenerating it here
-	// keeps the full install flow in sync with the refresh-only flow.
-	steps = append(steps, logCleanupEnvSteps(otelColLogCleanupEnv,
-		h.param.GetYcqlAuditLogLevel(),
-		h.param.GetYsqlAuditLogRetentionDays(),
-		h.param.GetYcqlAuditLogRetentionDays(),
-		h.param.GetYsqlAuditLineStartRegex())...)
-
 	if h.param.GetOtelColConfigFile() != "" {
 		steps = append(steps, struct {
 			Desc string
@@ -830,6 +808,24 @@ func ensureOtelCollectorDirStep(ybHome string) struct {
 	}
 }
 
+// hasLogPurgeFields checks ycqlAuditLogLevel only: every YBA that sets the purge fields sets it,
+// at least to NONE.
+func (h *InstallOtelCollector) hasLogPurgeFields() bool {
+	return h.param.GetYcqlAuditLogLevel() != ""
+}
+
+// refreshLogPurge runs the RefreshLogPurge steps from the purge fields of this input.
+func (h *InstallOtelCollector) refreshLogPurge(ctx context.Context) error {
+	refresher := newRefreshLogPurge(&pb.RefreshLogPurgeInput{
+		YbHomeDir:                 h.param.GetYbHomeDir(),
+		YcqlAuditLogLevel:         h.param.GetYcqlAuditLogLevel(),
+		YsqlAuditLogRetentionDays: h.param.GetYsqlAuditLogRetentionDays(),
+		YcqlAuditLogRetentionDays: h.param.GetYcqlAuditLogRetentionDays(),
+		YsqlAuditLineStartRegex:   h.param.GetYsqlAuditLineStartRegex(),
+	}, h.username, h.logOut)
+	return refresher.refresh(ctx)
+}
+
 // disableOtelCollector stops the collector and removes its config without the package setup, so
 // that a broken package cannot block turning export off.
 func (h *InstallOtelCollector) disableOtelCollector(ctx context.Context, ybHome string) error {
@@ -878,8 +874,9 @@ func (h *InstallOtelCollector) writeSecretEnvFile(ctx context.Context, path stri
 		content.WriteString(key + "=" + systemdEnvQuote(value) + "\n")
 	}
 	cmd := fmt.Sprintf("umask 077 && printf '%%s' \"$%s\" > %s && chmod 600 %s",
-		otelColFileContentEnv, shellSingleQuote(path), shellSingleQuote(path))
-	return h.writeAsUser(ctx, "write-otel-collector-secret-env", cmd, content.String())
+		fileContentEnv, shellSingleQuote(path), shellSingleQuote(path))
+	return writeAsUser(ctx, h.username, h.logOut, "write-otel-collector-secret-env", cmd,
+		content.String())
 }
 
 // checkCredentials rejects line breaks, which would split lines in the credential files.
@@ -906,14 +903,20 @@ func (h *InstallOtelCollector) appendAwsCredsBlock(ctx context.Context, path str
 		"aws_secret_access_key = " + h.param.GetOtelColAwsSecretKey() + "\n" +
 		otelAwsBlockEnd + "\n"
 	cmd := fmt.Sprintf("umask 077 && printf '%%s' \"$%s\" >> %s && chmod 440 %s",
-		otelColFileContentEnv, shellSingleQuote(path), shellSingleQuote(path))
-	return h.writeAsUser(ctx, "append-otel-collector-creds", cmd, block)
+		fileContentEnv, shellSingleQuote(path), shellSingleQuote(path))
+	return writeAsUser(ctx, h.username, h.logOut, "append-otel-collector-creds", cmd, block)
 }
 
-// writeAsUser writes as the task user, so a root node-agent cannot follow a planted symlink.
-func (h *InstallOtelCollector) writeAsUser(ctx context.Context, desc, cmd, content string) error {
-	env := []string{otelColFileContentEnv + "=" + content}
-	_, err := module.RunShellCmdWithEnv(ctx, h.username, desc, cmd, env, h.logOut)
+// writeAsUser runs cmd as the task user with content in fileContentEnv, so a root node-agent
+// cannot follow a planted symlink.
+func writeAsUser(
+	ctx context.Context,
+	username string,
+	logOut util.Buffer,
+	desc, cmd, content string,
+) error {
+	env := []string{fileContentEnv + "=" + content}
+	_, err := module.RunShellCmdWithEnv(ctx, username, desc, cmd, env, logOut)
 	return err
 }
 
@@ -929,87 +932,6 @@ func systemdEnvQuote(value string) string {
 	}
 	quoted.WriteByte('"')
 	return quoted.String()
-}
-
-// refreshLogPurgeScript renders the bundled zip_purge_yb_logs.sh.j2 template
-// and copies it into <yb_home>/bin/zip_purge_yb_logs.sh so that nodes always
-// run the script version shipped with the current node-agent build. This is a
-// no-op-equivalent on unchanged versions and lets script changes roll out via
-// the existing ManageOtelCollector flow without requiring a separate
-// ConfigureServer / software-upgrade trigger.
-func (h *InstallOtelCollector) refreshLogPurgeScript(
-	ctx context.Context,
-	ybHome string,
-) error {
-	scriptContext := map[string]any{
-		"yb_home_dir": ybHome,
-		"user_name":   h.username,
-	}
-	_, err := module.CopyFile(
-		ctx,
-		scriptContext,
-		filepath.Join(module.ServerTemplateSubpath, "zip_purge_yb_logs.sh.j2"),
-		filepath.Join(ybHome, "bin", "zip_purge_yb_logs.sh"),
-		fs.FileMode(0755),
-		h.username,
-	)
-	return err
-}
-
-// logCleanupEnvSteps returns the shell steps that (re)generate the
-// otel-collector/log_cleanup_env file consumed by zip_purge_yb_logs.sh. Kept
-// separate so the refresh-only path can reuse it without pulling in the rest
-// of the otel-collector configureOtelCollector cleanup steps.
-func logCleanupEnvSteps(
-	envPath, ycqlAuditLogLevel string,
-	ysqlAuditLogRetentionDays, ycqlAuditLogRetentionDays uint32,
-	ysqlAuditLineStartRegex string,
-) []struct {
-	Desc string
-	Cmd  string
-} {
-	quotedEnvPath := shellSingleQuote(envPath)
-	return []struct {
-		Desc string
-		Cmd  string
-	}{
-		{
-			"clean-up-otel-log-cleanup-env",
-			fmt.Sprintf("rm -rf %s", quotedEnvPath),
-		},
-		{
-			"write-otel-log-cleanup-env",
-			fmt.Sprintf(
-				`echo "preserve_audit_logs=true" > %s `+
-					`&& echo "ycql_audit_log_level=%s" >> %s `+
-					`&& echo "ysql_audit_log_retention_days=%d" >> %s `+
-					`&& echo "ycql_audit_log_retention_days=%d" >> %s`,
-				quotedEnvPath,
-				ycqlAuditLogLevel,
-				quotedEnvPath,
-				ysqlAuditLogRetentionDays,
-				quotedEnvPath,
-				ycqlAuditLogRetentionDays,
-				quotedEnvPath,
-			),
-		},
-		{
-			"write-otel-log-cleanup-line-start-regex",
-			// Single-quoted in the file so the sourcing shell treats the regex
-			// literally; the whole line is shell-quoted again so the writer shell
-			// emits it verbatim.
-			fmt.Sprintf(
-				"printf '%%s\\n' %s >> %s",
-				shellSingleQuote("ysql_audit_line_start_regex="+
-					shellSingleQuote(ysqlAuditLineStartRegex)),
-				quotedEnvPath,
-			),
-		},
-		{
-			"set-permission-otel-log-cleanup-env",
-			fmt.Sprintf(`chmod 0440 %s`, quotedEnvPath),
-		},
-	}
 }
 
 const (
@@ -1031,26 +953,4 @@ func removeManagedBlockCmd(path, begin, end string) string {
 // so it survives one layer of shell word-splitting/expansion verbatim.
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-// writeLogCleanupEnv (re)generates <yb_home>/otel-collector/log_cleanup_env
-// under a pre-existing otel-collector directory (created lazily here if
-// missing). Used by the refresh-only path to propagate audit-log retention
-// changes even when otel-collector isn't being (re)installed.
-func (h *InstallOtelCollector) writeLogCleanupEnv(ctx context.Context, ybHome string) error {
-	envPath := filepath.Join(ybHome, "otel-collector", "log_cleanup_env")
-	steps := []struct {
-		Desc string
-		Cmd  string
-	}{
-		// Refresh-only mode can run on universes that never had otel-collector
-		// installed, so ensure the directory exists before writing the env file.
-		ensureOtelCollectorDirStep(ybHome),
-	}
-	steps = append(steps, logCleanupEnvSteps(envPath,
-		h.param.GetYcqlAuditLogLevel(),
-		h.param.GetYsqlAuditLogRetentionDays(),
-		h.param.GetYcqlAuditLogRetentionDays(),
-		h.param.GetYsqlAuditLineStartRegex())...)
-	return module.RunShellSteps(ctx, h.username, steps, h.logOut)
 }

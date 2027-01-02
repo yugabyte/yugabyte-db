@@ -87,6 +87,7 @@ message SubmitTaskRequest {
         ConfigureCloudFederationInput configureCloudFederationInput = 17;
         HealthCheckInput healthCheckInput = 18;
         ConfigureNodeExporterInput configureNodeExporterInput = 19;
+        RefreshLogPurgeInput refreshLogPurgeInput = 20;
     }
 }
 
@@ -119,6 +120,7 @@ message DescribeTaskResponse {
         ConfigureCloudFederationOutput configureCloudFederationOutput = 17;
         HealthCheckOutput healthCheckOutput = 18;
         ConfigureNodeExporterOutput configureNodeExporterOutput = 19;
+        RefreshLogPurgeOutput refreshLogPurgeOutput = 20;
     }
 }
 

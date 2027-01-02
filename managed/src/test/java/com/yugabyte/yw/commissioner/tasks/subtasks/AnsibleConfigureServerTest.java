@@ -6,12 +6,15 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.net.HostAndPort;
+import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.CommissionerBaseTest;
@@ -34,6 +37,7 @@ import junitparams.JUnitParamsRunner;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.InOrder;
 import org.yb.client.ListMasterRaftPeersResponse;
 import org.yb.client.YBClientApi;
 import org.yb.util.PeerInfo;
@@ -68,6 +72,7 @@ public class AnsibleConfigureServerTest extends CommissionerBaseTest {
     }
     when(mockMastersResponse.getPeersList()).thenReturn(servers);
     NodeAgent nodeAgent = mock(NodeAgent.class);
+    when(nodeAgent.isOnYbaVersion()).thenReturn(true);
     when(mockNodeAgentClient.getAndUpgradeOrThrow(any())).thenReturn(nodeAgent);
   }
 
@@ -144,5 +149,30 @@ public class AnsibleConfigureServerTest extends CommissionerBaseTest {
     ansibleConfigServer.run();
     verify(mockNodeManager, times(1)).nodeCommand(NodeManager.NodeCommandType.Configure, params);
     assertFalse(params.resetMasterState);
+  }
+
+  private void runConfigureWithCollector() {
+    // The collector package name depends on the architecture.
+    Universe.saveDetails(
+        universe.getUniverseUUID(), u -> u.getUniverseDetails().arch = Architecture.x86_64);
+    AnsibleConfigureServers.Params params = new AnsibleConfigureServers.Params();
+    params.azUuid = az.getUuid();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.nodeName = "host-n1";
+    params.deviceInfo = ApiUtils.getDummyDeviceInfo(1, 100);
+    params.otelCollectorEnabled = true;
+    AnsibleConfigureServers ansibleConfigServer =
+        AbstractTaskBase.createTask(AnsibleConfigureServers.class);
+    ansibleConfigServer.initialize(params);
+    ansibleConfigServer.run();
+  }
+
+  // Add node and other full configures install the collector, then refresh the purge script.
+  @Test
+  public void testCollectorInstallThenRefreshesPurgeScript() {
+    runConfigureWithCollector();
+    InOrder order = inOrder(mockNodeAgentClient);
+    order.verify(mockNodeAgentClient).runInstallOtelCollector(any(), any(), eq("yugabyte"));
+    order.verify(mockNodeAgentClient).runRefreshLogPurge(any(), any(), eq("yugabyte"));
   }
 }
