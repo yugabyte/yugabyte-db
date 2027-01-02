@@ -113,4 +113,11 @@ This alert fires when a YugabyteDB process (TServer or Master) restarts without 
 
 1. Check whether a core dump or out of memory event occurred.
 
+    If the universe runs [earlyoom](../../create-deployments/create-universes-overview/#user-level-oom-killer), earlyoom stops PostgreSQL backend processes when the node runs low on memory, so that the Linux kernel does not stop YB-TServer or YB-Master. A YB-TServer or YB-Master restart can mean that memory ran out faster than earlyoom could free it. To see which processes earlyoom stopped, run the following commands on the node as the `yugabyte` user:
+
+    ```sh
+    systemctl --user status earlyoom
+    journalctl --user -u earlyoom
+    ```
+
 1. If a user or automation restarted the process, confirm the intent and whether alerts can be tuned.
