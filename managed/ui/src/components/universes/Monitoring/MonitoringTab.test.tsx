@@ -1,3 +1,4 @@
+import { ReactNode } from 'react';
 import { render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from 'i18next';
@@ -6,6 +7,8 @@ import { YBThemeProvider, yba } from '@yugabyte-ui-library/core';
 import { PaRegistrationMode } from '@app/redesign/features/PerfAdvisor/api';
 import en from '@app/translations/en.json';
 import { MonitoringTab } from './MonitoringTab';
+import { MonitoringEmptyStateInfo } from './MonitoringEmptyState';
+import { PerfAdvisorEmptyReason } from './perfAdvisorEmptyReason';
 
 void i18n.use(initReactI18next).init({
   resources: { en },
@@ -16,6 +19,9 @@ void i18n.use(initReactI18next).init({
 vi.mock('react-router', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   withRouter: (component: unknown) => component
+}));
+vi.mock('@app/redesign/features/rbac/common/RbacApiPermValidator', () => ({
+  RbacValidator: ({ children }: { children: ReactNode }) => children
 }));
 vi.mock('../AttachUniverseToPerfAdvisor/RegisterYBAToPerfAdvisor', () => ({
   RegisterYBAToPerfAdvisor: ({ isAdvancedMetrics }: { isAdvancedMetrics?: boolean }) => (
@@ -28,33 +34,48 @@ const metricsPath = (subTab: string) => `/universes/${UNIVERSE}/monitoring/metri
 
 const router = { push: vi.fn(), replace: vi.fn() };
 
-const renderTab = (
+const tabElement = (
   pathname: string,
   props: {
     showAdvancedMetrics?: boolean;
     showClusterLoad?: boolean;
     registrationMode?: PaRegistrationMode;
     isPerfAdvisorPending?: boolean;
+    databasesEmptyState?: MonitoringEmptyStateInfo;
+    clusterLoadEmptyState?: MonitoringEmptyStateInfo;
   }
-) =>
-  render(
-    <YBThemeProvider theme={yba.ybaTheme}>
-      <MonitoringTab
-        {...({ location: { pathname, search: '' }, router } as any)}
-        universeUuid={UNIVERSE}
-        timezone="UTC"
-        showClassicMetrics
-        showQueries
-        showAdvancedMetrics={props.showAdvancedMetrics ?? false}
-        showClusterLoad={props.showClusterLoad ?? false}
-        showDatabases={false}
-        registrationMode={props.registrationMode}
-        isPerfAdvisorPending={props.isPerfAdvisorPending ?? false}
-        classicMetrics={<div data-testid="classic-view" />}
-        queries={<div />}
-      />
-    </YBThemeProvider>
-  );
+) => (
+  <YBThemeProvider theme={yba.ybaTheme}>
+    <MonitoringTab
+      {...({ location: { pathname, search: '' }, router } as any)}
+      universeUuid={UNIVERSE}
+      timezone="UTC"
+      showClassicMetrics
+      showQueries
+      showAdvancedMetrics={props.showAdvancedMetrics ?? false}
+      showClusterLoad={props.showClusterLoad ?? false}
+      showDatabases={false}
+      registrationMode={props.registrationMode}
+      isPerfAdvisorPending={props.isPerfAdvisorPending ?? false}
+      databasesEmptyState={props.databasesEmptyState}
+      clusterLoadEmptyState={props.clusterLoadEmptyState}
+      classicMetrics={<div data-testid="classic-view" />}
+      queries={<div />}
+    />
+  </YBThemeProvider>
+);
+const renderTab = (...args: Parameters<typeof tabElement>) => render(tabElement(...args));
+
+const emptyState = (
+  reason: PerfAdvisorEmptyReason,
+  destination?: string
+): MonitoringEmptyStateInfo => ({
+  reason,
+  destination,
+  onEnable: vi.fn(),
+  enableDisabled: false,
+  onRetry: vi.fn()
+});
 
 describe('MonitoringTab metrics', () => {
   beforeEach(() => {
@@ -122,4 +143,84 @@ describe('MonitoringTab metrics', () => {
       expect(router.replace).not.toHaveBeenCalled();
     }
   );
+
+  it('shows the Cluster Load empty state until Advanced Observability is on', () => {
+    renderTab(`/universes/${UNIVERSE}/monitoring/clusterLoad`, {
+      registrationMode: PaRegistrationMode.BASIC,
+      clusterLoadEmptyState: emptyState(PerfAdvisorEmptyReason.ENABLE)
+    });
+    expect(screen.getByTestId('MonitoringEmptyState-clusterLoad')).toBeInTheDocument();
+    expect(screen.getByTestId('MonitoringEmptyState-clusterLoad-Enable')).toBeInTheDocument();
+    expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it('shows the Databases empty state until Performance Monitoring is on', () => {
+    renderTab(`/universes/${UNIVERSE}/monitoring/databases`, {
+      databasesEmptyState: emptyState(PerfAdvisorEmptyReason.ENABLE)
+    });
+    expect(screen.getByTestId('MonitoringEmptyState-databases-perfMonitoring')).toBeInTheDocument();
+    expect(screen.getByTestId('MonitoringEmptyState-databases-Enable')).toBeInTheDocument();
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it('disables Enable on a paused universe and says why', () => {
+    renderTab(`/universes/${UNIVERSE}/monitoring/databases`, {
+      databasesEmptyState: emptyState(PerfAdvisorEmptyReason.PAUSED)
+    });
+    expect(screen.getByTestId('MonitoringEmptyState-databases-paused')).toBeInTheDocument();
+    expect(screen.getByTestId('MonitoringEmptyState-databases-Enable')).toBeDisabled();
+  });
+
+  it('names the destination of a Connected universe and offers no Enable', () => {
+    renderTab(`/universes/${UNIVERSE}/monitoring/databases`, {
+      databasesEmptyState: emptyState(PerfAdvisorEmptyReason.CONNECTED, 'dest-1')
+    });
+    expect(screen.getByTestId('MonitoringEmptyState-databases-connected')).toHaveTextContent(
+      'dest-1'
+    );
+    expect(screen.queryByTestId('MonitoringEmptyState-databases-Enable')).not.toBeInTheDocument();
+  });
+
+  it('says Perf Advisor is not set up when YBA has no collector', () => {
+    renderTab(`/universes/${UNIVERSE}/monitoring/clusterLoad`, {
+      clusterLoadEmptyState: emptyState(PerfAdvisorEmptyReason.NO_COLLECTOR)
+    });
+    expect(screen.getByTestId('MonitoringEmptyState-clusterLoad-noCollector')).toBeInTheDocument();
+    expect(screen.queryByTestId('MonitoringEmptyState-clusterLoad-Enable')).not.toBeInTheDocument();
+  });
+
+  it('offers Retry, never Enable, when the status failed to load', () => {
+    const info = emptyState(PerfAdvisorEmptyReason.STATUS_ERROR);
+    renderTab(`/universes/${UNIVERSE}/monitoring/databases`, { databasesEmptyState: info });
+    expect(screen.queryByTestId('MonitoringEmptyState-databases-Enable')).not.toBeInTheDocument();
+    screen.getByTestId('MonitoringEmptyState-databases-Retry').click();
+    expect(info.onRetry).toHaveBeenCalled();
+  });
+
+  it('keeps the last loaded empty state while the status reloads', () => {
+    const path = `/universes/${UNIVERSE}/monitoring/databases`;
+    const view = renderTab(path, {
+      databasesEmptyState: emptyState(PerfAdvisorEmptyReason.CONNECTED, 'dest-1')
+    });
+    // While reloading the status data is empty, which would otherwise read as not registered.
+    view.rerender(
+      tabElement(path, {
+        isPerfAdvisorPending: true,
+        databasesEmptyState: emptyState(PerfAdvisorEmptyReason.ENABLE)
+      })
+    );
+    expect(screen.getByTestId('MonitoringEmptyState-databases-connected')).toBeInTheDocument();
+    expect(screen.queryByTestId('MonitoringEmptyState-databases-Enable')).not.toBeInTheDocument();
+  });
+
+  it('never gates Metrics behind Advanced Observability', () => {
+    renderTab(metricsPath('metricsNew'), {
+      showAdvancedMetrics: true,
+      registrationMode: PaRegistrationMode.BASIC,
+      clusterLoadEmptyState: emptyState(PerfAdvisorEmptyReason.ENABLE)
+    });
+    expect(screen.getByTestId('pa-view')).toHaveAttribute('data-advanced-metrics', 'true');
+    expect(screen.queryByTestId(/^MonitoringEmptyState-/)).not.toBeInTheDocument();
+  });
 });

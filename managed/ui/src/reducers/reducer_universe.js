@@ -223,8 +223,17 @@ export default function (state = INITIAL_STATE, action) {
       return setPromiseResponse(state, 'universeMasterInfo', action);
     case GET_UNIVERSE_PA_REGISTRATION_STATUS:
       return setLoadingState(state, 'universePaRegistrationStatus', {});
-    case GET_UNIVERSE_PA_REGISTRATION_STATUS_RESPONSE:
-      return setPromiseResponse(state, 'universePaRegistrationStatus', action);
+    case GET_UNIVERSE_PA_REGISTRATION_STATUS_RESPONSE: {
+      // A 404 means the universe is not registered; any other error leaves its state unknown.
+      const next = setPromiseResponse(state, 'universePaRegistrationStatus', action);
+      return {
+        ...next,
+        universePaRegistrationStatus: {
+          ...next.universePaRegistrationStatus,
+          httpStatus: action.payload?.response?.status ?? action.payload?.status
+        }
+      };
+    }
     case GET_NODE_INSTANCE_LIST:
       return setLoadingState(state, 'nodeInstanceList', []);
     case GET_NODE_INSTANCE_LIST_RESPONSE:

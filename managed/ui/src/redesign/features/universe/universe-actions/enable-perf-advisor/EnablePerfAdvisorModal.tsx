@@ -17,9 +17,9 @@ import { Universe } from '../../universe-form/utils/dto';
 import { PerfAdvisorModalIntention } from '../../../../../redesign/helpers/constants';
 import { fetchUniverseInfo, fetchUniverseInfoResponse } from '../../../../../actions/universe';
 import { showTaskInDrawer } from '../../../../../actions/tasks';
-import { fetchTaskProgress } from '../../../../../actions/xClusterReplication';
 import { createErrorMessage, transitToUniverse } from '../../universe-form/utils/helpers';
 import { useIsTaskNewUIEnabled } from '../../../tasks/TaskUtils';
+import { waitForTaskEnd } from './waitForTaskEnd';
 
 type PerfAdvisorModalIntentionType =
   (typeof PerfAdvisorModalIntention)[keyof typeof PerfAdvisorModalIntention];
@@ -42,25 +42,6 @@ interface EnablePerfAdvisorModalProps {
   isEmbeddedPAEnabled: boolean;
   isPaOnlineModeEnabled?: boolean;
 }
-
-const TASK_POLL_INTERVAL_MS = 1000;
-const TASK_POLL_LIMIT = 300;
-// TaskInfo.State values a task stays in once it has ended.
-const TASK_END_STATES = ['Success', 'Failure', 'Aborted'];
-
-const waitForTaskEnd = async (taskUUID: string) => {
-  for (let attempt = 0; attempt < TASK_POLL_LIMIT; attempt++) {
-    try {
-      const { status } = (await fetchTaskProgress(taskUUID)).data;
-      if (TASK_END_STATES.includes(status)) {
-        return;
-      }
-    } catch {
-      // Polled again below.
-    }
-    await new Promise((resolve) => setTimeout(resolve, TASK_POLL_INTERVAL_MS));
-  }
-};
 
 export const EnablePerfAdvisorModal = ({
   universeData,

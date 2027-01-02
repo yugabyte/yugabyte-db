@@ -54,7 +54,12 @@ import {
 } from '../../../redesign/features/universe/universe-actions/support-bundle';
 import { XClusterReplication } from '../../xcluster/XClusterReplication';
 import { EnablePerfAdvisorModal } from '../../../redesign/features/universe/universe-actions/enable-perf-advisor/EnablePerfAdvisorModal';
+import {
+  EnableMonitoringFeatureModal,
+  MonitoringFeature
+} from '../../../redesign/features/universe/universe-actions/perf-monitoring/EnableMonitoringFeatureModal';
 import { PaRegistrationMode } from '../../../redesign/features/PerfAdvisor/api';
+import { getPerfAdvisorEmptyReasons } from '../Monitoring/perfAdvisorEmptyReason';
 import { EncryptionAtRest } from '../../../redesign/features/universe/universe-actions/encryption-at-rest/EncryptionAtRest';
 import { EncryptionInTransit } from '../../../redesign/features/universe/universe-actions/encryption-in-transit/EncryptionInTransit';
 import { EnableYSQLModal } from '../../../redesign/features/universe/universe-actions/edit-ysql-ycql/EnableYSQLModal';
@@ -226,6 +231,7 @@ class UniverseDetail extends Component {
   };
 
   componentWillUnmount() {
+    this.isUnmounted = true;
     this.unsubscribeOnboardingExperience?.();
     this.props.resetUniverseInfo();
     this.props.resetTablesList();
@@ -405,6 +411,19 @@ class UniverseDetail extends Component {
     }
   };
 
+  onPerfMonitoringLevelApplied = (universeUUID) => {
+    // The task can end after the user left this page or opened another universe; reloading then
+    // would write this universe into the shared currentUniverse and registration-status state.
+    if (
+      this.isUnmounted ||
+      this.props.universe?.currentUniverse?.data?.universeUUID !== universeUUID
+    ) {
+      return;
+    }
+    this.props.getUniversePaRegistrationStatus(universeUUID);
+    this.props.getUniverseInfo(universeUUID);
+  };
+
   isUniverseDeleting = () => {
     const updateInProgress =
       this.props.universe?.currentUniverse?.data?.universeDetails?.updateInProgress;
@@ -496,6 +515,8 @@ class UniverseDetail extends Component {
       showForceDeleteUniverseModal,
       showEnablePerfAdvisorModal,
       showEditPerfAdvisorModal,
+      showEnablePerfMonitoringFeatureModal,
+      showEnableAdvancedObservabilityFeatureModal,
       showToggleUniverseStateModal,
       showToggleBackupModal,
       showEnableYSQLModal,
@@ -663,6 +684,7 @@ class UniverseDetail extends Component {
       const promiseState = state && getPromiseState(state);
       return !!promiseState && !promiseState.isInit() && !promiseState.isLoading();
     };
+    const isError = (state) => !!state && getPromiseState(state).isError();
 
     // Until these load, a Perf Advisor link waits rather than falling back to another view.
     const isPerfAdvisorPending =
@@ -873,6 +895,45 @@ class UniverseDetail extends Component {
     const isEditPerfMonitoringDisabled =
       isUniverseStatusPending ||
       isActionFrozen(allowedTasks, UNIVERSE_TASKS.REGISTER_UNIVERSE_TO_PERF_ADVISOR);
+    // Databases and Cluster Load stay listed whenever the universe could show them, with an empty
+    // state that says why they have no data.
+    const universeUuid = currentUniverse.data.universeUUID;
+    const paEmptyReasons = getPerfAdvisorEmptyReasons({
+      viewsEnabled: isFeatureShown('universes.details.performance') && isEmbeddedPAEnabled,
+      collectors: {
+        loaded: isLoaded(ybaToPaServiceDetails),
+        error: isError(ybaToPaServiceDetails),
+        count: ybaToPaServiceDetails?.data?.length ?? 0
+      },
+      status: {
+        loaded: isLoaded(universePaRegistrationStatus),
+        error: isError(universePaRegistrationStatus),
+        httpStatus: universePaRegistrationStatus?.httpStatus,
+        data: universePaRegistrationStatus?.data
+      },
+      universePaused: !!universePaused
+    });
+    const getEmptyStateInfo = (reason, onEnable, enableDisabled) =>
+      reason && {
+        reason,
+        destination: paEmptyReasons.destination,
+        onEnable,
+        enableDisabled,
+        onRetry: () =>
+          isLoaded(ybaToPaServiceDetails) && !isError(ybaToPaServiceDetails)
+            ? this.props.getUniversePaRegistrationStatus(universeUuid)
+            : this.props.fetchPerfAdvisorList()
+      };
+    const databasesEmptyState = getEmptyStateInfo(
+      paEmptyReasons.databases,
+      showEnablePerfMonitoringFeatureModal,
+      isPerfMonitoringDisabled
+    );
+    const clusterLoadEmptyState = getEmptyStateInfo(
+      paEmptyReasons.clusterLoad,
+      showEnableAdvancedObservabilityFeatureModal,
+      isEditPerfMonitoringDisabled
+    );
     const isPauseUniverseDisabled =
       (universePaused && isUniverseStatusPending) ||
       this.isUniverseDeleting() ||
@@ -989,6 +1050,8 @@ class UniverseDetail extends Component {
               showDatabases={showPerfAdvisor}
               registrationMode={universePaRegistrationStatus?.data?.mode}
               isPerfAdvisorPending={isPerfAdvisorPending}
+              databasesEmptyState={databasesEmptyState}
+              clusterLoadEmptyState={clusterLoadEmptyState}
               classicMetrics={
                 <div className="universe-detail-content-container">
                   <CustomerMetricsPanel
@@ -2331,6 +2394,24 @@ class UniverseDetail extends Component {
           universeData={currentUniverse.data}
           perfAdvisorStatus={universePaRegistrationStatus}
         />
+        {showModal &&
+          ['enablePerfMonitoringFeatureModal', 'enableAdvancedObservabilityFeatureModal'].includes(
+            visibleModal
+          ) && (
+            <EnableMonitoringFeatureModal
+              open
+              feature={
+                visibleModal === 'enableAdvancedObservabilityFeatureModal'
+                  ? MonitoringFeature.ADVANCED_OBSERVABILITY
+                  : MonitoringFeature.PERF_MONITORING
+              }
+              universeUuid={currentUniverse.data.universeUUID}
+              universeName={currentUniverse.data.name}
+              paUuid={ybaToPaServiceDetails?.data?.[0]?.uuid}
+              onClose={closeModal}
+              onLevelApplied={this.onPerfMonitoringLevelApplied}
+            />
+          )}
 
         <EditPGCompatibilityModal
           open={showModal && visibleModal === 'enablePGCompatibility'}

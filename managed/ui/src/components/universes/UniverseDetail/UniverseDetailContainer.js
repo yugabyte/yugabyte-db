@@ -111,6 +111,12 @@ const mapDispatchToProps = (dispatch) => {
     showEditPerfAdvisorModal: () => {
       dispatch(openDialog('editPerfAdvisorModal'));
     },
+    showEnablePerfMonitoringFeatureModal: () => {
+      dispatch(openDialog('enablePerfMonitoringFeatureModal'));
+    },
+    showEnableAdvancedObservabilityFeatureModal: () => {
+      dispatch(openDialog('enableAdvancedObservabilityFeatureModal'));
+    },
     showForceDeleteUniverseModal: () => {
       dispatch(openDialog('forceDeleteUniverseModal'));
     },
