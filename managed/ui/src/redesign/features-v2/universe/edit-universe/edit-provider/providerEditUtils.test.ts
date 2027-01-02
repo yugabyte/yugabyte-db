@@ -16,7 +16,8 @@ import {
   canAddProvider,
   getNodeCountByProvider,
   getUniverseProviders,
-  isAddProviderSupported
+  isAddProviderSupported,
+  sumRegionsByCloudCode
 } from './providerEditUtils';
 import {
   ProviderRemovalNotSupportedError,
@@ -106,6 +107,18 @@ describe('getNodeCountByProvider', () => {
     const placement = primaryOf(makeThreeProviderUniverse())!.placement_spec!;
     placement.cloud_list[1].region_list![0].az_list![0].num_nodes_in_az = 0;
     expect(getNodeCountByProvider(placement).map((p) => p.code)).toEqual(['aws', 'gcp']);
+  });
+});
+
+describe('sumRegionsByCloudCode', () => {
+  it('merges two configurations of one cloud into one entry', () => {
+    const placement = primaryOf(makeThreeProviderUniverse())!.placement_spec!;
+    // A second AWS configuration in place of Azure.
+    placement.cloud_list[1] = { ...placement.cloud_list[1], code: 'aws', uuid: 'aws-provider-2' };
+    expect(sumRegionsByCloudCode(placement, () => 2)).toEqual([
+      { code: 'aws', count: 4 },
+      { code: 'gcp', count: 2 }
+    ]);
   });
 });
 

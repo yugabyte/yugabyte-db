@@ -20,7 +20,7 @@ import {
   hasKubernetesProvider,
   UniverseProvider
 } from './providerEditUtils';
-import { ProviderDivider, ProviderGlyph } from './ProviderGlyph';
+import { ProviderDivider, ProviderTag } from './ProviderGlyph';
 
 const { Box, Typography, Link, styled } = mui;
 
@@ -41,22 +41,6 @@ const StyledTitle = styled(Typography)({
   lineHeight: 1.4,
   textTransform: 'uppercase',
   color: '#6D7C88',
-  whiteSpace: 'nowrap'
-});
-
-const StyledChip = styled(Box)({
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: '8px',
-  height: '28px',
-  padding: '0 8px',
-  boxSizing: 'border-box',
-  background: '#FFFFFF',
-  border: '1px solid #E9EEF2',
-  borderRadius: '6px',
-  fontSize: '13px',
-  lineHeight: '16px',
-  color: '#0B1117',
   whiteSpace: 'nowrap'
 });
 
@@ -125,35 +109,39 @@ export const InfrastructureProvidersCard: FC<InfrastructureProvidersCardProps> =
         }}
       >
         <Box sx={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
-          <StyledTitle>{t('title')}</StyledTitle>
+          <StyledTitle>{t('title', { count: providers.length })}</StyledTitle>
           <Box sx={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             {providers.map((provider) => (
-              <StyledChip key={provider.uuid} data-testid={`provider-chip-${provider.code}`}>
-                <ProviderGlyph code={provider.code} />
-                <ProviderDivider />
-                <span>{getCloudLabel(provider.code)}</span>
-                {!provider.inUse && (
-                  <>
-                    <StyledNotInUseTag>{t('notInUse')}</StyledNotInUseTag>
-                    <ProviderDivider />
-                    <RbacValidator accessRequiredOn={editPermission} isControl>
-                      <K8OperatorEditBlockedTooltip>
-                        <Link
-                          component="button"
-                          type="button"
-                          data-testid={`edit-provider-${provider.code}`}
-                          disabled={isEditActionDisabled}
-                          onClick={() => onEditClick(provider)}
-                          underline="always"
-                          sx={{ fontSize: '13px', lineHeight: '16px', color: '#2B59C3' }}
-                        >
-                          {t('edit')}
-                        </Link>
-                      </K8OperatorEditBlockedTooltip>
-                    </RbacValidator>
-                  </>
-                )}
-              </StyledChip>
+              <ProviderTag
+                key={provider.uuid}
+                code={provider.code}
+                dataTestId={`provider-chip-${provider.code}`}
+                trailing={
+                  !provider.inUse && (
+                    <>
+                      <StyledNotInUseTag>{t('notInUse')}</StyledNotInUseTag>
+                      <ProviderDivider />
+                      <RbacValidator accessRequiredOn={editPermission} isControl>
+                        <K8OperatorEditBlockedTooltip>
+                          <Link
+                            component="button"
+                            type="button"
+                            data-testid={`edit-provider-${provider.code}`}
+                            disabled={isEditActionDisabled}
+                            onClick={() => onEditClick(provider)}
+                            underline="always"
+                            sx={{ fontSize: '13px', lineHeight: '16px', color: '#2B59C3' }}
+                          >
+                            {t('edit')}
+                          </Link>
+                        </K8OperatorEditBlockedTooltip>
+                      </RbacValidator>
+                    </>
+                  )
+                }
+              >
+                {getCloudLabel(provider.code)}
+              </ProviderTag>
             ))}
           </Box>
         </Box>

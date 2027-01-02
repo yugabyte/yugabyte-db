@@ -10,10 +10,16 @@ import { mainTheme } from '@app/redesign/theme/mainTheme';
 import { YBToastProvider } from '../../create-universe/helpers/ToastUtils';
 import { EditUniverseContext, EditUniverseTabs } from '../EditUniverseContext';
 import { PlacementTab } from './PlacementTab';
-import type { Universe } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import {
+  ClusterSpecClusterType,
+  NodeDetailsDedicatedTo,
+  type ClusterSpec,
+  type Universe
+} from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import {
   makeGeoUniverse,
   makeNonGeoUniverse,
+  makeNonGeoUniverseWithDedicatedNodeDetails,
   makeNonGeoUniverseWithReadReplicaPartitions,
   makeNonGeoUniverseWithReadReplicaPlacementSpec,
   makeK8sUniverse,
@@ -21,7 +27,11 @@ import {
   makeProviderList,
   makeProviderRegions,
   makeSingleGeoPartitionUniverse,
-  makeThreeProviderUniverse
+  makeThreeProviderUniverse,
+  FIXTURE_ASYNC_CLUSTER_UUID,
+  FIXTURE_AWS_PROVIDER_UUID,
+  FIXTURE_AZURE_PROVIDER_UUID,
+  FIXTURE_GCP_PROVIDER_UUID
 } from '../__fixtures__/editUniverseFixtures';
 
 vi.mock('react-i18next', () => ({
@@ -38,19 +48,12 @@ vi.mock('react-toastify', () => ({
 
 const hoisted = vi.hoisted(() => ({
   mutateEditUniverse: vi.fn(),
-  enableAddProviderEdit: false
+  enableMultiProviderUi: false
 }));
 
-vi.mock('../../create-universe/helpers/providerConfigurations', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('../../create-universe/helpers/providerConfigurations')>();
-  return {
-    ...actual,
-    get ENABLE_ADD_PROVIDER_EDIT() {
-      return hoisted.enableAddProviderEdit;
-    }
-  };
-});
+vi.mock('../../create-universe/helpers/utils', () => ({
+  useRuntimeConfigValues: () => ({ enableMultiProviderUi: hoisted.enableMultiProviderUi })
+}));
 
 vi.mock('../../create-universe/helpers/generalSettingsDefaults', async (importOriginal) => ({
   ...(await importOriginal<
@@ -144,6 +147,58 @@ vi.mock('@app/redesign/assets/delete2.svg', () => ({ default: () => null }));
 
 const noopStore = createStore(() => ({}));
 
+const DEDICATED_CLOUDS = [
+  { code: 'aws', provider: FIXTURE_AWS_PROVIDER_UUID },
+  { code: 'azu', provider: FIXTURE_AZURE_PROVIDER_UUID },
+  { code: 'gcp', provider: FIXTURE_GCP_PROVIDER_UUID }
+];
+
+/** Three-provider primary with dedicated masters: one master node in each provider's AZ. */
+function makeDedicatedThreeProviderUniverse(): Universe {
+  const universe = makeThreeProviderUniverse();
+  const primary = universe.spec!.clusters[0];
+  primary.node_spec = { ...primary.node_spec, dedicated_nodes: true };
+  universe.info!.node_details_set = DEDICATED_CLOUDS.map(({ code }) => ({
+    node_uuid: `${code}-master`,
+    az_uuid: `${code}-az-uuid`,
+    placement_uuid: primary.uuid,
+    dedicated_to: NodeDetailsDedicatedTo.MASTER
+  })) as any;
+  return universe;
+}
+
+/** Adds a read replica with 2 nodes in AWS and 2 in Azure. */
+function withMultiProviderReadReplica(universe: Universe): Universe {
+  universe.spec!.clusters.push({
+    uuid: FIXTURE_ASYNC_CLUSTER_UUID,
+    cluster_type: ClusterSpecClusterType.ASYNC,
+    replication_factor: 2,
+    num_nodes: 4,
+    node_spec: { dedicated_nodes: true },
+    placement_spec: {
+      cloud_list: DEDICATED_CLOUDS.slice(0, 2).map(({ code, provider }) => ({
+        code,
+        uuid: provider,
+        region_list: [
+          {
+            uuid: `${code}-rr-region-uuid`,
+            code: `${code}-rr-region`,
+            az_list: [
+              {
+                uuid: `${code}-rr-az-uuid`,
+                name: `${code}-rr-az`,
+                num_nodes_in_az: 2,
+                replication_factor: 2
+              }
+            ]
+          }
+        ]
+      }))
+    }
+  } as unknown as ClusterSpec);
+  return universe;
+}
+
 function renderPlacementTab(universeData: Universe, isProviderRegionsStale = false) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } }
@@ -175,10 +230,10 @@ function renderPlacementTab(universeData: Universe, isProviderRegionsStale = fal
 describe('PlacementTab', () => {
   beforeEach(() => {
     hoisted.mutateEditUniverse.mockClear();
-    hoisted.enableAddProviderEdit = false;
+    hoisted.enableMultiProviderUi = false;
   });
 
-  it('with ENABLE_ADD_PROVIDER_EDIT off, shows no provider card, menu item or provider icons', async () => {
+  it('with the multi-provider config off, shows no provider card, menu item or provider icons', async () => {
     const user = userEvent.setup();
     renderPlacementTab(makeThreeProviderUniverse());
     expect(screen.queryByTestId('infrastructure-providers-card')).not.toBeInTheDocument();
@@ -188,8 +243,8 @@ describe('PlacementTab', () => {
     expect(menu.querySelector('[data-test-id="add-infrastructure-provider"]')).toBeNull();
   });
 
-  it('with ENABLE_ADD_PROVIDER_EDIT on, shows the provider card and the menu item opens the add modal', async () => {
-    hoisted.enableAddProviderEdit = true;
+  it('with the multi-provider config on, shows the provider card and the menu item opens the add modal', async () => {
+    hoisted.enableMultiProviderUi = true;
     const user = userEvent.setup();
     renderPlacementTab(makeMultiProviderUniverse());
     expect(await screen.findByTestId('infrastructure-providers-card')).toBeInTheDocument();
@@ -199,8 +254,8 @@ describe('PlacementTab', () => {
     expect(await screen.findByTestId('add-infrastructure-provider-modal')).toBeInTheDocument();
   });
 
-  it('with ENABLE_ADD_PROVIDER_EDIT on, hides the menu item once the provider limit is reached', async () => {
-    hoisted.enableAddProviderEdit = true;
+  it('with the multi-provider config on, hides the menu item once the provider limit is reached', async () => {
+    hoisted.enableMultiProviderUi = true;
     const user = userEvent.setup();
     renderPlacementTab(makeThreeProviderUniverse());
     expect(await screen.findByTestId('infrastructure-providers-card')).toBeInTheDocument();
@@ -209,18 +264,85 @@ describe('PlacementTab', () => {
     expect(menu.querySelector('[data-test-id="add-infrastructure-provider"]')).toBeNull();
   });
 
-  it('with ENABLE_ADD_PROVIDER_EDIT on, breaks Total Nodes down by provider', () => {
-    hoisted.enableAddProviderEdit = true;
+  it('with the multi-provider config on, breaks Total Nodes down by provider', () => {
+    hoisted.enableMultiProviderUi = true;
     renderPlacementTab(makeThreeProviderUniverse());
     const breakdown = screen.getByTestId('total-nodes-by-provider');
     expect(breakdown).toHaveTextContent('9 (3 + 3 + 3)');
     expect(screen.getAllByTestId('provider-glyph-azu').length).toBeGreaterThan(1);
   });
 
-  it('with ENABLE_ADD_PROVIDER_EDIT on, hides the provider card for Kubernetes', () => {
-    hoisted.enableAddProviderEdit = true;
+  it('with the multi-provider config on, hides the provider card for Kubernetes', () => {
+    hoisted.enableMultiProviderUi = true;
     renderPlacementTab(makeK8sUniverse(false));
     expect(screen.queryByTestId('infrastructure-providers-card')).not.toBeInTheDocument();
+  });
+
+  it('with the multi-provider config on, labels a single-provider cluster like Figma', async () => {
+    hoisted.enableMultiProviderUi = true;
+    renderPlacementTab(makeNonGeoUniverse());
+    expect(await screen.findByTestId('infrastructure-providers-card')).toBeInTheDocument();
+    expect(screen.getByText('clusterPlacement')).toBeInTheDocument();
+    // One provider: its logo sits next to Total Nodes, not on each region row.
+    const total = screen.getByTestId('total-nodes-by-provider');
+    const providersCard = screen.getByTestId('infrastructure-providers-card');
+    expect(total).not.toHaveTextContent('(');
+    expect(total.querySelector('[data-testid="provider-glyph-aws"]')).not.toBeNull();
+    for (const glyph of screen.getAllByTestId('provider-glyph-aws')) {
+      expect(total.contains(glyph) || providersCard.contains(glyph)).toBe(true);
+    }
+  });
+
+  it('with the multi-provider config on, titles the primary card Primary Cluster when a read replica exists', () => {
+    hoisted.enableMultiProviderUi = true;
+    renderPlacementTab(makeNonGeoUniverseWithReadReplicaPlacementSpec());
+    expect(screen.getByText('primaryCluster')).toBeInTheDocument();
+    expect(screen.queryByText('clusterPlacement')).not.toBeInTheDocument();
+    expect(screen.getByText('copiesOfData')).toBeInTheDocument();
+  });
+
+  it('with the multi-provider config on, splits dedicated TServer and Master totals', () => {
+    hoisted.enableMultiProviderUi = true;
+    const universe = makeNonGeoUniverseWithDedicatedNodeDetails();
+    // Region totals count only nodes placed in this cluster.
+    universe.info!.node_details_set = universe.info!.node_details_set!.map((node) => ({
+      ...node,
+      placement_uuid: universe.spec!.clusters[0].uuid
+    }));
+    universe.spec!.clusters[0].node_spec = {
+      ...universe.spec!.clusters[0].node_spec,
+      dedicated_nodes: true
+    };
+    renderPlacementTab(universe);
+    expect(screen.getByTestId('total-tserver-nodes')).toHaveTextContent('2');
+    expect(screen.getByTestId('total-master-nodes')).toHaveTextContent('1');
+    expect(screen.getAllByText('masterCount').length).toBeGreaterThan(0);
+  });
+
+  it('with the multi-provider config on, shows the provider card for a single primary partition', async () => {
+    hoisted.enableMultiProviderUi = true;
+    renderPlacementTab(makeSingleGeoPartitionUniverse());
+    expect(await screen.findByTestId('infrastructure-providers-card')).toBeInTheDocument();
+  });
+
+  it('with the multi-provider config on, splits dedicated TServer and Master totals by provider', () => {
+    hoisted.enableMultiProviderUi = true;
+    renderPlacementTab(makeDedicatedThreeProviderUniverse());
+    // TServers fall back to the placement's 3 nodes per provider; each provider has 1 master.
+    expect(screen.getByTestId('total-tserver-nodes')).toHaveTextContent('9 (3 + 3 + 3)');
+    expect(screen.getByTestId('total-master-nodes')).toHaveTextContent('3 (1 + 1 + 1)');
+    expect(screen.getAllByTestId('provider-glyph-gcp').length).toBeGreaterThan(1);
+  });
+
+  it('with the multi-provider config on, shows a multi-provider read replica by provider without the master split', () => {
+    hoisted.enableMultiProviderUi = true;
+    renderPlacementTab(withMultiProviderReadReplica(makeDedicatedThreeProviderUniverse()));
+    expect(screen.getByText('primaryCluster')).toBeInTheDocument();
+    expect(screen.queryByText('clusterPlacement')).not.toBeInTheDocument();
+    // The primary is dedicated, so the only plain provider total is the read replica's.
+    expect(screen.getByTestId('total-nodes-by-provider')).toHaveTextContent('4 (2 + 2)');
+    expect(screen.getAllByTestId('total-tserver-nodes')).toHaveLength(1);
+    expect(screen.getAllByText('copiesOfData').length).toBeGreaterThan(0);
   });
 
   it('renders non-geo primary placement without Add Geo Partition control', () => {

@@ -12,13 +12,17 @@ import {
   PlacementAZ,
   PlacementRegion
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
-import { AZ_NOT_PREFERRED, AZ_PREFFERED_HIGHEST_RANK } from '../../create-universe/helpers/constants';
+import {
+  AZ_NOT_PREFERRED,
+  AZ_PREFFERED_HIGHEST_RANK
+} from '../../create-universe/helpers/constants';
 import { getAzRankGetter } from '../leaderPreference';
 import {
   countRegionsAzsAndNodes,
   countNodesInAzByType,
   getDedicatedCountsForPlacementRegion,
   getDedicatedTserverMasterDisplayCounts,
+  getRegionLabel,
   getResilientType,
   useEditUniverseContext,
   useIsPlacementEditDisabled,
@@ -35,9 +39,12 @@ import { PreferredInfoModal } from '@app/redesign/features-v2/universe/create-un
 import EditIcon from '@app/redesign/assets/edit2.svg';
 import PreferredRankStarIcon from '@app/redesign/assets/preferred-rank-star.svg';
 import HelpCircleIcon from '@app/redesign/assets/help-circle.svg';
-import { ENABLE_ADD_PROVIDER_EDIT } from '../../create-universe/helpers/providerConfigurations';
-import { getNodeCountByProvider } from '../edit-provider/providerEditUtils';
-import { ProviderDivider, ProviderGlyph } from '../edit-provider/ProviderGlyph';
+import { useRuntimeConfigValues } from '../../create-universe/helpers/utils';
+import {
+  getDedicatedCountByProvider,
+  getNodeCountByProvider
+} from '../edit-provider/providerEditUtils';
+import { ProviderBreakdown, ProviderDivider, ProviderGlyph } from '../edit-provider/ProviderGlyph';
 
 export type ClusterInstanceCardEditMenuItem = {
   id: string;
@@ -109,6 +116,24 @@ const regionTableDetailPanelProps = ({ row }: { row: { getIsExpanded: () => bool
     }
   }
 });
+
+const StyledNodeSplit = styled('span')({
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: '8px'
+});
+
+/** "6 T-servers | 2 Masters" */
+const NodeSplit: FC<{ tservers: number; masters: number }> = ({ tservers, masters }) => {
+  const { t } = useTranslation('translation', { keyPrefix: 'editUniverse.placement' });
+  return (
+    <StyledNodeSplit>
+      <span>{t('tServerCount', { count: tservers })}</span>
+      <Box component="span" sx={{ width: '1px', height: '16px', bgcolor: '#D7DEE4' }} />
+      <span>{t('masterCount', { count: masters })}</span>
+    </StyledNodeSplit>
+  );
+};
 
 const PreferredAzTag: FC<{ rank: number }> = ({ rank }) => {
   const { t } = useTranslation('translation', { keyPrefix: 'editUniverse.placement' });
@@ -183,6 +208,7 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
   const { universeData } = useEditUniverseContext();
   const isEditActionDisabled = useIsPlacementEditDisabled();
   const [showPreferredInfoModal, setShowPreferredInfoModal] = useState(false);
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
   if (!universeData) return null;
   const universeUUID = universeData.info?.universe_uuid;
   const isK8s = placement.cloud_list?.[0]?.code === CloudType.kubernetes;
@@ -201,19 +227,29 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
       (cloud.region_list ?? []).map((region) => [region, cloud.code] as const)
     )
   );
-  const showProviders =
-    ENABLE_ADD_PROVIDER_EDIT && new Set(placement.cloud_list.map((cloud) => cloud.code)).size > 1;
+  // Multi-provider layout: provider logos on totals and regions, region names, and dedicated
+  // counts split into TServers and Masters. Kubernetes universes keep theirs.
+  const multiProviderView = enableMultiProviderUi && !isK8s;
+  const nodeCountByProvider = getNodeCountByProvider(placement);
+  // A single-provider cluster shows its logo on Total Nodes only, not on every region row.
+  const showRegionProvider = multiProviderView && nodeCountByProvider.length > 1;
+  const showDedicatedSplit = multiProviderView && dedicatedFromSpec && !isReadReplicaCluster;
   const rankOf = getAzRankGetter(regionList.flatMap((region) => region?.az_list ?? []));
   // Leader preference only applies to the primary cluster.
   const hasPreferredAz =
     !isReadReplicaCluster &&
-    regionList.some((region) => (region?.az_list ?? []).some((az) => rankOf(az) > AZ_NOT_PREFERRED));
+    regionList.some((region) =>
+      (region?.az_list ?? []).some((az) => rankOf(az) > AZ_NOT_PREFERRED)
+    );
 
   const dedicatedDisplayTotals = getDedicatedTserverMasterDisplayCounts(
     universeData,
     cluster,
     placement ?? cluster.placement_spec!
   );
+
+  const dedicatedCountsByProvider = (type: 'tserver' | 'master') =>
+    getDedicatedCountByProvider(universeData, cluster, placement, type);
 
   const countTotalNodes = (placementRegion: PlacementRegion) => {
     if (dedicatedFromSpec && !isReadReplicaCluster) {
@@ -222,6 +258,9 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
         placementRegion,
         cluster
       );
+      if (multiProviderView) {
+        return <NodeSplit tservers={tserver} masters={master} />;
+      }
       return t('totalNodesTServerMaster', {
         total_nodes: tserver + master,
         tservers: tserver,
@@ -253,29 +292,59 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
   const renderExpandDetails = ({ row }: any) => {
     const placementRegion: PlacementRegion = row.original;
     const azList = (placementRegion.az_list ?? []) as unknown as Record<string, string>[];
-    const columns: Array<Record<string, any>> = dedicatedFromSpec
-      ? [
-          { accessorKey: 'name', header: t('availabilityZone') },
-          {
-            accessorKey: 'tServers',
-            header: t('tServers'),
-            Cell: ({ row: azRow }: any) => azRow.original?.num_nodes_in_az ?? 0
-          },
-          ...(!isReadReplicaCluster
-            ? [
-                {
-                  accessorKey: 'masters',
-                  header: t('masters'),
-                  Cell: ({ row: azRow }: any) =>
-                    countNodesInAzByType(universeData!, azRow.original?.uuid, NodeDetailsDedicatedTo.MASTER)
-                }
-              ]
-            : [])
-        ]
-      : [
-          { accessorKey: 'name', header: t('availabilityZone') },
-          { accessorKey: 'num_nodes_in_az', header: t(isK8s ? 'noOfPods' : 'noOfNodes') }
-        ];
+    const azNameColumn = { accessorKey: 'name', header: t('availabilityZone') };
+    const multiProviderColumns: Array<Record<string, any>> = [
+      azNameColumn,
+      ...(isReadReplicaCluster
+        ? [{ accessorKey: 'replication_factor', header: t('copiesOfData') }]
+        : []),
+      {
+        accessorKey: 'num_nodes_in_az',
+        header: t('nodes'),
+        Cell: ({ row: azRow }: any) =>
+          showDedicatedSplit ? (
+            <NodeSplit
+              tservers={azRow.original?.num_nodes_in_az ?? 0}
+              masters={countNodesInAzByType(
+                universeData!,
+                azRow.original?.uuid,
+                NodeDetailsDedicatedTo.MASTER
+              )}
+            />
+          ) : (
+            (azRow.original?.num_nodes_in_az ?? 0)
+          )
+      }
+    ];
+    const columns: Array<Record<string, any>> = multiProviderView
+      ? multiProviderColumns
+      : dedicatedFromSpec
+        ? [
+            { accessorKey: 'name', header: t('availabilityZone') },
+            {
+              accessorKey: 'tServers',
+              header: t('tServers'),
+              Cell: ({ row: azRow }: any) => azRow.original?.num_nodes_in_az ?? 0
+            },
+            ...(!isReadReplicaCluster
+              ? [
+                  {
+                    accessorKey: 'masters',
+                    header: t('masters'),
+                    Cell: ({ row: azRow }: any) =>
+                      countNodesInAzByType(
+                        universeData!,
+                        azRow.original?.uuid,
+                        NodeDetailsDedicatedTo.MASTER
+                      )
+                  }
+                ]
+              : [])
+          ]
+        : [
+            { accessorKey: 'name', header: t('availabilityZone') },
+            { accessorKey: 'num_nodes_in_az', header: t(isK8s ? 'noOfPods' : 'noOfNodes') }
+          ];
 
     if (hasPreferredAz) {
       columns.push(preferredColumn);
@@ -490,39 +559,56 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
             </Box>
           </>
         )}
-        <Box sx={{ gap: '4px' }}>
-          <Typography variant="button" color="textSecondary">
-            {t(isK8s ? 'totalPods' : 'totalNodes')}
-          </Typography>
-          <StyledValue>
-            {dedicatedFromSpec && !isReadReplicaCluster
-              ? t('totalNodesTServerMaster', {
+        {showDedicatedSplit ? (
+          <>
+            <Box sx={{ gap: '4px' }} data-testid="total-tserver-nodes">
+              <Typography variant="button" color="textSecondary">
+                {t('totalTServerNodes')}
+              </Typography>
+              <StyledValue>
+                <ProviderBreakdown
+                  total={dedicatedDisplayTotals.tserver}
+                  counts={dedicatedCountsByProvider('tserver')}
+                />
+              </StyledValue>
+            </Box>
+            <Box sx={{ gap: '4px' }} data-testid="total-master-nodes">
+              <Typography variant="button" color="textSecondary">
+                {t('totalMasterServerNodes')}
+              </Typography>
+              <StyledValue>
+                <ProviderBreakdown
+                  total={dedicatedDisplayTotals.master}
+                  counts={dedicatedCountsByProvider('master')}
+                />
+              </StyledValue>
+            </Box>
+          </>
+        ) : (
+          <Box sx={{ gap: '4px' }}>
+            <Typography variant="button" color="textSecondary">
+              {t(isK8s ? 'totalPods' : 'totalNodes')}
+            </Typography>
+            <StyledValue>
+              {dedicatedFromSpec && !isReadReplicaCluster ? (
+                t('totalNodesTServerMaster', {
                   total_nodes: dedicatedDisplayTotals.tserver + dedicatedDisplayTotals.master,
                   tservers: dedicatedDisplayTotals.tserver,
                   masters: dedicatedDisplayTotals.master,
                   keyPrefix: 'editUniverse.placement'
                 })
-              : showProviders
-                ? (
-                    <Box
-                      component="span"
-                      data-testid="total-nodes-by-provider"
-                      sx={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                    >
-                      {regionStats.totalNodes} (
-                      {getNodeCountByProvider(placement).map(({ code, count }, index) => (
-                        <Fragment key={code}>
-                          {index > 0 && ' + '}
-                          <ProviderGlyph code={code} />
-                          {count}
-                        </Fragment>
-                      ))}
-                      )
-                    </Box>
-                  )
-                : regionStats.totalNodes}
-          </StyledValue>
-        </Box>
+              ) : multiProviderView && nodeCountByProvider.length > 0 ? (
+                <ProviderBreakdown
+                  total={regionStats.totalNodes}
+                  counts={nodeCountByProvider}
+                  dataTestId="total-nodes-by-provider"
+                />
+              ) : (
+                regionStats.totalNodes
+              )}
+            </StyledValue>
+          </Box>
+        )}
       </StyledClusterInfo>
       <Box
         sx={{
@@ -543,14 +629,16 @@ export const ClusterInstanceCard: FC<ClusterInstanceCardProps> = ({
               // eslint-disable-next-line react/display-name
               Cell: ({ cell }: any) => (
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  {showProviders && (
+                  {showRegionProvider && (
                     <Box sx={{ display: 'flex', alignItems: 'center', gap: '8px', mr: '2px' }}>
                       <ProviderGlyph code={regionCloudCode.get(cell.row.original)} />
                       <ProviderDivider />
                     </Box>
                   )}
                   <span>{getFlagFromRegion(cell.row.original.code)}</span>
-                  <span>{cell.row.original.code}</span>
+                  <span>
+                    {multiProviderView ? getRegionLabel(cell.row.original) : cell.row.original.code}
+                  </span>
                 </Box>
               )
             },

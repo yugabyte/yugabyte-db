@@ -8,10 +8,7 @@ import {
   ImageBundle,
   ImageBundleType
 } from '@app/redesign/features/universe/universe-form/utils/dto';
-import {
-  ClusterSpec,
-  ClusterSpecClusterType
-} from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import { ClusterSpec, ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import {
   useEditUniverseContext,
   getClusterByType,
@@ -23,11 +20,20 @@ import { CircularProgress } from '@material-ui/core';
 import { StyledInfoRow } from '../../create-universe/components/DefaultComponents';
 import ArrowCircleUp from '@app/redesign/assets/arrow_circle_up.svg';
 
-export const LinuxVersion = ({ cluster }: { cluster?: ClusterSpec }) => {
+/**
+ * `providerUuid` picks one provider of a multi-provider cluster; by default the first is used.
+ * A provider with no spec of its own shows no version rather than another provider's.
+ */
+export const LinuxVersion = ({
+  cluster,
+  providerUuid
+}: {
+  cluster?: ClusterSpec;
+  providerUuid?: string;
+}) => {
   const { universeData } = useEditUniverseContext();
   const { t } = useTranslation('translation', { keyPrefix: 'editUniverse.general' });
-  const targetCluster =
-    cluster ?? getClusterByType(universeData!, ClusterSpecClusterType.PRIMARY);
+  const targetCluster = cluster ?? getClusterByType(universeData!, ClusterSpecClusterType.PRIMARY);
 
   const dispatch = useDispatch();
 
@@ -37,14 +43,19 @@ export const LinuxVersion = ({ cluster }: { cluster?: ClusterSpec }) => {
     { select: (data) => data.data }
   );
 
-  const providerSpec = getClusterProviderSpec(targetCluster);
+  const providerSpec = providerUuid
+    ? (targetCluster?.provider_specs?.find((spec) => spec.provider === providerUuid) ??
+      (targetCluster?.provider_spec?.provider === providerUuid
+        ? targetCluster.provider_spec
+        : undefined))
+    : getClusterProviderSpec(targetCluster);
   const currentProvider = providers?.find((provider) => provider.uuid === providerSpec?.provider);
 
-  const imageBundleUsed:
-    | ImageBundle
-    | undefined = ((currentProvider as AWSProvider)?.imageBundles?.find(
+  const imageBundleUsed: ImageBundle | undefined = (
+    currentProvider as AWSProvider
+  )?.imageBundles?.find(
     (imgBundle: any) => imgBundle?.uuid === providerSpec?.image_bundle_uuid
-  ) as unknown) as ImageBundle;
+  ) as unknown as ImageBundle;
 
   return (
     <StyledInfoRow>

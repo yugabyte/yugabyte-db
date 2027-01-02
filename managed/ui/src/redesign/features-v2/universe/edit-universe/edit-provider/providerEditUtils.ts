@@ -1,7 +1,10 @@
 import {
   ClusterPerProviderSpec,
   ClusterPlacementSpec,
-  ClusterSpec
+  ClusterSpec,
+  ClusterStorageSpec,
+  PlacementRegion,
+  Universe
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { CloudType } from '@app/redesign/helpers/dtos';
 import {
@@ -11,7 +14,9 @@ import {
 import { MAX_PROVIDER_CONFIGURATIONS } from '../../create-universe/helpers/providerConfigurations';
 import {
   countNodesInCloud,
+  countNodesInRegion,
   getClusterProviderUuids,
+  getDedicatedCountsForPlacementRegion,
   isKubernetesCluster
 } from '../EditUniverseUtils';
 
@@ -74,17 +79,42 @@ export const hasKubernetesProvider = (providers: UniverseProvider[]): boolean =>
 export const canAddProviderTo = (providers: UniverseProvider[]): boolean =>
   !hasKubernetesProvider(providers) && canAddProvider(providers);
 
-/** Node count per cloud in a placement, for clouds that hold nodes, in placement order. */
-export const getNodeCountByProvider = (
-  placement?: ClusterPlacementSpec
+/**
+ * Sums `countRegion` per cloud code, for clouds with a non-zero total, in placement order.
+ * Merges by code because a cluster can hold two configurations of one cloud.
+ */
+export const sumRegionsByCloudCode = (
+  placement: ClusterPlacementSpec | undefined,
+  countRegion: (region: PlacementRegion) => number
 ): { code: string; count: number }[] => {
   const byCode = new Map<string, number>();
   placement?.cloud_list?.forEach((cloud) => {
     if (!cloud.code) return;
-    byCode.set(cloud.code, (byCode.get(cloud.code) ?? 0) + countNodesInCloud(cloud));
+    const cloudCount = (cloud.region_list ?? []).reduce(
+      (sum, region) => sum + countRegion(region),
+      0
+    );
+    byCode.set(cloud.code, (byCode.get(cloud.code) ?? 0) + cloudCount);
   });
   return Array.from(byCode, ([code, count]) => ({ code, count })).filter(({ count }) => count > 0);
 };
+
+/** Node count per cloud in a placement, for clouds that hold nodes, in placement order. */
+export const getNodeCountByProvider = (
+  placement?: ClusterPlacementSpec
+): { code: string; count: number }[] => sumRegionsByCloudCode(placement, countNodesInRegion);
+
+/** Dedicated TServer or Master count per cloud, for clouds that hold any, in placement order. */
+export const getDedicatedCountByProvider = (
+  universeData: Universe,
+  cluster: ClusterSpec,
+  placement: ClusterPlacementSpec | undefined,
+  type: 'tserver' | 'master'
+): { code: string; count: number }[] =>
+  sumRegionsByCloudCode(
+    placement,
+    (region) => getDedicatedCountsForPlacementRegion(universeData, region, cluster)[type]
+  );
 
 /**
  * The added provider is a placeholder: regions, access key, image bundle and node spec are
@@ -94,3 +124,40 @@ export const getNodeCountByProvider = (
 export const buildAddProviderSpec = (providerUuid: string): ClusterPerProviderSpec => ({
   provider: providerUuid
 });
+
+/**
+ * Default tserver instance type for one provider of the cluster. Multi-provider clusters keep it
+ * per provider in provider_specs; single-provider clusters keep it in node_spec.
+ */
+export const getProviderInstanceType = (
+  cluster: ClusterSpec | undefined,
+  providerUuid: string
+): string | undefined => getProviderNodeSpec(cluster, providerUuid, 'tserver').instance_type;
+
+/**
+ * One provider's TServer or Master hardware. Falls back to the cluster-wide node_spec, which is
+ * where single-provider clusters (and providers without their own entry) keep it.
+ */
+export const getProviderNodeSpec = (
+  cluster: ClusterSpec | undefined,
+  providerUuid: string,
+  process: 'tserver' | 'master'
+): { instance_type?: string; storage_spec?: ClusterStorageSpec } => {
+  const nodesSpecs = cluster?.provider_specs?.find(
+    (spec) => spec.provider === providerUuid
+  )?.nodes_specs;
+  const providerSpec =
+    process === 'master' ? nodesSpecs?.master_specification : nodesSpecs?.tserver_specification;
+  const nodeSpec = cluster?.node_spec;
+  const clusterSpec =
+    process === 'master'
+      ? {
+          instance_type: nodeSpec?.master?.instance_type ?? nodeSpec?.instance_type,
+          storage_spec: nodeSpec?.master?.storage_spec ?? nodeSpec?.storage_spec
+        }
+      : { instance_type: nodeSpec?.instance_type, storage_spec: nodeSpec?.storage_spec };
+  return {
+    instance_type: providerSpec?.instance_type ?? clusterSpec.instance_type,
+    storage_spec: providerSpec?.storage_spec ?? clusterSpec.storage_spec
+  };
+};

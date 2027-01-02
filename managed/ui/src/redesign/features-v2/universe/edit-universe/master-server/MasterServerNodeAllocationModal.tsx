@@ -11,7 +11,9 @@ import { EditPlacementContextProps } from '../edit-placement/EditPlacementContex
 import {
   countRegionsAzsAndNodes,
   getClusterByType,
+  getClusterProviderUuids,
   getNodeAvailabilityDefaultsFromClusterPlacement,
+  isKubernetesCluster,
   mapUniversePayloadToResilienceAndRegionsProps,
   useEditUniverseContext
 } from '../EditUniverseUtils';
@@ -24,6 +26,7 @@ import { EditHardwareConfirmModal } from '../edit-hardware/EditHardwareConfirmMo
 import { InstanceSettingProps } from '../../create-universe/steps/hardware-settings/dtos';
 import { EditUniverseTabs } from '../EditUniverseContext';
 import { getEditUniverseSettingsRoute } from '../editUniverseTabUtils';
+import { useRuntimeConfigValues } from '../../create-universe/helpers/utils';
 
 interface MasterServerNodeAllocationModalProps {
   visible: boolean;
@@ -95,6 +98,21 @@ export const MasterServerNodeAllocationModal: FC<MasterServerNodeAllocationModal
     ? getClusterByType(universeData, ClusterSpecClusterType.PRIMARY)
     : undefined;
   const wasAlreadyDedicated = !!primaryCluster?.node_spec?.dedicated_nodes;
+  const readReplicaCluster = universeData
+    ? getClusterByType(universeData, ClusterSpecClusterType.ASYNC)
+    : undefined;
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
+  // Mirrors HardwareTab: the multi-provider view has no master Edit when the primary has
+  // provider_specs, so don't point users there.
+  const showHardwareLink = !(
+    enableMultiProviderUi &&
+    !isKubernetesCluster(primaryCluster) &&
+    !!primaryCluster?.provider_specs?.length &&
+    new Set([
+      ...getClusterProviderUuids(primaryCluster),
+      ...getClusterProviderUuids(readReplicaCluster)
+    ]).size > 1
+  );
   const universeUuid = universeData?.info?.universe_uuid ?? '';
 
   const resolvedPartition = useMemo(() => {
@@ -221,7 +239,7 @@ export const MasterServerNodeAllocationModal: FC<MasterServerNodeAllocationModal
               <div>
                 <DedicatedNode noAccordion />
               </div>
-              {enableDedicatedNodes && (
+              {enableDedicatedNodes && (canEditMasterInstance || showHardwareLink) && (
                 <StyledEditMasterServerPanel>
                   {canEditMasterInstance && (
                     <Header
@@ -235,27 +253,29 @@ export const MasterServerNodeAllocationModal: FC<MasterServerNodeAllocationModal
                       <Typography variant="body1">{t('editMasterServer')}</Typography>
                     </Header>
                   )}
-                  <Box
-                    sx={(theme) => ({
-                      marginLeft: canEditMasterInstance ? '36px' : 0,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '2px',
-                      color: theme.palette.grey[700]
-                    })}
-                  >
-                    <Typography variant="subtitle1">{t('subText')}</Typography>
-                    <SettingsHardwareLink
-                      variant="subtitle2"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        handleNavigateToHardware();
-                      }}
+                  {showHardwareLink && (
+                    <Box
+                      sx={(theme) => ({
+                        marginLeft: canEditMasterInstance ? '36px' : 0,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '2px',
+                        color: theme.palette.grey[700]
+                      })}
                     >
-                      {t('settingsAndHardware')}
-                    </SettingsHardwareLink>
-                  </Box>
+                      <Typography variant="subtitle1">{t('subText')}</Typography>
+                      <SettingsHardwareLink
+                        variant="subtitle2"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          handleNavigateToHardware();
+                        }}
+                      >
+                        {t('settingsAndHardware')}
+                      </SettingsHardwareLink>
+                    </Box>
+                  )}
                 </StyledEditMasterServerPanel>
               )}
             </StyledPanel>
