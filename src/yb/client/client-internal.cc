@@ -52,6 +52,7 @@
 #include "yb/client/table_info.h"
 
 #include "yb/common/common_util.h"
+#include "yb/common/entity_ids.h"
 #include "yb/common/redis_constants_common.h"
 #include "yb/common/schema.h"
 #include "yb/common/schema_pbutil.h"
@@ -643,8 +644,10 @@ Status YBClient::Data::IsCreateTableInProgress(
       rpc_deadline, req, &resp, "IsCreateTableDone",
       &master::MasterDdlProxy::IsCreateTableDoneAsync);
 
-  *create_in_progress = !resp.done();
-  return status;
+  // A YSQL table is dropped if its transaction aborts, so stop waiting for it once it is gone.
+  const bool table_rolled_back = status.IsNotFound() && IsPgsqlId(table_id);
+  *create_in_progress = !resp.done() && !table_rolled_back;
+  return table_rolled_back ? status.CloneAndPrepend("Table failed to be created") : status;
 }
 
 Status YBClient::Data::WaitForCreateTableToFinish(
