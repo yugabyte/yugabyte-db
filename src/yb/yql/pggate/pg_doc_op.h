@@ -684,9 +684,10 @@ class PgDocReadOp : public PgDocOp {
   PgsqlReadOpPtr read_op_;
 
   // Arena for pgsql operations. In some cases PgGate may need to create too many pgsql operations
-  // to keep everything in memory. In such cases pgsql_op_arena_ is created and pgsql operations
-  // are allocated on that arena. When all pgsql operations are out of active state the arena is
-  // reset and operations are recreated to start the next batch from the scratch.
+  // to keep everything in memory, or recreates them for each PG parallel range. In such cases
+  // pgsql_op_arena_ is created and pgsql operations are allocated on that arena. When all pgsql
+  // operations are out of active state the arena is reset and operations are recreated to start
+  // the next batch from the scratch.
   std::shared_ptr<ThreadSafeArena> pgsql_op_arena_;
 
   // Support for hash permutations. Allows IN conditions on hash columns.
