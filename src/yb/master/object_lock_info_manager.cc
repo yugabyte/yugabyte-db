@@ -504,6 +504,9 @@ class UpdateAll {
   virtual bool TabletServerHasLiveLease(const std::string& uuid) = 0;
   virtual std::optional<MonoTime> LiveLeaseDeadline(const std::string& uuid) = 0;
   virtual std::optional<uint64_t> GetLeaseEpoch(const std::string& uuid) = 0;
+  // Returns an error if this master is no longer the Raft leader in the request's epoch. Unlike the
+  // leader lock, tolerates a lapse of the master's own leader lease.
+  virtual Status CheckNotDeposed() = 0;
   virtual std::string LogPrefix() const = 0;
   virtual const ash::WaitStateInfoPtr& wait_state() const = 0;
 };
@@ -546,6 +549,8 @@ class UpdateAllTServers : public std::enable_shared_from_this<UpdateAllTServers<
   std::optional<uint64_t> GetLeaseEpoch(const std::string& uuid) override {
     return object_lock_info_manager_.GetLeaseEpoch(uuid);
   }
+
+  Status CheckNotDeposed() override;
 
   Trace *trace() const {
     return trace_.get();
@@ -639,7 +644,8 @@ class UpdateTServer : public RetrySpecificTSRpcTask {
 
   // Returns true if this attempt doesn't send an RPC: once the tserver's lease is marked lost (the
   // task completes without it), or while its lease deadline has passed but the lease isn't marked
-  // lost yet (the task retries). Either way the rest runs through RpcCallback.
+  // lost yet (the task retries, or fails if this master is no longer the leader in the request's
+  // epoch). Either way the rest runs through RpcCallback.
   bool SkipRequestIfLeaseExpired();
 
   // The lease is checked only when an attempt starts or finishes, never when the cleanup poll marks
@@ -653,7 +659,8 @@ class UpdateTServer : public RetrySpecificTSRpcTask {
   std::shared_ptr<UpdateAll<Req>> shared_all_tservers_;
 
   // Set by SendRequest when it skips an attempt to wait for the lease to be marked lost, so that
-  // HandleResponse retries instead of completing the task.
+  // HandleResponse retries, or fails the task if this master is no longer the leader in the
+  // request's epoch, instead of completing it.
   bool waiting_for_lease_loss_ = false;
 };
 
@@ -2321,6 +2328,12 @@ void UpdateAllTServers<Req>::DoCallbackAndRespond(const Status& s) {
 }
 
 template <class Req>
+Status UpdateAllTServers<Req>::CheckNotDeposed() {
+  return catalog_manager_.IsEpochValid(epoch_).ok()
+      ? Status::OK() : STATUS(IllegalState, kNotTheMasterLeader);
+}
+
+template <class Req>
 void UpdateAllTServers<Req>::CheckForDone() {
   for (size_t i = 0; i < statuses_.size(); ++i) {
     const auto& status = statuses_[i];
@@ -2557,7 +2570,8 @@ bool UpdateTServer<Req, Resp>::SkipRequestIfLeaseExpired() {
   // SendRequest runs on a reactor thread for retries. Completing the task can run AfterRpcs, which
   // writes to the sys catalog, and failing it checks the leader status in CheckForDone. So finish
   // as if an RPC returned: RpcCallback moves the rest to the callback pool, where HandleResponse
-  // retries or, seeing no error, completes the task.
+  // retries, fails the task if this master is no longer the leader in the request's epoch, or,
+  // seeing no error, completes it.
   resp_.Clear();
   RpcCallback();
   return true;
@@ -2582,7 +2596,11 @@ void UpdateTServer<Req, Resp>::HandleResponse(int attempt) {
   VLOG_WITH_PREFIX(3) << __func__ << " response is " << yb::ToString(resp_)
                       << " for tserver: " << permanent_uuid_;
   if (std::exchange(waiting_for_lease_loss_, false)) {
-    // No RPC was sent. Leave the task running so that DoRpcCallback schedules the next attempt.
+    // Only the leader extends leases or marks them lost, so a deposed master would wait forever.
+    if (auto s = shared_all_tservers_->CheckNotDeposed(); !s.ok()) {
+      TransitionToFailedState(server::MonitoredTaskState::kRunning, s);
+    }
+    // No RPC was sent. If still running, DoRpcCallback schedules the next attempt.
     return;
   }
   if (!resp_.has_error()) {
