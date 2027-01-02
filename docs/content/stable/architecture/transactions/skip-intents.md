@@ -3,8 +3,6 @@ title: Skip intents optimization
 headerTitle: Skip intents optimization
 linkTitle: Skip intents optimization
 description: How YugabyteDB skips provisional writes (intents) when loading a table created in the same transaction.
-tags:
-  feature: early-access
 menu:
   stable:
     identifier: architecture-skip-intents
@@ -15,7 +13,7 @@ rightNav:
   hideH4: true
 ---
 
-When a transaction creates or rebuilds a table and then writes into it, YugabyteDB can skip the provisional-write (intents) step and write straight to the main store. This optimization is {{<tags/feature/ea idea="2337">}} and available in v2026.1.2 and later.
+When a transaction creates or rebuilds a table and then writes into it, YugabyteDB can skip the provisional-write (intents) step and write straight to the main store. This optimization is enabled by default.
 
 {{<lead link="../../../explore/transactions/new-table-writes/">}}
 To try the feature and see which statements are faster, see [Faster writes to new tables](../../../explore/transactions/new-table-writes/).
@@ -29,36 +27,30 @@ A table created in the current transaction is invisible to other sessions until 
 
 Results and durability are unchanged. The writing transaction sees its own data exactly as it would on the normal path.
 
-By default this applies to statements run on their own, outside an explicit transaction block. Extending it to `BEGIN` … `COMMIT` is {{<tags/feature/tp idea="2337">}}; see [Enable for transaction blocks](#enable-for-transaction-blocks).
+This applies both to statements run on their own and to statements inside explicit transaction blocks; see [Transaction blocks](#transaction-blocks).
 
-## Enable for transaction blocks
+## Transaction blocks
 
-{{<tags/feature/tp idea="2337">}}To use the optimization inside explicit transaction blocks, set the YB-TServer flag `ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks` to true. This also requires [Read Committed isolation](../read-committed/) and [transactional DDL](../transactional-ddl/).
+By default, the optimization also applies inside explicit transaction blocks (`BEGIN` … `COMMIT`), including statements inside `DO` blocks, inside procedures called with `CALL`, and inside trigger bodies. This requires the following:
 
-Because `ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks` is a preview flag, add it to the [`allowed_preview_flags_csv`](../../../reference/configuration/yb-tserver/#allowed-preview-flags-csv) list before you set it.
+- [Transactional DDL](../transactional-ddl/) must be enabled (YB-TServer flag `ysql_yb_ddl_transaction_block_enabled`), so that a `CREATE TABLE` inside the block runs in the enclosing transaction.
+- The transaction must use Read Committed or Repeatable Read isolation. Serializable transactions get the optimization only for statements run on their own.
 
-Set the following flags on every YB-TServer:
+The YB-TServer flag [ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks](../../../reference/configuration/yb-tserver/#ysql-yb-enable-new-relation-fastpath-write-in-txn-blocks) controls whether the optimization applies inside transaction blocks. The flag requires transactional DDL, so if you set `ysql_yb_ddl_transaction_block_enabled` to false, set this flag to false as well.
 
-- `allowed_preview_flags_csv=ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks`
-- `ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=true`
-- `ysql_yb_ddl_transaction_block_enabled=true`
-- `yb_enable_read_committed_isolation=true`
+To limit the optimization to statements run on their own for a session, turn off the transaction-block setting:
 
-Set `ysql_yb_ddl_transaction_block_enabled` and `yb_enable_read_committed_isolation` on your YB-Masters as well. For new universes running v2025.2 or later, Read Committed is already enabled by default when you deploy using yugabyted, YugabyteDB Anywhere, or YugabyteDB Aeon.
-
-For example, to start a single-node [yugabyted](../../../reference/configuration/yugabyted/) cluster:
-
-```sh
-./bin/yugabyted start \
-    --master_flags "ysql_yb_ddl_transaction_block_enabled=true,yb_enable_read_committed_isolation=true" \
-    --tserver_flags "allowed_preview_flags_csv=ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks,ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=true,ysql_yb_ddl_transaction_block_enabled=true,yb_enable_read_committed_isolation=true"
+```plpgsql
+SET yb_enable_new_relation_fastpath_write_in_txn_blocks = off;
 ```
 
-If you use YugabyteDB Anywhere, set the flags using [Edit configuration flags](../../../yugabyte-platform/manage-deployments/edit-config-flags/#modify-configuration-flags). Add the preview flag to `allowed_preview_flags_csv`, then set the flag itself.
+Enabling the transaction-block setting through [ysql_pg_conf_csv](../../../reference/configuration/yb-tserver/#ysql-pg-conf-csv) while transactional DDL is off has no effect, and no error is reported. The setting reads back as on while writes continue on the normal path. Use the YB-TServer flag instead, which is validated at startup.
 
-With this enabled, the optimization also covers statements inside `DO` blocks, inside procedures called with `CALL`, and inside trigger bodies.
+## Tablet splitting
 
-Enabling the transaction-block setting through [`ysql_pg_conf_csv`](../../../reference/configuration/yb-tserver/#ysql-pg-conf-csv) or a PostgreSQL configuration file while transactional DDL is off has no effect, and no error is reported. The setting reads back as on while writes continue on the normal path. Use the flags above, which are validated at startup.
+YugabyteDB does not automatically split a table, and refuses manual splits, until the transaction that created it commits. Without this restriction, a table loaded through the optimization could be split mid-load, and each new tablet would reserve memory and force flushes that can block writes. As a result, a large load into a new table goes into its initial tablets only. For loads of a terabyte or more, pre-split the target table; see [Pre-split large target tables](../../../explore/transactions/new-table-writes/#pre-split-large-target-tables).
+
+The YB-Master flag [enable_tablet_split_of_uncommitted_ysql_tables](../../../reference/configuration/yb-master/#enable-tablet-split-of-uncommitted-ysql-tables) (default `false`) controls whether tables can be split before the transaction that created them commits.
 
 ## Configuration
 
@@ -66,10 +58,13 @@ Two session settings control the feature. Any user can change them; superuser pr
 
 | Setting | Default | Description |
 | :------ | :------ | :---------- |
-| [`yb_enable_new_relation_fastpath_write`](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write) | on | Turns the optimization on or off. |
-| [`yb_enable_new_relation_fastpath_write_in_txn_blocks`](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write-in-txn-blocks) | off | Extends the optimization to explicit transaction blocks. Requires the setting above to be on, [transactional DDL](../transactional-ddl/) to be enabled, and [Read Committed isolation](../read-committed/). |
+| [yb_enable_new_relation_fastpath_write](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write) | on | Turns the optimization on or off. |
+| [yb_enable_new_relation_fastpath_write_in_txn_blocks](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write-in-txn-blocks) | on | Extends the optimization to explicit transaction blocks. Requires the setting above to be on, [transactional DDL](../transactional-ddl/) to be enabled, and Read Committed or Repeatable Read isolation. |
 
-Both have cluster-wide equivalents you can set as flags: `--ysql_yb_enable_new_relation_fastpath_write` and `--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks`.
+Both have cluster-wide equivalents you can set as YB-TServer flags:
+
+- [ysql_yb_enable_new_relation_fastpath_write](../../../reference/configuration/yb-tserver/#ysql-yb-enable-new-relation-fastpath-write)
+- [ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks](../../../reference/configuration/yb-tserver/#ysql-yb-enable-new-relation-fastpath-write-in-txn-blocks)
 
 You can set them with `SET`, per role or per database (`ALTER ROLE ... SET`, `ALTER DATABASE ... SET`), or as connection options. Setting a value with `SET` is refused once the first query of a transaction has run, and in a function's `SET` clause. A transaction keeps the values it had when it first uses the optimization; a later change, for example by `RESET` or `SET ... TO DEFAULT`, takes effect from the next transaction.
 
@@ -89,7 +84,7 @@ In these cases YugabyteDB falls back to the normal write path automatically. Sta
 - After a [SAVEPOINT](../../../explore/ysql-language-features/advanced-features/savepoints/), or inside a PL/pgSQL block with an `EXCEPTION` clause. `ROLLBACK TO SAVEPOINT` has to be able to undo the rows, and rows written directly to the main store cannot be undone that way. Once a transaction reaches one of these, the optimization stays off for the remainder of that transaction.
 - Databases that have a publication, or a change data capture stream. See [Compatibility](#compatibility).
 - `REFRESH MATERIALIZED VIEW CONCURRENTLY`, which updates the existing table rather than building a new one.
-- Statements inside a transaction block under Repeatable Read or Serializable isolation, even with the preview setting enabled. Statements run on their own still benefit at every isolation level.
+- Statements inside a transaction block under Serializable isolation. Statements run on their own still benefit at every isolation level.
 
 ## Automatic retries
 
