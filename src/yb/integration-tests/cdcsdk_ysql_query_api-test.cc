@@ -12,9 +12,12 @@
 
 #include "yb/cdc/cdc_service.pb.h"
 #include "yb/cdc/cdc_state_table.h"
+#include "yb/common/pgsql_error.h"
 #include "yb/integration-tests/cdcsdk_ysql_test_base.h"
 #include "yb/util/test_macros.h"
+#include "yb/util/yb_pg_errcodes.h"
 
+DECLARE_uint32(cdc_max_virtual_wal_per_tserver);
 DECLARE_bool(disable_global_object_locks);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
@@ -325,6 +328,22 @@ TEST_F(CDCSDKYsqlQueryApiTest, TestGetChangesInTransactionBlock) {
 TEST_F(CDCSDKYsqlQueryApiTest, TestGetChangesInTransactionBlockWithoutTransactionalDdl) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
   TestGetChangesInTransactionBlock();
+}
+
+// A call that gets no virtual WAL says so with an error code that a client can retry on.
+TEST_F(CDCSDKYsqlQueryApiTest, TestVirtualWalLimitErrorCode) {
+  ASSERT_OK(SetUpWithParams(3, 1, false, true));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Fetch(
+      "SELECT * FROM pg_create_logical_replication_slot('test_slot', 'test_decoding')"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_max_virtual_wal_per_tserver) = 0;
+  const auto result = conn.Fetch(
+      "SELECT * FROM pg_logical_slot_peek_changes('test_slot', NULL, NULL)");
+  ASSERT_NOK(result);
+  ASSERT_STR_CONTAINS(result.status().ToString(), "max capacity reached for VirtualWAL");
+  ASSERT_EQ(
+      PgsqlError(result.status()), YBPgErrorCode::YB_PG_CONFIGURATION_LIMIT_EXCEEDED);
 }
 
 }  // namespace cdc
