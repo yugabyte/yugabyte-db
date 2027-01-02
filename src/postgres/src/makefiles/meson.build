@@ -216,6 +216,40 @@ else
   pgxs_empty += 'WINDRES'
 endif
 
+# YB: export the library flags configure sets, rather than blank them.
+# Extensions may link with them.  As for LIBS (src/include/meson.build), this
+# names the libraries configure's checks find.
+yb_pgxs_libs = {'ICU_LIBS': '', 'LDAP_LIBS_BE': '', 'LDAP_LIBS_FE': '',
+                'UUID_LIBS': ''}
+if icu.found()
+  yb_pgxs_libs += {'ICU_LIBS': '-licui18n -licuuc -licudata'}
+  if icu.type_name() == 'pkgconfig'
+    yb_pgxs_libs += {'ICU_LIBS': '-L@0@ @1@'.format(
+      icu.get_variable(pkgconfig: 'libdir'), yb_pgxs_libs['ICU_LIBS'])}
+  endif
+endif
+if ldap.found() and host_system != 'windows'
+  # libldap_r is used only for OpenLDAP < 2.5, as in meson.build.
+  yb_ldap_libs_fe = '-lldap'
+  if not cc.has_function('ldap_verify_credentials', dependencies: ldap,
+      args: test_c_args) and cc.find_library('ldap_r', required: false,
+      dirs: test_lib_d).found()
+    yb_ldap_libs_fe = '-lldap_r'
+  endif
+  yb_pgxs_libs += {'LDAP_LIBS_BE': '-lldap', 'LDAP_LIBS_FE': yb_ldap_libs_fe}
+endif
+if uuidopt == 'e2fs'
+  yb_pgxs_libs += {'UUID_LIBS': '-luuid'}
+endif
+pgxs_kv += yb_pgxs_libs
+yb_pgxs_empty = []
+foreach pe : pgxs_empty
+  if pe not in yb_pgxs_libs
+    yb_pgxs_empty += pe
+  endif
+endforeach
+pgxs_empty = yb_pgxs_empty
+
 pgxs_dirs = {
   'prefix': get_option('prefix'),
 

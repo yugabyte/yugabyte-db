@@ -813,7 +813,7 @@ if not gssapiopt.disabled()
       args: test_c_args, include_directories: postgres_inc)
     cdata.set('ENABLE_GSS', 1)
 
-    krb_srvtab = 'FILE:/@0@/krb5.keytab)'.format(get_option('sysconfdir'))
+    krb_srvtab = 'FILE:@0@/krb5.keytab'.format(get_option('prefix') / get_option('sysconfdir')) # YB: as configure sets it
     cdata.set_quoted('PG_KRB_SRVTAB', krb_srvtab)
   elif gssapiopt.enabled()
     error('''could not find function 'gss_store_cred_into' required for GSSAPI''')
@@ -850,6 +850,12 @@ else
   # Luckily we only need pkg-config support, so the workaround isn't
   # complicated.
   ldap = dependency('ldap', method: 'pkg-config', required: false)
+  ldap_r = ldap
+
+  # YB: thirdparty's OpenLDAP 2.4 has no ldap.pc, so pkg-config finds the
+  # system libldap, which crashes yb-tserver at exit.  Search the library
+  # directories instead, as configure does.
+  ldap = not_found_dep
   ldap_r = ldap
 
   # Before 2.5 openldap didn't have a pkg-config file, and it might not be
@@ -3355,6 +3361,65 @@ endif
 
 
 ###############################################################
+# YB: YugabyteDB build integration
+###############################################################
+
+# The server and several frontend programs include YB headers from the
+# YugabyteDB source tree (src/yb) and its build tree (generated headers), and
+# link YB C++ libraries from the build tree.
+yb_build_root = get_option('yb_build_root')
+if yb_build_root == ''
+  error('yb_build_root must be set to the YugabyteDB build root')
+endif
+if not have_cxx
+  error('a C++ compiler is required to link against the YB C++ libraries')
+endif
+yb_src_root = fs.parent(fs.parent(meson.project_source_root()))
+yb_lib_dir = yb_build_root / 'lib'
+
+# CPPFLAGS rather than CFLAGS: PGXS puts its -I$(includedir_server) ahead of
+# CPPFLAGS but after CFLAGS, so this keeps extensions built against an
+# installed tree on the installed copies of the yb headers.
+cppflags += ['-I' + yb_build_root / 'src', '-I' + yb_src_root / 'src']
+
+# YB compiles with -Wall -Werror plus the flags build_postgres.py passes in
+# c_args, not with PG's warning set: YB code is not clean against
+# -Wstrict-prototypes, -Wdeclaration-after-statement, -Wmissing-prototypes,
+# -Wmissing-variable-declarations or -Werror=vla.  The configure path drops
+# PG's set the same way, when build_postgres.py rewrites CFLAGS in
+# Makefile.global.  yb_build_c_args holds the flags that CFLAGS rewrite adds,
+# which must stay out of the compiler checks.
+cflags_warn = get_option('yb_build_c_args')
+cxxflags_warn = []
+
+# Linker flags for executables only (e.g. -Wl,--no-undefined), like LDFLAGS_EX
+# in the makefiles.  Shared libraries and modules must not get them.
+yb_exe_ldflags_ex = get_option('yb_exe_ldflags_ex')
+
+# Executables that link YB C++ libraries take yb_exe_link_args (e.g. static
+# tcmalloc) after them, like YB_PG_EXE_LD_FLAGS_AFTER_YB_LIBS in the makefiles.
+yb_exe_link_args = get_option('yb_exe_link_args')
+
+yb_exe_link_dep = declare_dependency(link_args: yb_exe_link_args)
+
+# The YB C++ libraries in the YB build tree, one dependency each.  They share
+# yb_lib_dir_dep so that a target gets a single -L.  The rpath to yb_lib_dir
+# comes from c_link_args (LDFLAGS from build_postgres.py).
+yb_lib_dir_dep = declare_dependency(link_args: '-L' + yb_lib_dir)
+yb_lib_deps = {}
+foreach yb_lib : ['yb_util', 'yb_pggate', 'yb_pggate_util', 'yb_pggate_webserver',
+                  'server_process', 'hdr_histogram', 'ysql_bench_metrics_handler']
+  yb_lib_deps += {yb_lib: declare_dependency(
+    dependencies: yb_lib_dir_dep, link_args: '-l' + yb_lib)}
+endforeach
+
+# For frontend programs that link libyb_util, as the makefiles do.
+yb_util_exe_dep = declare_dependency(
+  dependencies: [yb_lib_deps['yb_util'], yb_exe_link_dep])
+
+
+
+###############################################################
 # Build
 ###############################################################
 
@@ -3657,6 +3722,12 @@ frontend_code = declare_dependency(
   link_with: [fe_utils, common_static, pgport_static],
   sources: generated_headers_stamp,
   dependencies: [os_deps, libintl],
+)
+
+# YB: only executables use frontend_code, so it carries LDFLAGS_EX.
+frontend_code = declare_dependency(
+  link_args: yb_exe_ldflags_ex,
+  dependencies: frontend_code,
 )
 
 backend_both_deps += [

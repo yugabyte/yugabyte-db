@@ -12,13 +12,21 @@ endif
 
 test_aio = shared_module('test_aio',
   test_aio_sources,
-  kwargs: pg_test_mod_args,
+  # YB: installed, as YB's build_postgres.py installs it for YB's tests.
+  kwargs: pg_mod_args,
 )
 test_install_libs += test_aio
 
 test_install_data += files(
   'test_aio.control',
   'test_aio--1.0.sql',
+)
+
+# YB
+install_data(
+  'test_aio.control',
+  'test_aio--1.0.sql',
+  install_dir: dir_data_extension,
 )
 
 tests += {

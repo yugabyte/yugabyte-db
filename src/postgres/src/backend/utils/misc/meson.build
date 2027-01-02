@@ -37,3 +37,21 @@ backend_link_with += static_library('guc-file',
 install_data('postgresql.conf.sample',
   install_dir: dir_data,
 )
+
+# YB
+backend_sources += files(
+  'pg_yb_utils.c',
+  'yb_ash.c',
+  'yb_dist_trace.c',
+  'yb_exceptions_for_func_pushdown.c',
+  'yb_file_utils.c',
+  'yb_guc_hooks.c',
+  'yb_index_check.c',
+  'yb_internal_conn.c',
+  'yb_jumblefuncs.c',
+  'yb_pg_conf_validator.c',
+  'yb_qpm.c',
+  'yb_query_diagnostics.c',
+  'yb_tcmalloc_utils.c',
+  'yb_ysql_conn_mgr_helper.c',
+)

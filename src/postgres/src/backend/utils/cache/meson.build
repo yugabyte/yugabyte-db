@@ -17,3 +17,9 @@ backend_sources += files(
   'ts_cache.c',
   'typcache.c',
 )
+
+# YB
+backend_sources += files(
+  'yb_inheritscache.c',
+  'yb_tuplecache.c',
+)

@@ -17,6 +17,7 @@ A wrapper script around PostgreSQL build that allows building debug and release 
 directories.
 """
 
+import json
 import logging
 import multiprocessing
 import os
@@ -356,6 +357,11 @@ class PostgresBuilder(YbBuildToolBase):
         self.compiler_version = self.cmake_cache.get_or_raise('COMPILER_VERSION')
         self.shared_library_suffix = self.cmake_cache.get_or_raise('YB_SHARED_LIBRARY_SUFFIX')
 
+        # Opt-in Meson build of the PostgreSQL tree; see build_postgres_meson().
+        self.use_meson = get_bool_env_var('YB_PG_USE_MESON')
+        self.meson_build_dir = os.path.join(self.build_root, 'postgres_meson_build')
+        self.meson_setup_stamp_path = os.path.join(self.meson_build_dir, 'yb_setup_args.json')
+
     def adjust_cflags_in_makefile(self) -> None:
         makefile_global_path = os.path.join(self.pg_build_root, 'src', 'Makefile.global')
         new_cflags = os.environ['CFLAGS'].strip()
@@ -392,6 +398,42 @@ class PostgresBuilder(YbBuildToolBase):
     def is_gcc(self) -> bool:
         return self.compiler_family == 'gcc'
 
+    def get_additional_c_cxx_flags(self, step: str) -> List[str]:
+        additional_c_cxx_flags = [
+            '-Wimplicit-function-declaration',
+            '-DHAVE__BUILTIN_CONSTANT_P=1',
+            '-Werror=implicit-function-declaration',
+            '-Werror=int-conversion',
+        ]
+
+        if self.is_clang():
+            additional_c_cxx_flags += [
+                '-Wno-shorten-64-to-32',
+                '-Wno-gnu-folding-constant',
+            ]
+
+        if step == 'make':
+            additional_c_cxx_flags += [
+                '-Wall',
+                '-Werror',
+            ]
+
+            if self.build_type in ['asan', 'asan_release']:
+                additional_c_cxx_flags += [
+                    '-fsanitize-recover=signed-integer-overflow',
+                    '-fsanitize-recover=shift-base',
+                    '-fsanitize-recover=shift-exponent'
+                ]
+
+        # Tell gdb to pretend that we're compiling the code in the $YB_SRC_ROOT/src/postgres
+        # directory.
+        additional_c_cxx_flags += [
+            '-fdebug-prefix-map=%s=%s' % (build_path, source_path)
+            for build_path in get_absolute_path_aliases(self.pg_build_root)
+            for source_path in get_absolute_path_aliases(self.postgres_src_dir)
+        ]
+        return additional_c_cxx_flags
+
     def set_env_vars(self, step: str) -> None:
         if step not in BUILD_STEPS:
             raise RuntimeError(
@@ -410,6 +452,8 @@ class PostgresBuilder(YbBuildToolBase):
         self.set_env_var('PKG_CONFIG_PATH', pkg_config_path)
 
         self.set_env_var('YB_PG_BUILD_STEP', step)
+        # Part of the build stamp, so that switching build systems rebuilds.
+        self.set_env_var('YB_PG_USE_MESON', '1' if self.use_meson else None)
         self.set_env_var('YB_THIRDPARTY_DIR', self.thirdparty_dir)
         self.set_env_var('YB_SRC_ROOT', YB_SRC_ROOT)
 
@@ -452,46 +496,14 @@ class PostgresBuilder(YbBuildToolBase):
                 self.cmake_cache.get_or_raise('POSTGRES_FINAL_EXE_LD_FLAGS'),
                 self.cmake_cache.get_or_raise('POSTGRES_FINAL_LD_FLAGS')))
 
-        additional_c_cxx_flags = [
-            '-Wimplicit-function-declaration',
-            '-DHAVE__BUILTIN_CONSTANT_P=1',
-            '-Werror=implicit-function-declaration',
-            '-Werror=int-conversion',
-        ]
-
-        if self.is_clang():
-            additional_c_cxx_flags += [
-                '-Wno-shorten-64-to-32',
-                '-Wno-gnu-folding-constant',
-            ]
-
-        if is_make_step:
-            additional_c_cxx_flags += [
-                '-Wall',
-                '-Werror',
-            ]
-
-            if self.build_type in ['asan', 'asan_release']:
-                additional_c_cxx_flags += [
-                    '-fsanitize-recover=signed-integer-overflow',
-                    '-fsanitize-recover=shift-base',
-                    '-fsanitize-recover=shift-exponent'
-                ]
-
-        # Tell gdb to pretend that we're compiling the code in the $YB_SRC_ROOT/src/postgres
-        # directory.
-        additional_c_cxx_flags += [
-            '-fdebug-prefix-map=%s=%s' % (build_path, source_path)
-            for build_path in get_absolute_path_aliases(self.pg_build_root)
-            for source_path in get_absolute_path_aliases(self.postgres_src_dir)
-        ]
+        additional_c_cxx_flags = self.get_additional_c_cxx_flags(step)
 
         for var_name in COMPILER_AND_LINKER_FLAG_ENV_VAR_NAMES:
             os.environ[var_name] = adjust_compiler_or_linker_flags(
                     os.environ.get(var_name, '') + ' ' + ' '.join(additional_c_cxx_flags),
                     step,
                     flag_var_name=var_name)
-        if step == 'make':
+        if step == 'make' and not self.use_meson:
             self.adjust_cflags_in_makefile()
 
         for env_var_name in ['MAKEFLAGS']:
@@ -578,7 +590,7 @@ class PostgresBuilder(YbBuildToolBase):
 
     def clean_postgres(self) -> None:
         logging.info("Removing the postgres build and installation directories")
-        for dir_to_delete in [self.pg_build_root, self.pg_prefix]:
+        for dir_to_delete in [self.pg_build_root, self.pg_prefix, self.meson_build_dir]:
             logging.info("Deleting the directory '%s'", dir_to_delete)
             # rm -rf is much faster than Python's rmtree.
             run_program(['rm', '-rf', dir_to_delete], capture_output=False)
@@ -830,6 +842,13 @@ class PostgresBuilder(YbBuildToolBase):
             os.path.join(self.pg_build_root, 'src/test/modules/test_rls_hooks'),
             os.path.join(self.pg_build_root, 'src/tools/pg_bsd_indent'),
         ] + external_extension_dirs
+        if self.use_meson:
+            # Meson builds and installs the rest; these build with PGXS against the installed
+            # tree, as they do on the configure path.
+            work_dirs = external_extension_dirs
+            if self.export_compile_commands and not self.skip_pg_compile_commands:
+                pg_compile_commands_paths.append(
+                    os.path.join(self.meson_build_dir, 'compile_commands.json'))
 
         # TODO(#27196): parallelize this for loop.
         for work_dir in work_dirs:
@@ -843,6 +862,10 @@ class PostgresBuilder(YbBuildToolBase):
                 make_cmd_suffix = []
                 if work_dir in external_extension_dirs:
                     make_cmd_suffix = ['PG_CONFIG=' + self.pg_config_path]
+                    if self.use_meson:
+                        # There is no in-tree Makefile.global on the Meson path, so the
+                        # extensions must build against the installed PGXS.
+                        make_cmd_suffix.append('USE_PGXS=1')
 
                 # Actually run Make.
                 if is_verbose_mode():
@@ -1048,6 +1071,263 @@ class PostgresBuilder(YbBuildToolBase):
 
         create_compile_commands_symlink(combined_postprocessed_compile_commands_path)
 
+    # ---------------------------------------------------------------------------------------------
+    # Meson build (YB_PG_USE_MESON=1)
+    # ---------------------------------------------------------------------------------------------
+
+    def get_meson_cmd(self) -> List[str]:
+        meson = os.environ.get('YB_MESON') or shutil.which('meson')
+        if not meson:
+            raise RuntimeError(
+                "YB_PG_USE_MESON=1 needs meson: put it on PATH or point YB_MESON at it")
+        return [meson]
+
+    def get_ninja_cmd(self) -> List[str]:
+        ninja = self.cmake_cache.get('CMAKE_MAKE_PROGRAM')
+        if not ninja or os.path.basename(ninja) != 'ninja':
+            ninja = shutil.which('ninja')
+        if not ninja:
+            raise RuntimeError("YB_PG_USE_MESON=1 needs ninja on PATH")
+        cmd = [ninja, '-C', self.meson_build_dir]
+        make_parallelism = self.get_make_parallelism()
+        if make_parallelism:
+            cmd += ['-j', str(make_parallelism)]
+        return cmd
+
+    def get_meson_compiler_env(self) -> Dict[str, str]:
+        """
+        The compilers are YB's compiler wrappers, as for configure: they add ccache, remote
+        compilation (YB_REMOTE_COMPILATION=1 in the environment ninja runs with) and YB's checks.
+        They find the build root, compiler and thirdparty directory from their working directory,
+        which ninja keeps inside the build root, so a plain "ninja" in the build directory works.
+        Expects set_env_vars() to have run.
+        """
+        return {'CC': os.environ['CC'], 'CXX': os.environ['CXX']}
+
+    def get_meson_build_only_c_args(self) -> List[str]:
+        """
+        C flags the make step adds on top of the configure step's (-Wall, the -Werror=... flags
+        that configure turns into warnings, the ASAN -fsanitize-recover flags).  Meson must not
+        use them in its compiler checks, so meson.build adds them to the build targets only.
+        -Werror itself comes from -Dwerror=true.
+        """
+        cmake_cflags = self.cmake_cache.get_or_raise('POSTGRES_FINAL_C_FLAGS')
+
+        def cflags_for_step(step: str) -> List[str]:
+            return adjust_compiler_or_linker_flags(
+                cmake_cflags + ' ' + ' '.join(self.get_additional_c_cxx_flags(step)),
+                step,
+                flag_var_name='CFLAGS').split()
+
+        configure_cflags = set(cflags_for_step('configure'))
+        return [f for f in cflags_for_step('make')
+                if f not in configure_cflags and f != '-Werror' and
+                not f.startswith('-fdebug-prefix-map=')]
+
+    def get_meson_setup_args(self) -> List[str]:
+        """
+        Meson options equivalent to configure_postgres() plus the flags build_postgres.py puts in
+        Makefile.global.  Expects set_env_vars('configure') to have run, so the flags have no
+        -Werror (Meson must not apply it to its compiler checks); -Dwerror=true applies it to the
+        build.
+        """
+        def split_flags(env_var_name: str) -> List[str]:
+            flags = shlex.split(os.environ.get(env_var_name, ''))
+            # Meson compiles from the source tree, not from postgres_build, so the remap the
+            # configure path needs does not apply.
+            return [f for f in flags if not f.startswith('-fdebug-prefix-map=')]
+
+        # meson.build adds the YB source and build roots itself, as CPPFLAGS.
+        cppflags = [f for f in split_flags('CPPFLAGS') if not f.startswith('-I')]
+        nls = (not re.search(r'ubuntu2[23]\.04', local_sys_conf().short_os_name_and_version()) or
+               shutil.which('msgfmt'))
+        no_readline = self.build_type in ['asan', 'asan_release', 'tsan', 'tsan_slow',
+                                          'tsan_release']
+        cassert = self.build_type not in ['asan_release', 'tsan_release', 'release', 'prof_gen']
+        # Pass tool locations and pkg-config paths as options, not through the environment,
+        # so that Meson re-running itself from a plain "ninja" finds the same ones.
+        thirdparty_bin_dir = os.path.join(self.thirdparty_dir, 'installed', 'common', 'bin')
+        options: Dict[str, Any] = {
+            'prefix': self.pg_prefix,
+            'pkg_config_path': os.environ['PKG_CONFIG_PATH'].split(':'),
+            'BISON': [os.path.join(thirdparty_bin_dir, 'bison')],
+            'FLEX': [os.path.join(thirdparty_bin_dir, 'flex')],
+            'libdir': 'lib',
+            'buildtype': 'plain',
+            'debug': True,
+            'werror': True,
+            # Like make, link shared libraries without -Wl,--no-undefined: sanitizer builds leave
+            # the runtime's symbols undefined in them.  Executables get it from yb_exe_ldflags_ex.
+            'b_lundef': False,
+            'extra_version': '-YB-' + self.get_yb_version(),
+            'cassert': cassert,
+            'auto_features': 'disabled',
+            'nls': 'enabled' if nls else 'disabled',
+            'icu': 'enabled',
+            'ldap': 'enabled',
+            'ssl': 'openssl',
+            'gssapi': 'enabled',
+            'libxml': 'enabled',
+            'uuid': 'e2fs',
+            'readline': 'disabled' if no_readline else 'enabled',
+            'libedit_preferred': True,
+            'lz4': 'enabled',
+            'zlib': 'enabled',
+            'extra_include_dirs': self.include_dirs.split(),
+            'extra_lib_dirs': self.lib_dirs.split(),
+            'c_args': split_flags('CFLAGS') + cppflags,
+            'cpp_args': split_flags('CXXFLAGS') + cppflags,
+            'c_link_args': split_flags('LDFLAGS'),
+            'cpp_link_args': split_flags('LDFLAGS'),
+            'yb_build_root': self.build_root,
+            'yb_exe_link_args': split_flags('YB_PG_EXE_LD_FLAGS_AFTER_YB_LIBS'),
+            # The linker flags from LDFLAGS_EX, e.g. -Wl,--no-undefined, which make applies to
+            # executables only.
+            'yb_exe_ldflags_ex': [f for f in split_flags('LDFLAGS_EX')
+                                  if f.startswith(('-Wl,', '-l', '-L'))],
+            'yb_build_c_args': self.get_meson_build_only_c_args(),
+            'yb_build_tests': os.environ.get('YB_DO_NOT_BUILD_TESTS') != '1',
+            'yb_pg_compiler_config_sanitizer': split_flags('YB_PG_COMPILER_CONFIG_SANITIZER'),
+        }
+        args = []
+        for name, value in options.items():
+            if isinstance(value, bool):
+                value = 'true' if value else 'false'
+            elif isinstance(value, list):
+                value = repr(value)
+            args.append(f'-D{name}={value}')
+        return args
+
+    def meson_setup(self) -> None:
+        setup_args = self.get_meson_setup_args()
+        compiler_env = self.get_meson_compiler_env()
+        stamp = json.dumps({'args': setup_args, 'env': compiler_env}, indent=2)
+        configured = os.path.exists(
+            os.path.join(self.meson_build_dir, 'meson-private', 'coredata.dat'))
+        if configured and os.path.exists(self.meson_setup_stamp_path):
+            with open(self.meson_setup_stamp_path) as stamp_file:
+                if stamp_file.read() == stamp:
+                    logging.info("Meson build directory %s is up to date", self.meson_build_dir)
+                    return
+        cmd = self.get_meson_cmd() + ['setup']
+        if configured:
+            cmd.append('--reconfigure')
+        cmd += [self.meson_build_dir, self.postgres_src_dir] + setup_args
+        with EnvVarContext(**compiler_env), WorkDirContext(self.build_root):
+            run_program(cmd, capture_output=False)
+        with open(self.meson_setup_stamp_path, 'w') as stamp_file:
+            stamp_file.write(stamp)
+
+    def sync_meson_generated_headers(self) -> None:
+        """
+        The C++ code includes postgres headers from postgres_build/src/include, so copy the headers
+        Meson generates (pg_config.h, catalog/*_d.h, ...) there, as configure and make would
+        generate them in place.  rsync leaves unchanged files alone, so the C++ code is not
+        rebuilt needlessly.
+        """
+        run_program([
+            'rsync', '-a', '--checksum',
+            '--include', '*/', '--include', '*.h', '--exclude', '*', '--prune-empty-dirs',
+            os.path.join(self.meson_build_dir, 'src', 'include') + '/',
+            os.path.join(self.pg_build_root, 'src', 'include')],
+            capture_output=False)
+
+    def link_meson_outputs_into_pg_build_root(self) -> None:
+        """
+        Tests run pg_regress and pg_isolation_regress from postgres_build (see
+        PgRegressBuilder.java), Odyssey links libpgcommon.a and libpgport.a from there, and the LTO
+        link (lto.py) reads the server libraries and libyb_pgbackend's link command there.
+
+        The test programs are copied, not symlinked: yb_dist_tests.py archives
+        postgres_build/src/test/{regress,isolation} for Spark workers without dereferencing links,
+        and does not archive postgres_meson_build.  The executables come from their installed
+        copies under lib/pgxs, which have the same rpath (the install libdir first) as the make
+        build's.  The build-tree copies find libpq through $ORIGIN in postgres_meson_build.
+        regress.so is not installed and its rpath does not depend on its location.
+        """
+        pgxs_dir = os.path.join(self.pg_prefix, 'lib', 'pgxs')
+        copied_paths = {
+            'src/test/regress/pg_regress': pgxs_dir,
+            'src/test/regress/regress' + self.shared_library_suffix: self.meson_build_dir,
+            'src/test/isolation/pg_isolation_regress': pgxs_dir,
+            'src/test/isolation/isolationtester': pgxs_dir,
+        }
+        for rel_path in list(copied_paths) + [
+                'src/common/libpgcommon.a',
+                'src/common/libpgcommon_srv.a',
+                'src/port/libpgport.a',
+                'src/port/libpgport_srv.a']:
+            target = os.path.join(copied_paths.get(rel_path, self.meson_build_dir), rel_path)
+            link_path = os.path.join(self.pg_build_root, rel_path)
+            if not os.path.exists(target):
+                raise IOError(f"Expected Meson build output not found: {target}")
+            mkdir_p(os.path.dirname(link_path))
+            if os.path.lexists(link_path):
+                os.remove(link_path)
+            if rel_path in copied_paths:
+                shutil.copy2(target, link_path)
+            else:
+                os.symlink(target, link_path)
+
+        self.write_meson_yb_pgbackend_link_cmd()
+
+    def write_meson_yb_pgbackend_link_cmd(self) -> None:
+        """
+        The compiler wrapper records the libyb_pgbackend link command next to the library, with
+        paths relative to the Meson build directory.  lto.py looks for it in
+        postgres_build/src/backend and resolves relative object paths there, so write a copy with
+        absolute object paths.
+        """
+        backend_dir = os.path.join(self.pg_build_root, 'src', 'backend')
+        mkdir_p(backend_dir)
+        prefix = 'link_cmd_libyb_pgbackend' + self.shared_library_suffix
+        for file_name in os.listdir(backend_dir):
+            if file_name.startswith(prefix):
+                os.remove(os.path.join(backend_dir, file_name))
+        meson_backend_dir = os.path.join(self.meson_build_dir, 'src', 'backend')
+        for file_name in os.listdir(meson_backend_dir):
+            if not file_name.startswith(prefix):
+                continue
+            with open(os.path.join(meson_backend_dir, file_name)) as link_cmd_file:
+                args = link_cmd_file.read().split()
+            args = [os.path.join(self.meson_build_dir, arg) if arg.endswith('.o') else arg
+                    for arg in args]
+            with open(os.path.join(backend_dir, file_name), 'w') as link_cmd_file:
+                link_cmd_file.write(' '.join(args) + '\n')
+
+    def build_postgres_meson(self) -> None:
+        if self.should_configure:
+            configure_start_time_sec = time.time()
+            self.meson_setup()
+            logging.info("The Meson setup step of building PostgreSQL took %.1f sec",
+                         time.time() - configure_start_time_sec)
+        if self.should_genbki:
+            genbki_start_time_sec = time.time()
+            run_program(
+                self.get_ninja_cmd() + ['src/include/generated-backend-headers-stamp.h'],
+                capture_output=False)
+            self.sync_meson_generated_headers()
+            logging.info("The genbki step of building PostgreSQL took %.1f sec",
+                         time.time() - genbki_start_time_sec)
+        if self.should_make:
+            make_start_time_sec = time.time()
+            self.set_env_vars('make')
+            run_program(self.get_ninja_cmd(), capture_output=False)
+            with TimestampSaver(self.pg_prefix, file_suffix='.h'):
+                run_program(
+                    self.get_meson_cmd() + [
+                        'install', '-C', self.meson_build_dir, '--no-rebuild', '--quiet',
+                        '--only-changed'],
+                    capture_output=False)
+            self.sync_meson_generated_headers()
+            self.link_meson_outputs_into_pg_build_root()
+            logging.info("Meson build and install of PostgreSQL took %.1f sec",
+                         time.time() - make_start_time_sec)
+            with WorkDirContext(self.pg_build_root):
+                self.make_postgres()
+            logging.info("The make step of building PostgreSQL took %.1f sec",
+                         time.time() - make_start_time_sec)
+
     @overrides
     def run_impl(self) -> None:
         self.build_postgres()
@@ -1112,24 +1392,27 @@ class PostgresBuilder(YbBuildToolBase):
                     self.pg_build_root, self.steps_description())
                 return
 
-        with WorkDirContext(self.pg_build_root):
-            if self.should_configure:
-                configure_start_time_sec = time.time()
-                self.configure_postgres()
-                logging.info("The configure step of building PostgreSQL took %.1f sec",
-                             time.time() - configure_start_time_sec)
-            if self.should_genbki:
-                make_start_time_sec = time.time()
-                self.run_make_with_retries(
-                    self.pg_build_root,
-                    shlex_join(['make', '-C', 'src/include/catalog', 'generated-headers']))
-                logging.info("The genbki step of building PostgreSQL took %.1f sec",
-                             time.time() - make_start_time_sec)
-            if self.should_make:
-                make_start_time_sec = time.time()
-                self.make_postgres()
-                logging.info("The make step of building PostgreSQL took %.1f sec",
-                             time.time() - make_start_time_sec)
+        if self.use_meson:
+            self.build_postgres_meson()
+        else:
+            with WorkDirContext(self.pg_build_root):
+                if self.should_configure:
+                    configure_start_time_sec = time.time()
+                    self.configure_postgres()
+                    logging.info("The configure step of building PostgreSQL took %.1f sec",
+                                 time.time() - configure_start_time_sec)
+                if self.should_genbki:
+                    make_start_time_sec = time.time()
+                    self.run_make_with_retries(
+                        self.pg_build_root,
+                        shlex_join(['make', '-C', 'src/include/catalog', 'generated-headers']))
+                    logging.info("The genbki step of building PostgreSQL took %.1f sec",
+                                 time.time() - make_start_time_sec)
+                if self.should_make:
+                    make_start_time_sec = time.time()
+                    self.make_postgres()
+                    logging.info("The make step of building PostgreSQL took %.1f sec",
+                                 time.time() - make_start_time_sec)
 
         if self.should_make:
             if os.path.exists(self.pg_config_path):

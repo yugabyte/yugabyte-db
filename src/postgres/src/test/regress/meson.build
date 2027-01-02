@@ -39,7 +39,8 @@ bin_targets += pg_regress
 
 regress_module = shared_module('regress',
   ['regress.c'],
-  kwargs: pg_test_mod_args,
+  # YB: built by default, for YB's pg_regress tests (--dlpath)
+  kwargs: pg_test_mod_args + {'build_by_default': true},
 )
 test_install_libs += regress_module
 

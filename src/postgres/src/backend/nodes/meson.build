@@ -30,3 +30,9 @@ nodefuncs = static_library('nodefuncs',
   kwargs: internal_lib_args,
 )
 backend_link_with += nodefuncs
+
+# YB
+backend_sources += files(
+  'ybbitmatrix.c',
+  'ybtidbitmap.c',
+)

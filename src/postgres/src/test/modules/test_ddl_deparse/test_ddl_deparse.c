@@ -309,6 +309,10 @@ get_altertable_subcmdinfo(PG_FUNCTION_ARGS)
 			case AT_ReAddStatistics:
 				strtype = "(re) ADD STATS";
 				break;
+
+			case AT_YbAlterIndexAttributeType:
+				strtype = "(yb) ALTER INDEX ATTRIBUTE TYPE";
+				break;
 		}
 
 		if (subcmd->recurse)

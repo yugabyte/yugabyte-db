@@ -21,7 +21,7 @@
 set -euo pipefail
 
 PGINDENT=src/tools/pgindent/pgindent
-PG_BSD_INDENT=../../build/latest/postgres_build/src/tools/pg_bsd_indent/pg_bsd_indent
+PG_BSD_INDENT=../../build/latest/postgres/bin/pg_bsd_indent
 
 if ! [ -f "$PGINDENT" ]; then
   if [ $# -gt 0 ]; then

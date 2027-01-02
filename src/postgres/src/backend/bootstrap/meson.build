@@ -28,3 +28,8 @@ boot_parser = static_library('boot_parser',
   kwargs: internal_lib_args,
 )
 backend_link_with += boot_parser
+
+# YB
+backend_sources += files(
+  'yb_bootstrap.c',
+)

@@ -14,3 +14,8 @@ subdir('spgist')
 subdir('table')
 subdir('tablesample')
 subdir('transam')
+
+# YB
+subdir('yb_lsm')
+subdir('yb_scan')
+subdir('ybgin')

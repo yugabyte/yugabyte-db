@@ -34,11 +34,24 @@ subdir('tcop')
 subdir('tsearch')
 subdir('utils')
 
+# YB
+subdir('ybgate')
+subdir('yb_online_schema_change')
+
 subdir('po', if_found: libintl)
 
 
 backend_link_args = []
 backend_link_depends = []
+
+# YB: src/backend/common.mk adds this for the backend.
+backend_build_deps += declare_dependency(
+  compile_args: cc.get_supported_arguments('-Wno-tautological-type-limit-compare'))
+
+# YB: the backend calls into the YB C++ libraries.
+yb_backend_deps = [
+  yb_lib_deps['yb_util'], yb_lib_deps['yb_pggate'], yb_lib_deps['yb_pggate_util'],
+]
 
 
 # On Windows also make the backend depend on dbghelp, for backtrace support
@@ -150,6 +163,9 @@ if host_system == 'windows'
     '--FILEDESC', 'PostgreSQL Server',])
 endif
 
+# YB
+backend_link_args += yb_exe_link_args + yb_exe_ldflags_ex
+
 postgres = executable('postgres',
   backend_input,
   sources: post_export_backend_sources,
@@ -159,11 +175,59 @@ postgres = executable('postgres',
   link_depends: backend_link_depends,
   export_dynamic: true,
   implib: 'postgres',
-  dependencies: backend_build_deps,
+  dependencies: backend_build_deps + yb_backend_deps,  # YB
   kwargs: default_bin_args,
 )
 
 backend_targets += postgres
+
+# YB: libyb_pgbackend, the backend objects as a shared library for DocDB, which
+# calls the ybgate API.  It exports only the symbols in exports-common.txt (and
+# exports-test.txt for test builds).  Those files list bare symbol names, which
+# gen_export.pl does not take.  No backslashes in the perl code: meson turns
+# them into slashes in command arguments.
+yb_pgbackend_exports = custom_target('yb_pgbackend.exports',
+  input: get_option('yb_build_tests') ?
+    files('exports-common.txt', 'exports-test.txt') :
+    files('exports-common.txt'),
+  output: 'yb_pgbackend_exports.list',
+  command: [perl, '-ne',
+    host_system == 'darwin' ?
+      'print "_$1", chr(10) if /^([^#[:space:]][^[:space:]]*)/' :
+      'BEGIN { print "{ global:", chr(10) } print "$1;", chr(10) if /^([^#[:space:]][^[:space:]]*)/; END { print " local: *;", chr(10), "};", chr(10) }',
+    '@INPUT@'],
+  capture: true,
+)
+
+yb_pgbackend = shared_library('yb_pgbackend',
+  objects: backend_objs,
+  link_with: backend_link_with,
+  link_args: export_fmt.format(yb_pgbackend_exports.full_path()),
+  link_depends: yb_pgbackend_exports,
+  version: '1.' + pg_version_major.to_string(),
+  soversion: '1',
+  darwin_versions: ['1', '1.' + pg_version_major.to_string()],
+  dependencies: backend_build_deps + [shlib_code] + yb_backend_deps,
+  kwargs: default_lib_args + {'name_prefix': 'lib'},
+)
+backend_targets += yb_pgbackend
+
+# The make build also installs a static library and a .pc file.  Nothing in
+# the repo uses either.
+yb_pgbackend_st = static_library('yb_pgbackend',
+  objects: backend_objs,
+  link_whole: backend_link_with,
+  kwargs: default_lib_args + {'name_prefix': 'lib'},
+)
+backend_targets += yb_pgbackend_st
+
+pkgconfig.generate(
+  name: 'libyb_pgbackend',
+  description: 'PostgreSQL libyb_pgbackend library',
+  url: pg_url,
+  libraries: yb_pgbackend,
+  libraries_private: backend_both_deps + yb_backend_deps,
+)
 
 pg_mod_c_args = cflags_mod
 pg_mod_cxx_args = cxxflags_mod
@@ -209,6 +273,13 @@ pg_mod_args = default_mod_args + {
 # for testing
 pg_test_mod_args = pg_mod_args + {
   'install': false
+}
+
+# YB: test-only modules are built for meson's own test suites only, as YB
+# builds none of them with make (a few do not build with YB's -Werror flags).
+# The ones YB's tests load are installed explicitly.
+pg_test_mod_args += {
+  'build_by_default': false,
 }
 
 

@@ -26,9 +26,10 @@ install_data(
   'pg_trgm--1.2--1.3.sql',
   'pg_trgm--1.3--1.4.sql',
   'pg_trgm--1.3.sql',
-  'pg_trgm--1.4--1.5.sql',
-  'pg_trgm--1.5--1.6.sql',
   'pg_trgm.control',
+  # YB: Makefile installs YB upgrade scripts in place of some upstream ones.
+  'pg_trgm--1.4-yb-1.0--1.6-yb-1.0.sql',
+  'pg_trgm--1.4--1.4-yb-1.0.sql',
   kwargs: contrib_data_args,
 )
 

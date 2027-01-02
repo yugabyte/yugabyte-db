@@ -45,3 +45,20 @@ install_data(
   'system_views.sql',
   install_dir: dir_data,
 )
+
+# YB
+backend_sources += files(
+  'yb_password_history.c',
+)
+
+# YB
+subdir('yb_catalog')
+subdir('yb_logical_client')
+
+# YB
+install_data(
+  'yb_global_views.sql',
+  'yb_system_functions.sql',
+  'yb_system_views.sql',
+  install_dir: dir_data,
+)

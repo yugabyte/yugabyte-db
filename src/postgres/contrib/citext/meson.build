@@ -25,8 +25,11 @@ install_data(
   'citext--1.4.sql',
   'citext--1.4--1.5.sql',
   'citext--1.5--1.6.sql',
-  'citext--1.6--1.7.sql',
   'citext--1.7--1.8.sql',
+  # YB: Makefile installs YB upgrade scripts in place of some upstream ones.
+  'citext--1.8--1.8-yb-1.0.sql',
+  'citext--1.6-yb-1.0--1.8-yb-1.0.sql',
+  'citext--1.6--1.6-yb-1.0.sql',
   kwargs: contrib_data_args,
 )
 

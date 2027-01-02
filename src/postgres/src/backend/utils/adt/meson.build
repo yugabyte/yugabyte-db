@@ -151,3 +151,8 @@ backend_link_with += static_library('jsonpath',
 )
 
 #generated_backend_sources += jsonpath_gram.to_list()
+
+# YB
+backend_sources += files(
+  'yb_lockfuncs.c',
+)

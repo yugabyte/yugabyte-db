@@ -23,6 +23,7 @@ use lib $FindBin::RealBin;
 use Catalog;
 
 my $output_path = '';
+my $bki_only = 0;
 my $major_version;
 my $include_path;
 
@@ -30,6 +31,7 @@ my $num_errors = 0;
 
 GetOptions(
 	'output:s'       => \$output_path,
+	'bki-only'       => \$bki_only,
 	'set-version:s'  => \$major_version,
 	'include-path:s' => \$include_path) || usage();
 
@@ -715,10 +717,19 @@ close $bki;
 close $fk_info;
 close $constraints;
 
-# Finally, rename the completed files into place.
+# Finally, rename the completed files into place.  With --bki-only, drop the
+# other two: genbki.pl writes the same files into the same directory, and the
+# meson build must not declare an output twice.
 Catalog::RenameTempFile($bkifile,          $tmpext);
-Catalog::RenameTempFile($fk_info_file,     $tmpext);
-Catalog::RenameTempFile($constraints_file, $tmpext);
+if ($bki_only)
+{
+	unlink($fk_info_file . $tmpext, $constraints_file . $tmpext);
+}
+else
+{
+	Catalog::RenameTempFile($fk_info_file,     $tmpext);
+	Catalog::RenameTempFile($constraints_file, $tmpext);
+}
 
 exit ($num_errors != 0 ? 1 : 0);
 
@@ -985,6 +996,7 @@ Usage: perl -I [directory of Catalog.pm] yb_genbki.pl [--output/-o <path>] [--in
 
 Options:
     --output         Output directory (default '.')
+    --bki-only       Write only yb_postgres.bki
     --set-version    PostgreSQL version number for initdb cross-check
     --include-path   Include path in source tree
 

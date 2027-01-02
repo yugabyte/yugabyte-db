@@ -11,3 +11,8 @@ backend_sources += files(
   'pathkeys.c',
   'tidpath.c',
 )
+
+# YB
+backend_sources += files(
+  'yb_uniqkeys.c',
+)

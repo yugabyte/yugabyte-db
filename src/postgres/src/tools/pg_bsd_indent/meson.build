@@ -22,7 +22,8 @@ pg_bsd_indent = executable('pg_bsd_indent',
   dependencies: [frontend_code],
   include_directories: include_directories('.'),
   kwargs: default_bin_args + {
-    'install': false,
+    # YB: installed into bin, as YB's build_postgres.py does with make.
+    'install': true,
 # possibly at some point do this:
 #   'install_dir': dir_pgxs / 'src/tools/pg_bsd_indent',
   },
