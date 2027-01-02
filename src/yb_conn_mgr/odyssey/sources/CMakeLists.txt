@@ -30,7 +30,6 @@ set(od_src
     backend.c
     instance.c
     main.c
-    odyssey_main.cc
     misc.c
     tdigest.c
     module.c
@@ -71,6 +70,13 @@ endif()
 
 if (PROM_FOUND)
         list(APPEND od_src prom_metrics.c)
+endif()
+
+# YB: the host product's implementation of yb_host_platform.h replaces the default
+if("${YB_OD_PLATFORM_SOURCES}" STREQUAL "")
+        list(APPEND od_src yb_host_platform.c)
+else()
+        list(APPEND od_src ${YB_OD_PLATFORM_SOURCES})
 endif()
 
 include_directories("${PROJECT_SOURCE_DIR}/")

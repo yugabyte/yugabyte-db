@@ -83,8 +83,8 @@ find_package(Threads REQUIRED)
 add_custom_target(build_libs)
 set(od_libraries "rt")
 
-# YB: Add YugabyteDB utility libraries for tcmalloc profiling and other utilities
-list(APPEND od_libraries "yb_util")
+# YB: what the host product's YB_OD_PLATFORM_SOURCES need, see sources/yb_host_platform.h
+list(APPEND od_libraries ${YB_OD_PLATFORM_LIBRARIES})
 
 # debian build
 option(BUILD_DEBIAN "Enable Debian Build" OFF)
