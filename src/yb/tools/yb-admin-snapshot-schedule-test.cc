@@ -207,6 +207,30 @@ class YbAdminSnapshotScheduleTest : public AdminTestBase {
     }, kInterval * 5, "Wait new schedule snapshot");
   }
 
+  // A tablet's history cutoff stops at the latest snapshot of the schedule that the tablet has
+  // created. The schedule lists a snapshot while it is still being created, so wait for it to
+  // complete, which moves the cutoff of every tablet to the time of that snapshot.
+  Status WaitLastSnapshotComplete(const std::string& schedule_id) {
+    auto schedule = VERIFY_RESULT(GetSnapshotSchedule(schedule_id));
+    auto snapshots = VERIFY_RESULT(GetMemberAsArray(schedule, "snapshots"));
+    std::string snapshot_id{VERIFY_RESULT(GetMemberAsStr(snapshots[snapshots.Size() - 1], "id"))};
+    return WaitFor([this, &snapshot_id]() -> Result<bool> {
+      auto snapshots_json = VERIFY_RESULT(ListSnapshots());
+      for (const auto& snapshot : snapshots_json.GetArray()) {
+        if (VERIFY_RESULT(GetMemberAsStr(snapshot, "id")) == snapshot_id) {
+          return VERIFY_RESULT(GetMemberAsStr(snapshot, "state")) == "COMPLETE";
+        }
+      }
+      return false;
+    }, 60s * kTimeMultiplier, "Wait for the last snapshot to complete");
+  }
+
+  // Moves the history cutoff past everything written before this call.
+  Status WaitNewCompleteSnapshot(const std::string& schedule_id) {
+    RETURN_NOT_OK(WaitNewSnapshot(schedule_id));
+    return WaitLastSnapshotComplete(schedule_id);
+  }
+
   Result<std::string> StartRestoreSnapshotSchedule(
       const std::string& schedule_id, Timestamp restore_at) {
     auto out = VERIFY_RESULT(CallJsonAdmin(
@@ -1265,6 +1289,75 @@ TEST_F(YbAdminSnapshotScheduleTest, CleanupDeletedTablets) {
     }
     return true;
   }, deadline, "Deleted table cleanup"));
+}
+
+// Masters whose followers can be made to answer the leader later than the leader lease lasts. The
+// leader then commits and applies operations while it has no valid lease, and stays the leader.
+class YbAdminSnapshotScheduleTestWithYsqlSlowMasterFollowers
+    : public YbAdminSnapshotScheduleTestWithYsql {
+ public:
+  static constexpr int kLeaseMs = 5000 * kTimeMultiplier;
+  static constexpr int kFollowerDelayMs = 8000 * kTimeMultiplier;
+
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    YbAdminSnapshotScheduleTestWithYsql::UpdateMiniClusterOptions(opts);
+    for (auto flag : {"leader_lease_duration_ms", "ht_lease_duration_ms"}) {
+      opts->extra_master_flags.emplace_back(Format("--$0=$1", flag, kLeaseMs));
+    }
+    // A delayed answer must not look like a failed RPC to the leader, or like a failed leader to
+    // the followers.
+    opts->extra_master_flags.emplace_back(
+        Format("--consensus_rpc_timeout_ms=$0", 4 * kFollowerDelayMs));
+    opts->extra_master_flags.emplace_back(
+        Format("--leader_failure_max_missed_heartbeat_periods=$0", 4 * kFollowerDelayMs / 500));
+    // The leader reloads the sys catalog once it has a lease again, and gives up after this long.
+    opts->extra_master_flags.emplace_back(
+        Format("--master_failover_catchup_timeout_ms=$0", 8 * kFollowerDelayMs));
+    // The leader cannot refresh the YSQL leases of the tservers while it has no lease.
+    opts->extra_master_flags.emplace_back(
+        Format("--master_ysql_operation_lease_ttl_ms=$0", 8 * kFollowerDelayMs));
+  }
+
+  Status SetFollowerMastersDelay(size_t leader_idx, int delay_ms) {
+    for (size_t i = 0; i != cluster_->num_masters(); ++i) {
+      if (i != leader_idx) {
+        RETURN_NOT_OK(cluster_->SetFlag(
+            cluster_->master(i), "TEST_delay_update_consensus_requests_ms",
+            std::to_string(delay_ms)));
+      }
+    }
+    return Status::OK();
+  }
+};
+
+// The master leader can commit the sys catalog restore of a PITR while it has no valid leader
+// lease, for example when the other masters were unreachable for a while. It is still the leader,
+// so it has to finish the restore: nobody else will until the next master leader change.
+TEST_F_EX(YbAdminSnapshotScheduleTest, PgsqlRestoreCommittedWithoutLeaderLease,
+          YbAdminSnapshotScheduleTestWithYsqlSlowMasterFollowers) {
+  auto schedule_id = ASSERT_RESULT(PreparePg());
+  auto conn = ASSERT_RESULT(PgConnect(client::kTableName.namespace_name()));
+  ASSERT_OK(conn.Execute("CREATE TABLE test_table (key INT PRIMARY KEY, value TEXT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO test_table VALUES (1, 'before')"));
+  auto time = ASSERT_RESULT(GetCurrentTime());
+  ASSERT_OK(conn.Execute("INSERT INTO test_table VALUES (2, 'after')"));
+  // The restore needs a snapshot that is newer than the restore time. Have one ready, because the
+  // leader cannot create it once it has no lease.
+  ASSERT_OK(WaitNewCompleteSnapshot(schedule_id));
+
+  auto leader_idx = ASSERT_RESULT(cluster_->GetLeaderMasterIndex());
+  ASSERT_OK(SetFollowerMastersDelay(leader_idx, kFollowerDelayMs));
+  // The leader accepts the request while its lease is still valid. The followers acknowledge the
+  // restore operation after that lease has expired, so the leader applies it without a lease.
+  auto restoration_id = ASSERT_RESULT(StartRestoreSnapshotSchedule(schedule_id, time));
+  ASSERT_OK(SetFollowerMastersDelay(leader_idx, 0));
+
+  ASSERT_OK(WaitRestorationDone(restoration_id, 60s * kTimeMultiplier));
+  ASSERT_EQ(leader_idx, ASSERT_RESULT(cluster_->GetLeaderMasterIndex()));
+
+  conn = ASSERT_RESULT(PgConnect(client::kTableName.namespace_name()));
+  ASSERT_OK(WaitForSelectQueryToMatchExpectation(
+      "SELECT string_agg(value, ',' ORDER BY key) FROM test_table", "before", &conn));
 }
 
 TEST_F(YbAdminSnapshotScheduleTest, ListRestorationsAfterFailover) {

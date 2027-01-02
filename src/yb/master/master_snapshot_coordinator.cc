@@ -24,6 +24,8 @@
 #include "yb/common/constants.h"
 #include "yb/common/snapshot.h"
 
+#include "yb/consensus/raft_consensus.h"
+
 #include "yb/docdb/consensus_frontier.h"
 #include "yb/dockv/doc_key.h"
 #include "yb/docdb/rocksdb_writer.h"
@@ -53,6 +55,7 @@
 #include "yb/tablet/operations/snapshot_operation.h"
 #include "yb/tablet/operations/write_operation.h"
 #include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/tablet_snapshots.h"
 #include "yb/tablet/write_query.h"
 
@@ -665,19 +668,27 @@ class MasterSnapshotCoordinator::Impl {
       }
       std::swap(restoration->schedules[0], restoration->schedules[this_idx]);
     }
+    // leader_term is unknown on a leader that has no valid leader lease when it applies the
+    // operation, for example because the other masters acknowledged the operation later than the
+    // lease lasts. That leader still has to finish the restore: reload the sys catalog and restore
+    // the tablets. If it applied the operation as a follower instead, it would go on serving its
+    // pre-restore state, and the restoration would wait for the next leader to pick it up.
+    const bool leader_mode = leader_term >= 0 || IsSysCatalogLeaderOfTerm(operation.op_id().term);
+    LOG_IF(INFO, leader_mode && leader_term < 0)
+        << "Restoring sys catalog as the leader of term " << operation.op_id().term
+        << " without a leader lease, restoration: " << restoration->restoration_id;
     // Inject artificial delay on followers for tests.
-    if (leader_term < 0 && FLAGS_TEST_delay_sys_catalog_restore_on_followers_secs > 0) {
+    if (!leader_mode && FLAGS_TEST_delay_sys_catalog_restore_on_followers_secs > 0) {
       SleepFor(MonoDelta::FromSeconds(FLAGS_TEST_delay_sys_catalog_restore_on_followers_secs));
     }
     // Disable concurrent RPCs to the master leader for the duration of sys catalog restore.
-    if (leader_term >= 0) {
+    if (leader_mode) {
       context_.PrepareRestore(restoration->restoration_id);
     }
     auto tablet = VERIFY_RESULT(operation.tablet_safe());
     LOG_SLOW_EXECUTION(INFO, 1000, "Restore sys catalog took") {
       RETURN_NOT_OK_PREPEND(
-          context_.RestoreSysCatalog(
-              restoration.get(), tablet.get(), leader_term >= 0, complete_status),
+          context_.RestoreSysCatalog(restoration.get(), tablet.get(), leader_mode, complete_status),
           "Restore sys catalog failed");
     }
     // Fence transactions started at or before this restore so their remaining writes cannot
@@ -689,6 +700,23 @@ class MasterSnapshotCoordinator::Impl {
       RETURN_NOT_OK(tablet->metadata()->Flush());
     }
     return Status::OK();
+  }
+
+  // Whether this node is the sys catalog leader of the given term, with or without a valid leader
+  // lease. Only the leader of a term appends the operations of that term, so on apply this tells
+  // whether this node is the leader that appended the operation. Does not take the consensus
+  // lock, which is held while an operation is applied.
+  bool IsSysCatalogLeaderOfTerm(int64_t term) {
+    auto peer = cm_->tablet_peer();
+    if (!peer) {
+      return false;
+    }
+    auto consensus = peer->GetRaftConsensus();
+    if (!consensus.ok()) {
+      return false;
+    }
+    auto [role, current_term] = (**consensus).GetRoleAndTerm();
+    return role == PeerRole::LEADER && current_term == term;
   }
 
   Status ListRestorations(
