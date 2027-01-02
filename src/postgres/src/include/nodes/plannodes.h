@@ -184,6 +184,13 @@ typedef struct PlannedStmt
 	int			yb_num_referenced_relations;
 
 	uint64		ybPlanId;		/* plan id */
+
+	/*
+	 * Set by QPM when ybGenerateHintString returns NULL for this plan, so
+	 * later executions skip QPM.  Whether a plan can be hinted depends only
+	 * on its shape.
+	 */
+	bool		ybCannotHint;
 } PlannedStmt;
 
 /* macro for fetching the Plan associated with a SubPlan node */
