@@ -16,7 +16,10 @@
 // and Google tcmalloc implementations, as well as the case when tcmalloc is not used.
 
 #include <cstdint>
+#include <functional>
 #include <optional>
+
+#include "yb/util/status_fwd.h"
 
 namespace yb {
 
@@ -54,6 +57,14 @@ void TCMallocReleaseMemoryToSystemIgnoringRecentDemand(int64_t bytes);
 void TCMallocReleaseMemoryToSystemWithLookbacks(
     int64_t bytes, int64_t short_interval_ms, int64_t long_interval_ms);
 
+// Like TCMallocReleaseMemoryToSystemIgnoringRecentDemand(max_bytes), but in calls of chunk_bytes
+// (one call if chunk_bytes <= 0). Each call holds the page heap lock only while it releases its
+// chunk; between calls this thread sleeps for pause_us (yields if 0), so that threads waiting for
+// the lock can take it. Stops after max_bytes, once done() returns true after a chunk, or when
+// there is nothing left to release. Returns the bytes released.
+int64_t TCMallocReleaseMemoryToSystemInChunksIgnoringRecentDemand(
+    int64_t max_bytes, int64_t chunk_bytes, int64_t pause_us, const std::function<bool()>& done);
+
 // Returns the objects cached in every per-CPU cache to the central free lists. Does nothing unless
 // Google TCMalloc runs with per-CPU caches.
 void TCMallocDrainCpuCaches();
@@ -70,5 +81,17 @@ void ConfigureTCMalloc(int64_t mem_limit);
 int64_t GetTCMallocSamplingPeriod();
 
 void SetTCMallocSamplingPeriod(int64_t sample_period_bytes);
+
+// If tcmalloc_background_thread is set, starts a thread that runs Google TCMalloc's
+// ProcessBackgroundActions loop for the rest of the process lifetime, and applies the
+// tcmalloc_background_release_rate_bytes_per_sec and tcmalloc_skip_subrelease_*_interval_secs
+// flags. The thread reclaims idle per-CPU and transfer caches and releases page heap memory at the
+// background release rate. Does nothing without Google TCMalloc, if it does not support background
+// actions on this platform, or if the thread was already started.
+Status StartTCMallocBackgroundThread();
+
+// Whether free page heap memory is released by the background thread instead of in bursts: the
+// thread runs and tcmalloc_background_release_rate_bytes_per_sec is positive.
+bool TCMallocBackgroundReleaseEnabled();
 
 }  // namespace yb
