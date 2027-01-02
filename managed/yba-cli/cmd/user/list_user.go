@@ -36,7 +36,7 @@ var listUserCmd = &cobra.Command{
 
 		email, err := cmd.Flags().GetString("email")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		r := make([]ybaclient.UserWithFeatures, 0)

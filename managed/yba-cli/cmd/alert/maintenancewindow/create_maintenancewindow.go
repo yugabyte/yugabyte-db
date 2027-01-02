@@ -31,37 +31,37 @@ var createMaintenanceWindowCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		description, err := cmd.Flags().GetString("description")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		startTimeString, err := cmd.Flags().GetString("start-time")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		startTime, err := time.Parse(time.RFC3339, startTimeString)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		endTimeString, err := cmd.Flags().GetString("end-time")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		endTime, err := time.Parse(time.RFC3339, endTimeString)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		alertTargetUUIDsString, err := cmd.Flags().GetString("alert-target-uuids")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		alertTargetUUIDs := make([]string, 0)
 		alertUseAllTargets := false
@@ -74,7 +74,7 @@ var createMaintenanceWindowCmd = &cobra.Command{
 
 		healthTargetUUIDsString, err := cmd.Flags().GetString("health-check-universe-uuids")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		healthTargetUUIDs := make([]string, 0)
 		healthUseAllTargets := false

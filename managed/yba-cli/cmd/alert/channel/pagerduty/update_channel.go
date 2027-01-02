@@ -10,7 +10,6 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/channelutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // updatePagerdutyChannelAlertCmd represents the ear command
@@ -32,7 +31,7 @@ var updatePagerdutyChannelAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		alerts := channelutil.ListAndFilterAlertChannels(
 			authAPI,
@@ -43,12 +42,7 @@ var updatePagerdutyChannelAlertCmd = &cobra.Command{
 		)
 
 		if len(alerts) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"No pagerduty alert channels with name: "+name+" found\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No pagerduty alert channels with name: " + name + " found")
 		}
 
 		alert := alerts[0]
@@ -58,7 +52,7 @@ var updatePagerdutyChannelAlertCmd = &cobra.Command{
 
 		newName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(newName) {
 			hasUpdates = true
@@ -68,7 +62,7 @@ var updatePagerdutyChannelAlertCmd = &cobra.Command{
 
 		apiKey, err := cmd.Flags().GetString("pagerduty-api-key")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(apiKey) {
 			hasUpdates = true
@@ -78,7 +72,7 @@ var updatePagerdutyChannelAlertCmd = &cobra.Command{
 
 		routingKey, err := cmd.Flags().GetString("routing-key")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(routingKey) {
 			hasUpdates = true
@@ -103,7 +97,7 @@ var updatePagerdutyChannelAlertCmd = &cobra.Command{
 				requestBody)
 			return
 		}
-		logrus.Fatal(formatter.Colorize("No fields found to update\n", formatter.RedColor))
+		util.Fatal("No fields found to update")
 	},
 }
 

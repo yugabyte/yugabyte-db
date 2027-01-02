@@ -30,14 +30,14 @@ var typesTelemetryProviderCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		exportType, err := cmd.Flags().GetString("export-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(exportType) {
 			switch strings.ToLower(exportType) {
 			case "logs", "metrics":
 			default:
-				logrus.Fatalf(formatter.Colorize("Invalid export-type specified. "+
-					"Allowed values: logs, metrics\n", formatter.RedColor))
+				util.Fatal("Invalid export-type specified. " +
+					"Allowed values: logs, metrics")
 			}
 		}
 	},
@@ -46,17 +46,15 @@ var typesTelemetryProviderCmd = &cobra.Command{
 
 		allowed, version, err := authAPI.TelemetryProviderTypesYBAVersionCheck()
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !allowed {
-			logrus.Fatalf(formatter.Colorize(
-				"Listing telemetry provider types is not supported by YBA version "+version+"\n",
-				formatter.RedColor))
+			util.Fatal("Listing telemetry provider types is not supported by YBA version " + version)
 		}
 
 		exportType, err := cmd.Flags().GetString("export-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		request := authAPI.ListTelemetryProviderTypes()

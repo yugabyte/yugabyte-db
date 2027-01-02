@@ -29,17 +29,13 @@ func authWriteConfigFile(r ybaclient.SessionInfo) {
 			//Try to create the file
 			err = viper.SafeWriteConfig()
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Error when writing new config file: "+err.Error()+".\n"+
-							"In case of permission errors, please run yba with --config or --directory flag to set the path.\n",
-						formatter.RedColor))
+				util.Fatal("Error when writing new config file: " + err.Error() + ".\n" +
+					"In case of permission errors, please run yba with --config or --directory " +
+					"flag to set the path.")
 
 			}
 		} else {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"Error when writing config file: "+err.Error()+".\n", formatter.RedColor))
+			util.Fatal("Error when writing config file: " + err.Error() + ".")
 		}
 	}
 	configFileUsed := viper.GetViper().ConfigFileUsed()
@@ -47,7 +43,7 @@ func authWriteConfigFile(r ybaclient.SessionInfo) {
 	} else {
 		configFileUsed = "$HOME/.yba-cli/.yba-cli.yaml"
 	}
-	logrus.Infof(
+	logrus.Info(
 		formatter.Colorize(
 			fmt.Sprintf("Configuration file '%v' successfully updated.\n",
 				configFileUsed), formatter.GreenColor))
@@ -66,7 +62,7 @@ func InitializeAuthenticatedSession(url *url.URL, apiToken string, showToken boo
 	// this was established using authToken
 	authAPI, err := ybaAuthClient.NewAuthAPIClientInitialize(url, apiToken)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	r, response, err := authAPI.GetSessionInfo().Execute()
 	if err != nil {
@@ -82,7 +78,7 @@ func InitializeAuthenticatedSession(url *url.URL, apiToken string, showToken boo
 	// Fetch Customer UUID
 	err = authAPI.GetCustomerUUID()
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	logrus.Debugf("Fetched Customer UUID without errors.\n")
 
@@ -108,9 +104,7 @@ func ViperVariablesInAuth(cmd *cobra.Command, force bool) *url.URL {
 		reader := bufio.NewReader(os.Stdin)
 		input, err := reader.ReadString('\n')
 		if err != nil {
-			logrus.Fatalln(
-				formatter.Colorize("Could not read host: "+err.Error()+"\n",
-					formatter.RedColor))
+			util.Fatal("Could not read host: " + err.Error())
 		}
 		// If the input is just a newline, use the default value
 		if input == "\n" {
@@ -119,9 +113,7 @@ func ViperVariablesInAuth(cmd *cobra.Command, force bool) *url.URL {
 		host = strings.TrimSpace(input)
 		if len(host) == 0 {
 			if util.IsEmptyString(hostConfig) {
-				logrus.Fatalln(
-					formatter.Colorize("Host cannot be empty.\n",
-						formatter.RedColor))
+				util.Fatal("Host cannot be empty.")
 			} else {
 				host = hostConfig
 			}
@@ -129,10 +121,7 @@ func ViperVariablesInAuth(cmd *cobra.Command, force bool) *url.URL {
 
 		url, err = ybaAuthClient.ParseURL(host)
 		if err != nil {
-			logrus.Fatal(
-				formatter.Colorize(
-					err.Error()+"\n",
-					formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if url.Scheme == util.HTTPSURLScheme {
@@ -141,12 +130,7 @@ func ViperVariablesInAuth(cmd *cobra.Command, force bool) *url.URL {
 			reader := bufio.NewReader(os.Stdin)
 			insecureInput, err := reader.ReadString('\n')
 			if err != nil {
-				logrus.Fatalln(
-					formatter.Colorize(
-						"Could not read input: "+err.Error(),
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Could not read input: " + err.Error())
 			}
 
 			insecureInput = strings.TrimSpace(strings.ToLower(insecureInput))
@@ -156,29 +140,19 @@ func ViperVariablesInAuth(cmd *cobra.Command, force bool) *url.URL {
 				fmt.Print("Enter path to CA certificate file: ")
 				caInput, err := reader.ReadString('\n')
 				if err != nil {
-					logrus.Fatalln(
-						formatter.Colorize(
-							"Could not read CA cert path: "+err.Error(),
-							formatter.RedColor,
-						),
-					)
+					util.Fatal("Could not read CA cert path: " + err.Error())
 				}
 				caCertPath = strings.TrimSpace(caInput)
 
 				if caCertPath == "" {
-					logrus.Fatalln(
-						formatter.Colorize(
-							"CA certificate path cannot be empty when using secure connection.\n",
-							formatter.RedColor,
-						),
-					)
+					util.Fatal("CA certificate path cannot be empty when using secure connection.")
 				}
 			}
 		}
 	} else {
 		hostFlag, err := cmd.Flags().GetString("host")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		// If the host is empty
 		if strings.Compare(hostFlag, "http://localhost:9000") == 0 {
@@ -192,31 +166,23 @@ func ViperVariablesInAuth(cmd *cobra.Command, force bool) *url.URL {
 		}
 		url, err = ybaAuthClient.ParseURL(host)
 		if err != nil {
-			logrus.Fatal(
-				formatter.Colorize(
-					err.Error()+"\n",
-					formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if url.Scheme == util.HTTPSURLScheme {
 			useInsecure = false
 			if cmd.Flags().Changed("insecure") {
 				useInsecure, err = cmd.Flags().GetBool("insecure")
 				if err != nil {
-					logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			if !useInsecure {
 				caCertPath, err = cmd.Flags().GetString("ca-cert")
 				if err != nil {
-					logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				if caCertPath == "" {
-					logrus.Fatalln(
-						formatter.Colorize(
-							"CA certificate path cannot be empty when using secure connection.\n",
-							formatter.RedColor,
-						),
-					)
+					util.Fatal("CA certificate path cannot be empty when using secure connection.")
 				}
 			}
 		} else {

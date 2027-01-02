@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -34,16 +33,14 @@ func DescribeTelemetryProviderUtil(
 
 	telemetryProviderName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	r := ListAndFilterTelemetryProviders(
 		authAPI, callSite, "Describe", telemetryProviderName, telemetryProviderType)
 
 	if len(r) < 1 {
-		logrus.Fatalf(formatter.Colorize(
-			fmt.Sprintf("No telemetry provider with name %s found\n", telemetryProviderName),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf("No telemetry provider with name %s found", telemetryProviderName))
 	}
 
 	if len(r) > 0 && util.IsOutputType(formatter.TableFormatKey) {
@@ -69,13 +66,10 @@ func DescribeTelemetryProviderUtil(
 func DescribeTelemetryProviderValidation(cmd *cobra.Command) {
 	telemetryProviderNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(telemetryProviderNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No telemetry provider name found to describe\n",
-				formatter.RedColor))
+		util.Fatal("No telemetry provider name found to describe")
 	}
 }

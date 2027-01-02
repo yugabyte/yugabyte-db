@@ -59,13 +59,13 @@ func (fp *FullPermissionInfoContext) Write() error {
 	// Section 1
 	tmpl, err := fp.startSubsection(defaultPermissionInfoListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fp.Output.Write([]byte("\n"))
 	if err := fp.ContextFormat(tmpl, fpc.PermissionInfo); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.PostFormat(tmpl, NewPermissionInfoContext())
@@ -74,12 +74,12 @@ func (fp *FullPermissionInfoContext) Write() error {
 	// Section 2: PermissionInfo Details subSection 1
 	tmpl, err = fp.startSubsection(descriptionTable)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.subSection("Permission Details")
 	if err := fp.ContextFormat(tmpl, fpc.PermissionInfo); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.PostFormat(tmpl, NewPermissionInfoContext())
@@ -88,7 +88,7 @@ func (fp *FullPermissionInfoContext) Write() error {
 	// Permission subSection
 	permissionsPrereqLen := len(fp.p.GetPrerequisitePermissions())
 	if permissionsPrereqLen > 0 {
-		logrus.Debugf("Number of prerequisite permissions: %d", permissionsPrereqLen)
+		logrus.Debugf("Number of prerequisite permissions: %d\n", permissionsPrereqLen)
 		fp.subSection("Prerequisite Permissions")
 		for i, v := range fp.p.GetPrerequisitePermissions() {
 			permissionContext := *NewPermissionContext()

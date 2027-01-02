@@ -33,67 +33,53 @@ var createXClusterCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(name) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No xcluster name found to create replication\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No xcluster name found to create replication")
 		}
 
 		skipBootstrap, err := cmd.Flags().GetBool("skip-full-copy-tables")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		storageConfigNameFlag, err := cmd.Flags().GetString("storage-config-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageConfigNameFlag) && !skipBootstrap {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage config name found to take a backup for replication\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No storage config name found to take a backup for replication")
 		}
 
 		sourceUniName, err := cmd.Flags().GetString("source-universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		targetUniName, err := cmd.Flags().GetString("target-universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(sourceUniName) ||
 			util.IsEmptyString(targetUniName) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Missing source or target universe name\n", formatter.RedColor))
+			util.Fatal("Missing source or target universe name")
 		}
 
 		tableUUIDs, err := cmd.Flags().GetString("table-uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(tableUUIDs) {
 			tableType, err := cmd.Flags().GetString("table-type")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(tableType) {
 				cmd.Help()
-				logrus.Fatalln(
-					formatter.Colorize(
-						"Table type not specified when table-uuids is missing\n",
-						formatter.RedColor))
+				util.Fatal("Table type not specified when table-uuids is missing")
 			}
 		}
 	},
@@ -102,17 +88,17 @@ var createXClusterCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		sourceUniverseName, err := cmd.Flags().GetString("source-universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		targetUniverseName, err := cmd.Flags().GetString("target-universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		sourceUniverse, targetUniverse := GetSourceAndTargetXClusterUniverse(
@@ -124,12 +110,12 @@ var createXClusterCmd = &cobra.Command{
 
 		dryRun, err := cmd.Flags().GetBool("dry-run")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tableUUIDsString, err := cmd.Flags().GetString("table-uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tableUUIDsString = strings.TrimSpace(tableUUIDsString)
@@ -147,7 +133,7 @@ var createXClusterCmd = &cobra.Command{
 
 			tableTypeFlag, err := cmd.Flags().GetString("table-type")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			tableType := ""
@@ -167,12 +153,12 @@ var createXClusterCmd = &cobra.Command{
 
 		parallelism, err := cmd.Flags().GetInt("parallelism")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		configType, err := cmd.Flags().GetString("config-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		configType = strings.ToLower(configType)
 		switch configType {
@@ -188,7 +174,7 @@ var createXClusterCmd = &cobra.Command{
 
 		skipBootstrap, err := cmd.Flags().GetBool("skip-full-copy-tables")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		req := ybaclient.XClusterConfigCreateFormData{
@@ -204,18 +190,18 @@ var createXClusterCmd = &cobra.Command{
 
 			storageConfigName, err := cmd.Flags().GetString("storage-config-name")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			allowBootstrap, err := cmd.Flags().GetBool("allow-full-copy-tables")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			tableNeedBootstrapUUIDsString, err := cmd.Flags().
 				GetString("tables-need-full-copy-uuids")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			storageConfigListRequest := authAPI.GetListOfCustomerConfig()
@@ -239,12 +225,8 @@ var createXClusterCmd = &cobra.Command{
 			rStorageConfigList = storageConfigsName
 
 			if len(rStorageConfigList) < 1 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						fmt.Sprintf("No storage configurations with name: %s found\n",
-							storageConfigName),
-						formatter.RedColor,
-					))
+				util.Fatal(fmt.Sprintf("No storage configurations with name: %s found",
+					storageConfigName))
 				return
 			}
 
@@ -296,7 +278,7 @@ var createXClusterCmd = &cobra.Command{
 					formatter.Colorize(name, formatter.GreenColor)))
 				err = authAPI.WaitForTask(rTask.GetTaskUUID(), msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof(

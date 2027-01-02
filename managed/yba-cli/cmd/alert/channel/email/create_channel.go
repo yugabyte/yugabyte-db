@@ -7,7 +7,6 @@ package email
 import (
 	"fmt"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/channelutil"
@@ -34,32 +33,27 @@ var createEmailChannelAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		useDefaultRecipients, err := cmd.Flags().GetBool("use-default-rececipients")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		recipients := make([]string, 0)
 		if !useDefaultRecipients {
 			recipients, err = cmd.Flags().GetStringArray("recipients")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if len(recipients) == 0 {
-				logrus.Fatal(
-					formatter.Colorize(
-						"Recipients are required when use-default-recipients is false\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Recipients are required when use-default-recipients is false")
 			}
 		}
 
 		useDefaultSMTPSettings, err := cmd.Flags().GetBool("use-default-smtp-settings")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		reqBody := util.AlertChannelFormData{
@@ -74,55 +68,40 @@ var createEmailChannelAlertCmd = &cobra.Command{
 		if !useDefaultSMTPSettings {
 			emailFrom, err := cmd.Flags().GetString("email-from")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if emailFrom == "" {
-				logrus.Fatal(
-					formatter.Colorize(
-						"Email from is required when use-default-smtp-settings is false\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Email from is required when use-default-smtp-settings is false")
 			}
 			server, err := cmd.Flags().GetString("smtp-server")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if server == "" {
-				logrus.Fatal(
-					formatter.Colorize(
-						"SMTP server is required when use-default-smtp-settings is false\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("SMTP server is required when use-default-smtp-settings is false")
 			}
 			port, err := cmd.Flags().GetInt("smtp-port")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if port == -1 {
-				logrus.Fatal(
-					formatter.Colorize(
-						"SMTP port is required when use-default-smtp-settings is false\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("SMTP port is required when use-default-smtp-settings is false")
 			}
 			useSSL, err := cmd.Flags().GetBool("use-ssl")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			useTLS, err := cmd.Flags().GetBool("use-tls")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			smtpUsername, err := cmd.Flags().GetString("smtp-username")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			smtpPassword, err := cmd.Flags().GetString("smtp-password")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			params := reqBody.GetParams()
 			params.SetSmtpData(ybaclient.SmtpData{

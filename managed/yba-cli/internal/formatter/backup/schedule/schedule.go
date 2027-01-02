@@ -80,7 +80,7 @@ func Write(ctx formatter.Context, schedules []util.Schedule) error {
 		for _, schedule := range schedules {
 			err := format(&Context{s: schedule})
 			if err != nil {
-				logrus.Debugf("Error rendering schedule: %v", err)
+				logrus.Debugf("Error rendering schedule: %v\n", err)
 				return err
 			}
 		}

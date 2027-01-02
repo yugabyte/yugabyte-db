@@ -5,10 +5,9 @@
 package telemetryprovider
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/telemetryprovider/telemetryproviderutil"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 )
 
 var listTelemetryProviderCmd = &cobra.Command{
@@ -21,7 +20,7 @@ var listTelemetryProviderCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		providerType, err := cmd.Flags().GetString("type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		telemetryproviderutil.ListTelemetryProviderUtil(cmd, "", providerType)
 	},

@@ -5,13 +5,11 @@
 package hashicorp
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/eit/eitutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // updateHashicorpVaultEITCmd represents the eit command
@@ -30,7 +28,7 @@ var updateHashicorpVaultEITCmd = &cobra.Command{
 
 		configName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		config := eitutil.GetEITConfig(
@@ -41,7 +39,7 @@ var updateHashicorpVaultEITCmd = &cobra.Command{
 
 		token, err := cmd.Flags().GetString("token")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		hcvParams := ybaclient.HashicorpVaultConfigParams{

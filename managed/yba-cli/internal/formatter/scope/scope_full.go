@@ -54,13 +54,13 @@ func (fs *FullScopeContext) Write() error {
 	// Section 1
 	tmpl, err := fs.startSubsection(defaultScopeListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fs.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fs.Output.Write([]byte("\n"))
 	if err := fs.ContextFormat(tmpl, fpc.Scope); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fs.PostFormat(tmpl, NewScopeContext())
@@ -68,7 +68,7 @@ func (fs *FullScopeContext) Write() error {
 
 	if len(fs.s.GetConfigEntries()) != 0 {
 		// configEntries subSection
-		logrus.Debugf("Number of Config Entries: %d", len(fs.s.GetConfigEntries()))
+		logrus.Debugf("Number of Config Entries: %d\n", len(fs.s.GetConfigEntries()))
 		fs.subSection("Configuration Entries")
 		for i, v := range fs.s.GetConfigEntries() {
 			configEntryContext := *NewConfigEntryContext()

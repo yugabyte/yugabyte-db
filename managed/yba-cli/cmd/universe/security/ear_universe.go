@@ -30,26 +30,22 @@ var encryptionAtRestCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to change settings\n",
-					formatter.RedColor))
+			util.Fatal("No universe name found to change settings")
 		}
 
 		// Validations before EAR upgrade operation
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.SecurityOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 
 		}
@@ -62,14 +58,13 @@ var encryptionAtRestCmd = &cobra.Command{
 			viper.GetBool("force"),
 		)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 		if err != nil {
-			logrus.Fatalf(
-				formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -79,11 +74,11 @@ var encryptionAtRestCmd = &cobra.Command{
 
 		operation, err := cmd.Flags().GetString("operation")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		configName, err := cmd.Flags().GetString("config-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		operation = strings.ToUpper(operation)
@@ -91,25 +86,21 @@ var encryptionAtRestCmd = &cobra.Command{
 			strings.Compare(operation, util.DisableOpType) != 0 &&
 			strings.Compare(operation, util.RotateKMSConfigKMSOpType) != 0 &&
 			strings.Compare(operation, util.RotateUniverseKeyKMSOpType) != 0 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"Invalid operation. "+
-						"Allowed values: enable, disable,"+
-						" rotate-universe-key, rotate-kms-config\n", formatter.RedColor))
+			util.Fatal("Invalid operation. " +
+				"Allowed values: enable, disable," +
+				" rotate-universe-key, rotate-kms-config")
 		}
 		var requestBody ybaclient.EncryptionAtRestConfig
 		switch operation {
 		case util.EnableOpType, util.RotateKMSConfigKMSOpType:
 			requestBody, err = earEnableRequest(authAPI, earConfig, configName, operation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		case util.DisableOpType:
 			requestBody, err = earDisableRequest(earConfig)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		case util.RotateUniverseKeyKMSOpType:
 			if earConfig.GetEncryptionAtRestEnabled() ||
@@ -119,10 +110,7 @@ var encryptionAtRestCmd = &cobra.Command{
 					OpType:        util.GetStringPointer(util.EnableOpType),
 				}
 			} else {
-				logrus.Fatal(
-					formatter.Colorize(
-						"Cannot rotate universe key if encryption at rest is not enabled",
-						formatter.RedColor))
+				util.Fatal("Cannot rotate universe key if encryption at rest is not enabled")
 			}
 
 		}
@@ -156,41 +144,28 @@ func earEnableRequest(
 	if earConfig.GetEncryptionAtRestEnabled() ||
 		strings.Compare(earConfig.GetOpType(), util.EnableOpType) == 0 {
 		if strings.Compare(operation, util.EnableOpType) == 0 {
-			logrus.Fatalf(
-				formatter.Colorize("Encryption at rest is already enabled\n",
-					formatter.RedColor))
+			util.Fatal("Encryption at rest is already enabled")
 		}
 	} else {
 		if strings.Compare(operation, util.RotateKMSConfigKMSOpType) == 0 {
-			logrus.Fatalf(
-				formatter.Colorize("Encryption at rest is not enabled, cannot rotate KMS configuration\n",
-					formatter.RedColor))
+			util.Fatal("Encryption at rest is not enabled, cannot rotate KMS configuration")
 		}
 	}
 
 	if util.IsEmptyString(configName) {
-		logrus.Fatalf(
-			formatter.Colorize(
-				"Configuration name is required to enable encryption at rest "+
-					"or to rotate KMS configuration.\n",
-				formatter.RedColor))
+		util.Fatal("Configuration name is required to enable encryption at rest " +
+			"or to rotate KMS configuration.")
 	}
 
 	configUUID, err := getKMSConfigUUID(authAPI, configName)
 	if err != nil {
-		logrus.Fatalf(
-			formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	if strings.Compare(operation, util.RotateKMSConfigKMSOpType) == 0 &&
 		strings.Compare(configUUID, earConfig.GetKmsConfigUUID()) == 0 {
-		logrus.Fatal(
-			formatter.Colorize(
-				fmt.Sprintf("Universe encryption at rest is already using configuration: %s (%s)\n",
-					configName, configUUID),
-				formatter.RedColor,
-			),
-		)
+		util.Fatal(fmt.Sprintf("Universe encryption at rest is already using configuration: %s (%s)",
+			configName, configUUID))
 	}
 	{
 	}
@@ -209,9 +184,7 @@ func earDisableRequest(
 ) {
 	if !earConfig.GetEncryptionAtRestEnabled() ||
 		strings.Compare(earConfig.GetOpType(), util.DisableOpType) == 0 {
-		logrus.Fatalf(
-			formatter.Colorize("Encryption at rest is already disabled\n",
-				formatter.RedColor))
+		util.Fatal("Encryption at rest is already disabled")
 	}
 
 	return ybaclient.EncryptionAtRestConfig{
@@ -231,7 +204,7 @@ func getKMSConfigUUID(authAPI *client.AuthAPIClient, configName string) (string,
 	if len(kmsConfigs) > 0 {
 		return kmsConfigs[0].ConfigUUID, nil
 	}
-	return "", fmt.Errorf("No configurations with name: %s found\n", configName)
+	return "", fmt.Errorf("No configurations with name: %s found", configName)
 }
 
 func earAPICall(

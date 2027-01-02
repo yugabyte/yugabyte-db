@@ -8,7 +8,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -27,16 +26,11 @@ var listIncrementalBackupsCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		backupUUID, err := cmd.Flags().GetString("backup-uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(backupUUID) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No backup UUID specified to list incremental backup\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No backup UUID specified to list incremental backup")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -44,7 +38,7 @@ var listIncrementalBackupsCmd = &cobra.Command{
 
 		backupUUID, err := cmd.Flags().GetString("backup-uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		listIncrementalBackupRequest := authAPI.ListIncrementalBackups(backupUUID)

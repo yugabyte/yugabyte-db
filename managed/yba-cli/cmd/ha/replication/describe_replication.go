@@ -26,13 +26,11 @@ var describeReplicationCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configUUID) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No config UUID found to get replication info\n",
-					formatter.RedColor))
+			util.Fatal("No config UUID found to get replication info")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -40,7 +38,7 @@ var describeReplicationCmd = &cobra.Command{
 
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		response, err := authAPI.GetBackupInfo(configUUID).Execute()
@@ -50,17 +48,13 @@ var describeReplicationCmd = &cobra.Command{
 		defer response.Body.Close()
 		body, err := io.ReadAll(response.Body)
 		if err != nil {
-			logrus.Fatalf(
-				formatter.Colorize("Error reading response: "+err.Error()+"\n", formatter.RedColor),
-			)
+			util.Fatal("Error reading response: " + err.Error())
 		}
 
 		// Parse JSON to check validity and for pretty printing
 		var backupInfo map[string]interface{}
 		if err := json.Unmarshal(body, &backupInfo); err != nil {
-			logrus.Fatalf(
-				formatter.Colorize("Error parsing response: "+err.Error()+"\n", formatter.RedColor),
-			)
+			util.Fatal("Error parsing response: " + err.Error())
 		}
 
 		if viper.GetString("output") == "json" {
@@ -71,9 +65,7 @@ var describeReplicationCmd = &cobra.Command{
 				formatter.Colorize(configUUID, formatter.GreenColor))
 			prettyJSON, err := json.MarshalIndent(backupInfo, "  ", "  ")
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize("Error formatting response: "+err.Error()+"\n", formatter.RedColor),
-				)
+				util.Fatal("Error formatting response: " + err.Error())
 			}
 			logrus.Infof("  %s\n", string(prettyJSON))
 		}

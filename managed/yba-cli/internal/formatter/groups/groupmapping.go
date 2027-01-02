@@ -51,7 +51,7 @@ func Write(
 			return json.Marshal(providers)
 		}()
 		if err != nil {
-			logrus.Errorf("Error marshaling providers to JSON: %v", err)
+			logrus.Errorf("Error marshaling providers to JSON: %v\n", err)
 			return err
 		}
 		_, err = ctx.Output.Write(output)
@@ -61,7 +61,7 @@ func Write(
 	render := func(format func(subContext formatter.SubContext) error) error {
 		for _, groupMapping := range providers {
 			if err := format(&Context{gm: groupMapping, roleNameMap: roleNamesMap}); err != nil {
-				logrus.Debugf("Error rendering group mapping: %v", err)
+				logrus.Debugf("Error rendering group mapping: %v\n", err)
 				return err
 			}
 		}

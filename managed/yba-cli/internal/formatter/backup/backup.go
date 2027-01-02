@@ -85,7 +85,7 @@ func Write(ctx formatter.Context, backups []ybaclient.BackupResp) error {
 		for _, backup := range backups {
 			err := format(&Context{b: backup})
 			if err != nil {
-				logrus.Debugf("Error rendering backup: %v", err)
+				logrus.Debugf("Error rendering backup: %v\n", err)
 				return err
 			}
 		}

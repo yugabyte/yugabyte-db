@@ -61,7 +61,7 @@ func Write(
 	render := func(format func(subContext formatter.SubContext) error) error {
 		for _, providerType := range providerTypes {
 			if err := format(&Context{t: providerType}); err != nil {
-				logrus.Debugf("Error rendering telemetry provider type: %v", err)
+				logrus.Debugf("Error rendering telemetry provider type: %v\n", err)
 				return err
 			}
 		}

@@ -8,7 +8,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -28,36 +27,27 @@ var resetPasswordUserCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		currentPassword, err := cmd.Flags().GetString("current-password")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		newPassword, err := cmd.Flags().GetString("new-password")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(currentPassword) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No current password found\n",
-					formatter.RedColor))
+			util.Fatal("No current password found")
 
 		}
 		if util.IsEmptyString(newPassword) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No new password found\n",
-					formatter.RedColor))
+			util.Fatal("No new password found")
 		}
 		if strings.Compare(
 			strings.TrimSpace(currentPassword),
 			strings.TrimSpace(newPassword),
 		) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"New password cannot be same as current password\n",
-					formatter.RedColor))
+			util.Fatal("New password cannot be same as current password")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -65,11 +55,11 @@ var resetPasswordUserCmd = &cobra.Command{
 
 		currentPassword, err := cmd.Flags().GetString("current-password")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		newPassword, err := cmd.Flags().GetString("new-password")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		req := ybaclient.UserPasswordChangeFormData{
@@ -83,10 +73,7 @@ var resetPasswordUserCmd = &cobra.Command{
 		}
 
 		if !rUpdate.GetSuccess() {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"An error occurred while updating password for current user\n",
-					formatter.RedColor))
+			util.Fatal("An error occurred while updating password for current user")
 		}
 
 		rGet, response, err := authAPI.GetUserDetails(viper.GetString("user-uuid")).Execute()

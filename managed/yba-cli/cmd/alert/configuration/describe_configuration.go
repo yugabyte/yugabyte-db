@@ -7,7 +7,6 @@ package configuration
 import (
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -26,13 +25,10 @@ var describeConfigurationAlertCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(name) == 0 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No name specified to describe alert policy\n",
-					formatter.RedColor))
+			util.Fatal("No name specified to describe alert policy")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -43,14 +39,13 @@ var describeConfigurationAlertCmd = &cobra.Command{
 
 		alertName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		alerts := findAlertConfigurationsByName(authAPI, alertName, "Describe")
 
 		if len(alerts) < 1 {
-			logrus.Fatal(formatter.Colorize(
-				noAlertPolicyError(alertName).Error()+"\n", formatter.RedColor))
+			util.FatalErr(noAlertPolicyError(alertName))
 		}
 
 		if util.IsOutputType(formatter.TableFormatKey) {

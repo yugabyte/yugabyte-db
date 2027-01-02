@@ -57,12 +57,12 @@ func (fp *FullPITRContext) Write(index int) error {
 	// Section 1
 	tmpl, err := fp.startSubsection(defaultPITRListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.Output.Write([]byte("\n"))
 	if err := fp.ContextFormat(tmpl, fxc.PITR); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.PostFormat(tmpl, NewPITRContext())
@@ -71,12 +71,12 @@ func (fp *FullPITRContext) Write(index int) error {
 	// Section 2: PITR Details subSection 1
 	tmpl, err = fp.startSubsection(pitrListing1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.subSection("PITR Details")
 	if err := fp.ContextFormat(tmpl, fxc.PITR); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.PostFormat(tmpl, NewPITRContext())
@@ -85,11 +85,11 @@ func (fp *FullPITRContext) Write(index int) error {
 	// Section 2: PITR Details subSection 2
 	tmpl, err = fp.startSubsection(pitrListing2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fp.ContextFormat(tmpl, fxc.PITR); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.PostFormat(tmpl, NewPITRContext())
@@ -97,11 +97,11 @@ func (fp *FullPITRContext) Write(index int) error {
 
 	tmpl, err = fp.startSubsection(pitrListing3)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fp.ContextFormat(tmpl, fxc.PITR); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fp.PostFormat(tmpl, NewPITRContext())

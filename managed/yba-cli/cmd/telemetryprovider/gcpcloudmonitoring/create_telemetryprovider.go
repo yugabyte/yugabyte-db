@@ -7,12 +7,10 @@ package gcpcloudmonitoring
 import (
 	"fmt"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/telemetryprovider/telemetryproviderutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // createGCPCloudMonitoringTelemetryProviderCmd represents the telemetryprovider command
@@ -38,13 +36,13 @@ var createGCPCloudMonitoringTelemetryProviderCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetName(name)
 
 		credentialsFilePath, err := cmd.Flags().GetString("credentials-file-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		var gcpCreds string
 		if !util.IsEmptyString(credentialsFilePath) {
@@ -53,10 +51,10 @@ var createGCPCloudMonitoringTelemetryProviderCmd = &cobra.Command{
 			gcpCreds, err = util.GcpGetCredentialsAsString()
 		}
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(gcpCreds) {
-			logrus.Fatalf(formatter.Colorize("Credentials cannot be empty.\n", formatter.RedColor))
+			util.Fatal("Credentials cannot be empty.")
 		}
 		// Not "credentials": that JsonNode field is deprecated since 2026.1.0 because
 		// generated clients cannot express it.
@@ -64,7 +62,7 @@ var createGCPCloudMonitoringTelemetryProviderCmd = &cobra.Command{
 
 		projectID, err := cmd.Flags().GetString("project-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(projectID) {
 			config.SetProject(projectID)
@@ -74,7 +72,7 @@ var createGCPCloudMonitoringTelemetryProviderCmd = &cobra.Command{
 
 		tags, err := cmd.Flags().GetStringToString("tags")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetTags(tags)
 

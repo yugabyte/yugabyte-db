@@ -79,7 +79,7 @@ func Write(ctx formatter.Context, providers []ybaclient.Provider) error {
 		for _, provider := range providers {
 			err := format(&Context{p: provider})
 			if err != nil {
-				logrus.Debugf("Error rendering provider: %v", err)
+				logrus.Debugf("Error rendering provider: %v\n", err)
 				return err
 			}
 		}

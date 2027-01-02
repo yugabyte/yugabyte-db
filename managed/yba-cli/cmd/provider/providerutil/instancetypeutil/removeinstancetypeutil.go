@@ -30,7 +30,7 @@ func RemoveInstanceTypeUtil(
 
 	providerName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	providerListRequest := authAPI.GetListOfProviders()
 	providerListRequest = providerListRequest.Name(providerName).
@@ -40,22 +40,18 @@ func RemoveInstanceTypeUtil(
 		util.FatalHTTPError(response, err, callSite, "Remove - Get Provider")
 	}
 	if len(r) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf(
-					"No %s providers with name: %s found\n",
-					providerTypeInMessage,
-					providerName,
-				),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf(
+			"No %s providers with name: %s found",
+			providerTypeInMessage,
+			providerName,
+		))
 	}
 
 	providerUUID := r[0].GetUuid()
 
 	instanceTypeName, err := cmd.Flags().GetString("instance-type-name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	rDelete, response, err := authAPI.DeleteInstanceType(providerUUID, instanceTypeName).
@@ -71,14 +67,11 @@ func RemoveInstanceTypeUtil(
 			providerUUID)
 
 	} else {
-		logrus.Errorf(
-			formatter.Colorize(
-				fmt.Sprintf(
-					"An error occurred while removing instance type %s from provider %s (%s)\n",
-					instanceTypeName,
-					providerName,
-					providerUUID),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while removing instance type %s from provider %s (%s)",
+			instanceTypeName,
+			providerName,
+			providerUUID))
 	}
 }
 
@@ -88,7 +81,7 @@ func DeleteInstanceTypeValidations(cmd *cobra.Command) {
 	DescribeAndRemoveInstanceTypeValidations(cmd, "remove")
 	instanceTypeName, err := cmd.Flags().GetString("instance-type-name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	err = util.ConfirmCommand(
 		fmt.Sprintf(
@@ -99,6 +92,6 @@ func DeleteInstanceTypeValidations(cmd *cobra.Command) {
 		viper.GetBool("force"),
 	)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/universeutil"
@@ -29,12 +28,11 @@ var describeUniverseCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		universeNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to describe\n", formatter.RedColor))
+			util.Fatal("No universe name found to describe")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -43,7 +41,7 @@ var describeUniverseCmd = &cobra.Command{
 		universeListRequest := authAPI.ListUniverses()
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeListRequest = universeListRequest.Name(universeName)
 
@@ -53,11 +51,7 @@ var describeUniverseCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No universes with name: %s found\n", universeName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No universes with name: %s found", universeName))
 		}
 
 		universe.Certificates, response, err = authAPI.GetListOfCertificates().Execute()
@@ -73,12 +67,12 @@ var describeUniverseCmd = &cobra.Command{
 		universe.KMSConfigs, err = authAPI.GetListOfKMSConfigs(
 			"Universe", "Describe - Get KMS Configurations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		outputType, err := cmd.Flags().GetString("output")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		outputType = strings.ToLower(outputType)
 		if strings.Contains(outputType, "cli") {

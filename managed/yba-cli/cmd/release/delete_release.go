@@ -32,7 +32,7 @@ var deleteReleaseCmd = &cobra.Command{
 			fmt.Sprintf("Are you sure you want to delete %s: %s", "version", version),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -40,14 +40,14 @@ var deleteReleaseCmd = &cobra.Command{
 
 		version, err := cmd.Flags().GetString("version")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		releasesListRequest := authAPI.ListNewReleases()
 
 		deploymentType, err := cmd.Flags().GetString("deployment-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(deploymentType) {
 			releasesListRequest = releasesListRequest.DeploymentType(
@@ -69,11 +69,7 @@ var deleteReleaseCmd = &cobra.Command{
 		}
 
 		if len(requestedRelease) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No YugabyteDB version: %s found\n", version),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No YugabyteDB version: %s found", version))
 		}
 
 		releaseUUID = requestedRelease[0].GetReleaseUuid()
@@ -88,12 +84,9 @@ var deleteReleaseCmd = &cobra.Command{
 				formatter.Colorize(version, formatter.GreenColor)))
 
 		} else {
-			logrus.Errorf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while deleting version %s\n",
-						formatter.Colorize(version, formatter.GreenColor)),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while deleting version %s",
+				formatter.Colorize(version, formatter.GreenColor)))
 		}
 	},
 }

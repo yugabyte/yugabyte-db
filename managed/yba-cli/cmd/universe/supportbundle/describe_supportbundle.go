@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -30,14 +29,12 @@ var describeSupportBundleUniverseCmd = &cobra.Command{
 		_ = util.MustGetFlagString(cmd, "uuid")
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.SupportBundleOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 
 		}
@@ -45,7 +42,7 @@ var describeSupportBundleUniverseCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.SupportBundleOperation)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -53,7 +50,7 @@ var describeSupportBundleUniverseCmd = &cobra.Command{
 
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		bundle, response, err := authAPI.GetSupportBundle(universeUUID, uuid).Execute()
@@ -71,17 +68,12 @@ var describeSupportBundleUniverseCmd = &cobra.Command{
 		)
 
 		if supportBundle.GetBundleUUID() == "" {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"No support bundles with uuid: %s found for universe %s (%s)\n",
-						uuid,
-						universeName,
-						universeUUID,
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"No support bundles with uuid: %s found for universe %s (%s)",
+				uuid,
+				universeName,
+				universeUUID,
+			))
 		}
 
 		r := make([]ybaclient.SupportBundle, 0)

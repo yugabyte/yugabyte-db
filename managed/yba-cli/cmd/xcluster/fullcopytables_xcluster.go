@@ -35,12 +35,11 @@ var fullCopyXClusterCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		sourceUniName, err := cmd.Flags().GetString("source-universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(sourceUniName) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Missing source universe name\n", formatter.RedColor))
+			util.Fatal("Missing source universe name")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -49,12 +48,12 @@ var fullCopyXClusterCmd = &cobra.Command{
 
 		sourceUniverseName, err := cmd.Flags().GetString("source-universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		targetUniverseName, err := cmd.Flags().GetString("target-universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		sourceUniverse, targetUniverse := GetSourceAndTargetXClusterUniverse(authAPI,
@@ -66,7 +65,7 @@ var fullCopyXClusterCmd = &cobra.Command{
 
 		tableUUIDsString, err := cmd.Flags().GetString("table-uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tableUUIDsString = strings.TrimSpace(tableUUIDsString)
@@ -79,20 +78,15 @@ var fullCopyXClusterCmd = &cobra.Command{
 				IncludeColocatedParentTables(true).
 				XClusterSupportedOnly(true).Execute()
 			if err != nil {
-				errMessage := util.ErrorFromHTTPResponse(
+				util.FatalHTTPError(
 					response,
 					err,
 					"xCluster",
 					fmt.Sprintf("%s - List Tables", operation))
-				logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 			}
 
 			if len(rTables) < 1 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						fmt.Sprintf("No tables found in source universe %s\n", sourceUniverseName),
-						formatter.RedColor,
-					))
+				util.Fatal(fmt.Sprintf("No tables found in source universe %s", sourceUniverseName))
 			}
 
 			for _, table := range rTables {
@@ -137,13 +131,13 @@ var fullCopyXClusterCmd = &cobra.Command{
 		for tableID, info := range r {
 			needBootstrapInfoByte, err := json.Marshal(info)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			var needBootstrapInfo util.XClusterConfigNeedBootstrapPerTableResponse
 
 			err = json.Unmarshal(needBootstrapInfoByte, &needBootstrapInfo)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			tablesNeedBootstrap = append(
 				tablesNeedBootstrap,

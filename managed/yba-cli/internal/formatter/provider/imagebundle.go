@@ -72,14 +72,14 @@ func (ib *ImageBundleContext) Write(providerCode string, index int) error {
 	// Section 1
 	tmpl, err := ib.startSubsection(defaultImageBundle)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ib.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Linux Version %d: Details", index+1), formatter.BlueColor)))
 	ib.Output.Write([]byte("\n"))
 	if err := ib.ContextFormat(tmpl, rc.ImageBundle); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ib.PostFormat(tmpl, NewImageBundleContext())
@@ -89,12 +89,12 @@ func (ib *ImageBundleContext) Write(providerCode string, index int) error {
 	// Section 2: image bundle details
 	tmpl, err = ib.startSubsection(imageBundleDetails)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ib.subSection("Image Bundle Details")
 	if err := ib.ContextFormat(tmpl, rc.ImageBundle); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ib.PostFormat(tmpl, NewImageBundleContext())
@@ -103,11 +103,11 @@ func (ib *ImageBundleContext) Write(providerCode string, index int) error {
 	// Section 3: region overrides
 	tmpl, err = ib.startSubsection(regionOverridesTable)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := ib.ContextFormat(tmpl, rc.ImageBundle); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ib.PostFormat(tmpl, NewImageBundleContext())
@@ -115,12 +115,12 @@ func (ib *ImageBundleContext) Write(providerCode string, index int) error {
 	// Section 4: image bundle metadata
 	tmpl, err = ib.startSubsection(imageBundleMetadata)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ib.subSection("Image Bundle Metadata")
 	if err := ib.ContextFormat(tmpl, rc.ImageBundle); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ib.PostFormat(tmpl, NewImageBundleContext())

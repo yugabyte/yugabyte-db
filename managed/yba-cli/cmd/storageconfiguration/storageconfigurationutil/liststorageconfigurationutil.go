@@ -43,7 +43,7 @@ func ListStorageConfigurationUtil(cmd *cobra.Command, commandCall, storageCode s
 	// filter by name and/or by storage-configurations code
 	storageName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if storageName != "" {
 		storageConfigsName := make([]ybaclient.CustomerConfigUI, 0)

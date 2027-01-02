@@ -5,12 +5,10 @@
 package slack
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/channelutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // createSlackChannelAlertCmd represents the create alert command
@@ -26,24 +24,18 @@ var createSlackChannelAlertCmd = &cobra.Command{
 
 		username, err := cmd.Flags().GetString("username")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(username) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No username specified to create alert channel\n",
-					formatter.RedColor))
+			util.Fatal("No username specified to create alert channel")
 		}
 
 		webhookURL, err := cmd.Flags().GetString("webhook-url")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(webhookURL) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No webhook URL specified to create alert channel\n",
-					formatter.RedColor))
+			util.Fatal("No webhook URL specified to create alert channel")
 		}
 
 	},
@@ -53,22 +45,22 @@ var createSlackChannelAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		username, err := cmd.Flags().GetString("username")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		webhookURL, err := cmd.Flags().GetString("webhook-url")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		iconURL, err := cmd.Flags().GetString("icon-url")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		reqBody := util.AlertChannelFormData{

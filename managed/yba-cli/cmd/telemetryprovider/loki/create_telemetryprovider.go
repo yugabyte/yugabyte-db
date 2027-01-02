@@ -7,7 +7,6 @@ package loki
 import (
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/telemetryprovider/telemetryproviderutil"
@@ -28,20 +27,15 @@ var createLokiTelemetryProviderCmd = &cobra.Command{
 		telemetryproviderutil.CreateTelemetryProviderValidation(cmd)
 		authType, err := cmd.Flags().GetString("auth-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if strings.EqualFold(authType, "basic") {
 			username, err := cmd.Flags().GetString("username")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(username) {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Username and password are required for basic authentication.\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Username and password are required for basic authentication.")
 			}
 		}
 	},
@@ -57,13 +51,13 @@ var createLokiTelemetryProviderCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetName(name)
 
 		endpoint, err := cmd.Flags().GetString("endpoint")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(endpoint) {
 			config.SetEndpoint(endpoint)
@@ -71,7 +65,7 @@ var createLokiTelemetryProviderCmd = &cobra.Command{
 
 		tenantID, err := cmd.Flags().GetString("organization-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(tenantID) {
 			config.SetOrganizationID(tenantID)
@@ -79,7 +73,7 @@ var createLokiTelemetryProviderCmd = &cobra.Command{
 
 		authType, err := cmd.Flags().GetString("auth-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		switch strings.ToLower(authType) {
@@ -91,22 +85,22 @@ var createLokiTelemetryProviderCmd = &cobra.Command{
 			username, err := cmd.Flags().GetString("username")
 			if err != nil {
 
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(username) {
 				basicAuth.SetUsername(username)
 			}
 			password, err := cmd.Flags().GetString("password")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(password) {
 				basicAuth.SetPassword(password)
 			}
 			config.SetBasicAuth(basicAuth)
 		default:
-			logrus.Fatalf(formatter.Colorize("Invalid auth-type specified. "+
-				"Allowed values: none, basic\n", formatter.RedColor))
+			util.Fatal("Invalid auth-type specified. " +
+				"Allowed values: none, basic")
 		}
 		config.SetAuthType(authType)
 
@@ -114,7 +108,7 @@ var createLokiTelemetryProviderCmd = &cobra.Command{
 
 		tags, err := cmd.Flags().GetStringToString("tags")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetTags(tags)
 

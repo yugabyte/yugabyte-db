@@ -5,12 +5,13 @@
 package gcp
 
 import (
+	"fmt"
+
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/ear/earutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // updateGCPEARCmd represents the ear command
@@ -24,14 +25,11 @@ var updateGCPEARCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No encryption at rest config name found to update\n",
-					formatter.RedColor))
+			util.Fatal("No encryption at rest config name found to update")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -39,16 +37,16 @@ var updateGCPEARCmd = &cobra.Command{
 
 		configName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		config, err := earutil.GetEARConfig(authAPI, configName, util.GCPEARType)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		gcp := config.GCP
 		if gcp == nil {
-			logrus.Fatalf("No GCP details found for %s\n", configName)
+			util.Fatal(fmt.Sprintf("No GCP details found for %s", configName))
 		}
 
 		requestBody := make(map[string]interface{})
@@ -57,12 +55,12 @@ var updateGCPEARCmd = &cobra.Command{
 
 		gcsFilePath, err := cmd.Flags().GetString("credentials-file-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(gcsFilePath) == 0 {
 			gcsCreds, err := util.GcpGetCredentialsAsMap()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			logrus.Debug("Updating GCP credentials\n")
 			hasUpdates = true
@@ -78,7 +76,7 @@ var updateGCPEARCmd = &cobra.Command{
 				requestBody)
 			return
 		}
-		logrus.Fatal(formatter.Colorize("No fields found to update\n", formatter.RedColor))
+		util.Fatal("No fields found to update")
 
 	},
 }

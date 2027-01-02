@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -65,7 +64,7 @@ func DescribeStorageConfigurationUtil(cmd *cobra.Command, commandCall, storageCo
 
 	storageName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	r = FilterStorageConfigs(r, storageName, storageCode)
 
@@ -80,8 +79,7 @@ func DescribeStorageConfigurationUtil(cmd *cobra.Command, commandCall, storageCo
 	}
 
 	if len(r) < 1 {
-		logrus.Fatalf(formatter.Colorize(
-			storageConfigNotFoundMessage(storageName, commandCall), formatter.RedColor))
+		util.Fatal(storageConfigNotFoundMessage(storageName, commandCall))
 	}
 
 	storageConfigCtx := formatter.Context{
@@ -96,11 +94,10 @@ func DescribeStorageConfigurationUtil(cmd *cobra.Command, commandCall, storageCo
 func DescribeStorageConfigurationValidation(cmd *cobra.Command) {
 	storageNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(storageNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize("No storage config name found to describe\n", formatter.RedColor))
+		util.Fatal("No storage config name found to describe")
 	}
 }

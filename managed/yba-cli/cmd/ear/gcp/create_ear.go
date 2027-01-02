@@ -8,12 +8,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/ear/earutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // createGCPEARCmd represents the ear command
@@ -36,32 +34,32 @@ var createGCPEARCmd = &cobra.Command{
 
 		configName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody["name"] = configName
 
 		gcsFilePath, err := cmd.Flags().GetString("credentials-file-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		var gcsCreds map[string]interface{}
 		if len(gcsFilePath) == 0 {
 			gcsCreds, err = util.GcpGetCredentialsAsMap()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 		} else {
 			gcsCreds, err = util.GcpGetCredentialsAsMapFromFilePath(gcsFilePath)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		requestBody[util.GCPConfigField] = gcsCreds
 
 		location, err := cmd.Flags().GetString("location")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(location) {
 			requestBody[util.GCPLocationIDField] = location
@@ -69,7 +67,7 @@ var createGCPEARCmd = &cobra.Command{
 
 		endpoint, err := cmd.Flags().GetString("endpoint")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(endpoint) {
 			requestBody[util.GCPKmsEndpointField] = endpoint
@@ -77,7 +75,7 @@ var createGCPEARCmd = &cobra.Command{
 
 		keyRingName, err := cmd.Flags().GetString("key-ring-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(keyRingName) {
 			requestBody[util.GCPKeyRingIDField] = keyRingName
@@ -85,7 +83,7 @@ var createGCPEARCmd = &cobra.Command{
 
 		cryptoKeyName, err := cmd.Flags().GetString("crypto-key-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(cryptoKeyName) {
 			requestBody[util.GCPCryptoKeyIDField] = cryptoKeyName
@@ -93,7 +91,7 @@ var createGCPEARCmd = &cobra.Command{
 
 		protectionLevel, err := cmd.Flags().GetString("protection-level")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(protectionLevel) {
 			requestBody[util.GCPProtectionLevelField] = strings.ToUpper(protectionLevel)

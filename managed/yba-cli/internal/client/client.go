@@ -77,12 +77,9 @@ func NewAuthAPIClient() (*AuthAPIClient, error) {
 	// If the host is empty, then tell the user to run the auth command.
 	// Need to check if current instance has a Yugabyte Anywhere installation.
 	if len(host) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No valid YugabyteDB Anywhere Host detected. "+
-					"Run \"yba auth\" or \"yba login\" to authenticate "+
-					"with YugabyteDB Anywhere or run the command with -H flag.\n",
-				formatter.RedColor))
+		util.Fatal("No valid YugabyteDB Anywhere Host detected. " +
+			"Run \"yba auth\" or \"yba login\" to authenticate " +
+			"with YugabyteDB Anywhere or run the command with -H flag.")
 	}
 	url, err := ParseURL(host)
 	if err != nil {
@@ -92,14 +89,11 @@ func NewAuthAPIClient() (*AuthAPIClient, error) {
 	apiToken := viper.GetString("apiToken")
 	// If the api token is empty, then tell the user to run the auth command.
 	if len(apiToken) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize(
-				fmt.Sprintf(
-					"No valid API token detected for YugabyteDB Anywhere on %s. "+
-						"Run \"yba auth\" or \"yba login\" to "+
-						"authenticate with YugabyteDB Anywhere or run the command with -a flag.\n",
-					host),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"No valid API token detected for YugabyteDB Anywhere on %s. "+
+				"Run \"yba auth\" or \"yba login\" to "+
+				"authenticate with YugabyteDB Anywhere or run the command with -a flag.\n",
+			host))
 	}
 
 	return NewAuthAPIClientInitialize(url, apiToken)
@@ -180,12 +174,12 @@ func NewAuthAPIClientInitialize(url *url.URL, apiToken string) (*AuthAPIClient, 
 func NewAuthAPIClientAndCustomer() *AuthAPIClient {
 	authAPI, err := NewAuthAPIClient()
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	authAPI.IsCLISupported()
 	err = authAPI.GetCustomerUUID()
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	return authAPI
 }
@@ -197,7 +191,7 @@ func ParseURL(host string) (*url.URL, error) {
 			fmt.Sprintf("You are using insecure api endpoint %s\n", host),
 			formatter.YellowColor,
 		)
-		logrus.Debugf(warning)
+		logrus.Debug(warning)
 	} else if !strings.HasPrefix(strings.ToLower(host), "https://") {
 		host = "https://" + host
 	}
@@ -255,17 +249,17 @@ func (a *AuthAPIClient) IsCLISupported() {
 	}
 	allowed, version, err := a.CheckValidYBAVersion(allowedVersions)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	if !allowed {
 		errMessage := fmt.Sprintf(
 			"YugabyteDB Anywhere CLI is not supported for YugabyteDB Anywhere Host version %s. "+
-				"Please use a version greater than or equal to Stable: %s, Preview: %s\n",
+				"Please use a version greater than or equal to Stable: %s, Preview: %s",
 			version,
 			allowedVersions.Stable,
 			allowedVersions.Preview)
-		logrus.Fatalln(formatter.Colorize(errMessage, formatter.RedColor))
+		util.Fatal(errMessage)
 	}
 
 	SetHostVersion(version)
@@ -283,18 +277,18 @@ func (a *AuthAPIClient) CheckValidYBAVersionForCommand(
 	}
 	allowed, version, err := a.CheckValidYBAVersion(minVersion)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	if !allowed {
 		errMessage := fmt.Sprintf(
 			"Command '%s' is not supported for YugabyteDB Anywhere Host version %s. "+
-				"Please use a version greater than or equal to Stable: %s, Preview: %s\n",
+				"Please use a version greater than or equal to Stable: %s, Preview: %s",
 			cmd,
 			version,
 			minVersion.Stable,
 			minVersion.Preview)
-		logrus.Fatalln(formatter.Colorize(errMessage, formatter.RedColor))
+		util.Fatal(errMessage)
 	}
 }
 

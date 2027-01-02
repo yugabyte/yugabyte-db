@@ -28,29 +28,24 @@ var updateAWSEARCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No encryption at rest config name found to update\n",
-					formatter.RedColor))
+			util.Fatal("No encryption at rest config name found to update")
 		}
 		isIAM, err := cmd.Flags().GetBool("use-iam-instance-profile")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		accessKeyID, err := cmd.Flags().GetString("access-key-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if isIAM && len(accessKeyID) > 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Cannot set both credentials and use-iam-instance-profile"+
-					"\n", formatter.RedColor))
+			util.Fatal("Cannot set both credentials and use-iam-instance-profile")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -58,16 +53,16 @@ var updateAWSEARCmd = &cobra.Command{
 
 		configName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		config, err := earutil.GetEARConfig(authAPI, configName, util.AWSEARType)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		aws := config.AWS
 		if aws == nil {
-			logrus.Fatalf("No AWS details found for %s\n", configName)
+			util.Fatal(fmt.Sprintf("No AWS details found for %s", configName))
 		}
 
 		requestBody := make(map[string]interface{})
@@ -76,11 +71,11 @@ var updateAWSEARCmd = &cobra.Command{
 
 		accessKeyID, err := cmd.Flags().GetString("access-key-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		secretAccessKey, err := cmd.Flags().GetString("secret-access-key")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(accessKeyID) &&
 			!util.IsEmptyString(secretAccessKey) {
@@ -94,7 +89,7 @@ var updateAWSEARCmd = &cobra.Command{
 		if isIAMFlagSet {
 			isIAM, err := cmd.Flags().GetBool("use-iam-instance-profile")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if isIAM {
 				logrus.Debug("Updating configuration to use IAM instance profile\n")
@@ -106,7 +101,7 @@ var updateAWSEARCmd = &cobra.Command{
 
 		endpoint, err := cmd.Flags().GetString("endpoint")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(endpoint) && strings.Compare(aws.EndPoint, endpoint) != 0 {
 			logrus.Debug("Updating AWS endpoint\n")
@@ -123,7 +118,7 @@ var updateAWSEARCmd = &cobra.Command{
 				requestBody)
 			return
 		}
-		logrus.Fatal(formatter.Colorize("No fields found to update\n", formatter.RedColor))
+		util.Fatal("No fields found to update")
 
 	},
 }

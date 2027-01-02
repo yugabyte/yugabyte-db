@@ -7,7 +7,6 @@ package aws
 import (
 	"fmt"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/ear/earutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -28,18 +27,16 @@ var createAWSEARCmd = &cobra.Command{
 		earutil.CreateEARValidation(cmd)
 		isIAM, err := cmd.Flags().GetBool("use-iam-instance-profile")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		accessKeyID, err := cmd.Flags().GetString("access-key-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if isIAM && len(accessKeyID) > 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Cannot set both credentials and use-iam-instance-profile"+
-					"\n", formatter.RedColor))
+			util.Fatal("Cannot set both credentials and use-iam-instance-profile")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -49,27 +46,27 @@ var createAWSEARCmd = &cobra.Command{
 
 		configName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody["name"] = configName
 
 		isIAM, err := cmd.Flags().GetBool("use-iam-instance-profile")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !isIAM {
 			accessKeyID, err := cmd.Flags().GetString("access-key-id")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			secretAccessKey, err := cmd.Flags().GetString("secret-access-key")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if len(accessKeyID) == 0 && len(secretAccessKey) == 0 {
 				awsCreds, err := util.AwsCredentialsFromEnv()
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				accessKeyID = awsCreds.AccessKeyID
 				secretAccessKey = awsCreds.SecretAccessKey
@@ -80,19 +77,19 @@ var createAWSEARCmd = &cobra.Command{
 
 		region, err := cmd.Flags().GetString("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(region) {
 			region, err = util.AWSRegionFromEnv()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		requestBody[util.AWSRegionEnv] = region
 
 		endpoint, err := cmd.Flags().GetString("endpoint")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(endpoint) {
 			requestBody[util.AWSEndpointEnv] = endpoint
@@ -100,19 +97,19 @@ var createAWSEARCmd = &cobra.Command{
 
 		cmkID, err := cmd.Flags().GetString("cmk-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(cmkID) {
 			requestBody[util.AWSCMKIDField] = cmkID
 		} else {
 			cmkPolicyFile, err := cmd.Flags().GetString("cmk-policy-file-path")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(cmkPolicyFile) {
 				cmkPolicy, err := util.ReadFileToString(cmkPolicyFile)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				requestBody[util.AWSCMKPolicyField] = cmkPolicy
 			}

@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -42,47 +41,47 @@ var createReleaseCmd = &cobra.Command{
 
 		version, err := cmd.Flags().GetString("version")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		releaseType, err := cmd.Flags().GetString("type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		ybType, err := cmd.Flags().GetString("yb-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		dateMsecs, err := cmd.Flags().GetInt64("date-msecs")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		notes, err := cmd.Flags().GetString("notes")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tag, err := cmd.Flags().GetString("tag")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		platform, err := cmd.Flags().GetString("platform")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		architecture, err := cmd.Flags().GetString("arch")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		fileID, err := cmd.Flags().GetString("file-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var sha256 string
@@ -90,13 +89,13 @@ var createReleaseCmd = &cobra.Command{
 		if !util.IsEmptyString(fileID) {
 			sha256, err = cmd.Flags().GetString("sha256")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 
 		url, err := cmd.Flags().GetString("url")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		artifact := ybaclient.Artifact{
@@ -125,12 +124,7 @@ var createReleaseCmd = &cobra.Command{
 
 		resourceUUID := rCreate.GetResourceUUID()
 		if util.IsEmptyString(resourceUUID) {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"An error occurred while adding YugabyteDB version.\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("An error occurred while adding YugabyteDB version.")
 		}
 
 		rGet, response, err := authAPI.GetNewRelease(resourceUUID).Execute()

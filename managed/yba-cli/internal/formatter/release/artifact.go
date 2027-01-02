@@ -66,14 +66,14 @@ func (a *ArtifactContext) Write(index int) error {
 	// Section 1
 	tmpl, err := a.startSubsection(defaultArtifact)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	a.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Artifact %d: Details", index+1), formatter.BlueColor)))
 	a.Output.Write([]byte("\n"))
 	if err := a.ContextFormat(tmpl, rc.Artifact); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	a.PostFormat(tmpl, NewArtifactContext())
@@ -83,11 +83,11 @@ func (a *ArtifactContext) Write(index int) error {
 	// Section 2: artifact details
 	tmpl, err = a.startSubsection(artifactDetails)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := a.ContextFormat(tmpl, rc.Artifact); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	a.PostFormat(tmpl, NewArtifactContext())
@@ -96,11 +96,11 @@ func (a *ArtifactContext) Write(index int) error {
 	// Section 4: artifact metadata
 	tmpl, err = a.startSubsection(artifactMetadata)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := a.ContextFormat(tmpl, rc.Artifact); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	a.PostFormat(tmpl, NewArtifactContext())

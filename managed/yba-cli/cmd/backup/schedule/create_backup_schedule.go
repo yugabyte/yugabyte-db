@@ -33,58 +33,38 @@ var createBackupScheduleCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		scheduleName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(scheduleName) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No schedule name specified to create a backup schedule\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No schedule name specified to create a backup schedule")
 		}
 
 		universeNameFlag, err := cmd.Flags().GetString("universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(universeNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No universe name found to create a backup schedule\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No universe name found to create a backup schedule")
 		}
 
 		storageConfigNameFlag, err := cmd.Flags().GetString("storage-config-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageConfigNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage config name found to create a backup schedule\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No storage config name found to create a backup schedule")
 		}
 
 		tableTypeFlag, err := cmd.Flags().GetString("table-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(tableTypeFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Table type not specified to create a backup schedule\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Table type not specified to create a backup schedule")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -93,12 +73,12 @@ var createBackupScheduleCmd = &cobra.Command{
 
 		scheduleName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeNameFlag, err := cmd.Flags().GetString("universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeListRequest := authAPI.ListUniverses()
@@ -110,14 +90,9 @@ var createBackupScheduleCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(fmt.Sprintf("Universe with name %s not found", universeNameFlag),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf("Universe with name %s not found", universeNameFlag))
 		} else if len(r) > 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("Multiple universes with same name %s found", universeNameFlag),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf("Multiple universes with same name %s found", universeNameFlag))
 		}
 
 		var universeUUID string
@@ -128,7 +103,7 @@ var createBackupScheduleCmd = &cobra.Command{
 		// filter by name
 		storageConfigName, err := cmd.Flags().GetString("storage-config-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		storageConfigListRequest := authAPI.GetListOfCustomerConfig()
@@ -157,12 +132,8 @@ var createBackupScheduleCmd = &cobra.Command{
 		rList = storageConfigsName
 
 		if len(rList) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No storage configurations with name: %s found\n",
-						storageConfigName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No storage configurations with name: %s found",
+				storageConfigName))
 			return
 		}
 
@@ -173,12 +144,12 @@ var createBackupScheduleCmd = &cobra.Command{
 
 		tableTypeFlag, err := cmd.Flags().GetString("table-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !strings.EqualFold(tableTypeFlag, "ysql") &&
 			!strings.EqualFold(tableTypeFlag, "ycql") &&
 			!strings.EqualFold(tableTypeFlag, "yedis") {
-			logrus.Fatalf(fmt.Sprintf("Table type provided %s is not supported", tableTypeFlag))
+			util.Fatal(fmt.Sprintf("Table type provided %s is not supported", tableTypeFlag))
 		}
 
 		var backupType string
@@ -192,28 +163,28 @@ var createBackupScheduleCmd = &cobra.Command{
 
 		useTablespaces, err := cmd.Flags().GetBool("use-tablespaces")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		sse, err := cmd.Flags().GetBool("sse")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var keyspaceTableList []ybaclient.KeyspaceTable
 		keyspaces, err := cmd.Flags().GetStringArray("keyspace-info")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		timeBeforeDeleteInMs, err := cmd.Flags().GetInt64("time-before-delete-in-ms")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		cronExpression, err := cmd.Flags().GetString("cron-expression")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var scheduleFrequencyInSecs int64
@@ -221,33 +192,28 @@ var createBackupScheduleCmd = &cobra.Command{
 			var err error
 			scheduleFrequencyInSecs, err = cmd.Flags().GetInt64("schedule-frequency-in-secs")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 
 		if scheduleFrequencyInSecs == 0 && util.IsEmptyString(cronExpression) {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Neither frequency of the schedule nor cron expression are provided",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Neither frequency of the schedule nor cron expression are provided")
 		}
 		frequencyTimeUnit := "MINUTES"
 
 		enableVerboseLogs, err := cmd.Flags().GetBool("enable-verbose-logs")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		parallelism, err := cmd.Flags().GetInt("parallelism")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		category, err := cmd.Flags().GetString("category")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		enablePitr := util.MustGetFlagBool(cmd, "enable-pitr")
@@ -279,7 +245,7 @@ var createBackupScheduleCmd = &cobra.Command{
 		incrementalBackupFrequencyInSecs, err := cmd.Flags().
 			GetInt64("incremental-backup-frequency-in-secs")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if incrementalBackupFrequencyInSecs > 0 {
@@ -312,7 +278,7 @@ var createBackupScheduleCmd = &cobra.Command{
 				))
 				err = authAPI.WaitForTask(taskUUID, msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof("The backup schedule %s on universe %s (%s) has been created\n",
@@ -340,7 +306,7 @@ var createBackupScheduleCmd = &cobra.Command{
 				// Execute backup schedule describe request
 				r, err := authAPI.ListBackupSchedulesRest(backupScheduleAPIQuery, "Create")
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 
 				// Check if backup schedules found
@@ -367,11 +333,8 @@ var createBackupScheduleCmd = &cobra.Command{
 			}
 
 			if len(backupSchedules) == 0 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						fmt.Sprintf("Backup schedule %s for universe %s (%s) not found",
-							scheduleName, universeNameFlag, universeUUID),
-						formatter.RedColor))
+				util.Fatal(fmt.Sprintf("Backup schedule %s for universe %s (%s) not found",
+					scheduleName, universeNameFlag, universeUUID))
 			}
 			backupScheduleCtx := formatter.Context{
 				Command: "create",
@@ -399,9 +362,7 @@ func buildKeyspaceTables(keyspaces []string) (res []ybaclient.KeyspaceTable) {
 		for _, keyspaceInfo := range strings.Split(keyspaceString, util.Separator) {
 			kvp := strings.Split(keyspaceInfo, "=")
 			if len(kvp) != 2 {
-				logrus.Fatalln(
-					formatter.Colorize("Incorrect format in keyspace description.",
-						formatter.RedColor))
+				util.Fatal("Incorrect format in keyspace description.")
 			}
 			key := kvp[0]
 			val := kvp[1]

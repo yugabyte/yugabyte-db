@@ -36,7 +36,7 @@ func ListTelemetryProviderUtil(
 	// filter by name
 	telemetryProviderName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	r := ListAndFilterTelemetryProviders(
@@ -69,7 +69,7 @@ func ListAndFilterTelemetryProviders(
 ) []util.TelemetryProvider {
 	r, err := authAPI.ListTelemetryProvidersRest(callSite, operation)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	rName := make([]util.TelemetryProvider, 0)
 	if !util.IsEmptyString(name) {

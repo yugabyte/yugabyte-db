@@ -83,7 +83,7 @@ func getTokenFromUserHidden() string {
 	fmt.Print("Enter your API token: ")
 	tokenBytes, err := term.ReadPassword(int(syscall.Stdin))
 	if err != nil {
-		logrus.Fatalf("Error reading token: %v\n", err)
+		util.Fatal(fmt.Sprintf("Error reading token: %v", err))
 	}
 	fmt.Println()
 	return strings.TrimSpace(string(tokenBytes))
@@ -92,7 +92,7 @@ func getTokenFromUserHidden() string {
 func validateSSOLoginCLISupport(baseURL *url.URL) {
 	authAPI, err := client.NewAuthAPIClientInitialize(baseURL, "")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	authAPI.CheckValidYBAVersionForCommand(
 		"yba oidc login",

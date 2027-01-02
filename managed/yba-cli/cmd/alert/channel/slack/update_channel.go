@@ -10,7 +10,6 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/channelutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // updateSlackChannelAlertCmd represents the ear command
@@ -32,7 +31,7 @@ var updateSlackChannelAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		alerts := channelutil.ListAndFilterAlertChannels(
 			authAPI,
@@ -43,12 +42,7 @@ var updateSlackChannelAlertCmd = &cobra.Command{
 		)
 
 		if len(alerts) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"No slack alert channels with name: "+name+" found\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No slack alert channels with name: " + name + " found")
 		}
 
 		alert := alerts[0]
@@ -58,7 +52,7 @@ var updateSlackChannelAlertCmd = &cobra.Command{
 
 		newName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(newName) {
 			hasUpdates = true
@@ -68,7 +62,7 @@ var updateSlackChannelAlertCmd = &cobra.Command{
 
 		username, err := cmd.Flags().GetString("username")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(username) {
 			hasUpdates = true
@@ -78,7 +72,7 @@ var updateSlackChannelAlertCmd = &cobra.Command{
 
 		webhookURL, err := cmd.Flags().GetString("webhook-url")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(webhookURL) {
 			hasUpdates = true
@@ -88,7 +82,7 @@ var updateSlackChannelAlertCmd = &cobra.Command{
 
 		iconURL, err := cmd.Flags().GetString("icon-url")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(iconURL) {
 			hasUpdates = true
@@ -113,7 +107,7 @@ var updateSlackChannelAlertCmd = &cobra.Command{
 				requestBody)
 			return
 		}
-		logrus.Fatal(formatter.Colorize("No fields found to update\n", formatter.RedColor))
+		util.Fatal("No fields found to update")
 	},
 }
 

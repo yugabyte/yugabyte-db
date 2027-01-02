@@ -61,13 +61,13 @@ func (fr *FullRoleContext) Write() error {
 	// Section 1
 	tmpl, err := fr.startSubsection(defaultRoleListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fr.Output.Write([]byte("\n"))
 	if err := fr.ContextFormat(tmpl, frc.Role); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewRoleContext())
@@ -76,12 +76,12 @@ func (fr *FullRoleContext) Write() error {
 	// Section 2: Role Details subSection 1
 	tmpl, err = fr.startSubsection(roleDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.subSection("Role Details")
 	if err := fr.ContextFormat(tmpl, frc.Role); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewRoleContext())
@@ -89,11 +89,11 @@ func (fr *FullRoleContext) Write() error {
 
 	tmpl, err = fr.startSubsection(roleDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fr.ContextFormat(tmpl, frc.Role); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewRoleContext())
@@ -103,7 +103,7 @@ func (fr *FullRoleContext) Write() error {
 	permissionDetails := fr.r.GetPermissionDetails()
 	permissionsPrereqLen := len(permissionDetails.GetPermissionList())
 	if permissionsPrereqLen > 0 {
-		logrus.Debugf("Number of permissions: %d", permissionsPrereqLen)
+		logrus.Debugf("Number of permissions: %d\n", permissionsPrereqLen)
 		fr.subSection("Permissions")
 		for i, v := range permissionDetails.GetPermissionList() {
 			permissionContext := *permissioninfo.NewPermissionContext()

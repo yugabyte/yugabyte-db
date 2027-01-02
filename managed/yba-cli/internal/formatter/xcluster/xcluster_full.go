@@ -65,13 +65,13 @@ func (fx *FullXClusterContext) Write() error {
 	// Section 1
 	tmpl, err := fx.startSubsection(defaultXClusterListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fx.Output.Write([]byte("\n"))
 	if err := fx.ContextFormat(tmpl, fxc.XCluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.PostFormat(tmpl, NewXClusterContext())
@@ -80,12 +80,12 @@ func (fx *FullXClusterContext) Write() error {
 	// Section 2: XCluster Details subSection 1
 	tmpl, err = fx.startSubsection(xClusterDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.subSection("XCluster Details")
 	if err := fx.ContextFormat(tmpl, fxc.XCluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.PostFormat(tmpl, NewXClusterContext())
@@ -94,11 +94,11 @@ func (fx *FullXClusterContext) Write() error {
 	// Section 2: XCluster Details subSection 2
 	tmpl, err = fx.startSubsection(xClusterDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fx.ContextFormat(tmpl, fxc.XCluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.PostFormat(tmpl, NewXClusterContext())
@@ -106,11 +106,11 @@ func (fx *FullXClusterContext) Write() error {
 
 	tmpl, err = fx.startSubsection(xClusterDetails5)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fx.ContextFormat(tmpl, fxc.XCluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.PostFormat(tmpl, NewXClusterContext())
@@ -118,18 +118,18 @@ func (fx *FullXClusterContext) Write() error {
 
 	tmpl, err = fx.startSubsection(xClusterDetails4)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fx.ContextFormat(tmpl, fxc.XCluster); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fx.PostFormat(tmpl, NewXClusterContext())
 	fx.Output.Write([]byte("\n"))
 
 	// TableDetailss subSection
-	logrus.Debugf("Number of Tables: %d", len(fx.x.GetTableDetails()))
+	logrus.Debugf("Number of Tables: %d\n", len(fx.x.GetTableDetails()))
 	fx.subSection("Tables")
 	for i, v := range fx.x.GetTableDetails() {
 		tableDetailsContext := *NewTableDetailContext()
@@ -140,7 +140,7 @@ func (fx *FullXClusterContext) Write() error {
 	}
 
 	// PITR Configurations
-	logrus.Debugf("Number of PITR Configs: %d", len(fx.x.GetPitrConfigs()))
+	logrus.Debugf("Number of PITR Configs: %d\n", len(fx.x.GetPitrConfigs()))
 	if len(fx.x.GetPitrConfigs()) > 0 {
 		fx.subSection("PITR Configurations")
 		for i, v := range fx.x.GetPitrConfigs() {
@@ -153,7 +153,7 @@ func (fx *FullXClusterContext) Write() error {
 	}
 
 	// Namespace Configurations
-	logrus.Debugf("Number of Namespace Configs: %d", len(fx.x.GetNamespaceDetails()))
+	logrus.Debugf("Number of Namespace Configs: %d\n", len(fx.x.GetNamespaceDetails()))
 	if len(fx.x.GetNamespaceDetails()) > 0 {
 		fx.subSection("Namespace Configurations")
 		for i, v := range fx.x.GetNamespaceDetails() {

@@ -244,8 +244,8 @@ check_consumer() {
     echo "Cannot create a Go workspace for $name." >&2
     return 1
   fi
-  # -vet=off: vet's printf check fails on the existing logrus.Fatalf(formatter.Colorize(...))
-  # calls, which has nothing to do with the client. -run "$3" picks the tests to run.
+  # -vet=off: a vet finding is not a client break, and PR lint vets yba-cli. -run "$3" picks
+  # the tests to run.
   if ! (cd "$dir" && GOWORK="$GOWORK_FILE" go build ./... \
     && GOWORK="$GOWORK_FILE" go test -count=1 -vet=off -run "$3" ./...) >"$GO_LOG" 2>&1; then
     grep -vE '^(ok|\?) ' "$GO_LOG" >&2

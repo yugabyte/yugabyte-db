@@ -26,16 +26,11 @@ var deleteBackupCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		backupInfoArray, err := cmd.Flags().GetStringArray("backup-info")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(backupInfoArray) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No backup info specified to delete backup(s)\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No backup info specified to delete backup(s)")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -43,7 +38,7 @@ var deleteBackupCmd = &cobra.Command{
 
 		backupInfoArray, err := cmd.Flags().GetStringArray("backup-info")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		deleteBackupParams := ybaclient.DeleteBackupParams{
@@ -56,7 +51,7 @@ var deleteBackupCmd = &cobra.Command{
 			util.FatalHTTPError(response, err, "Backup", "Delete")
 		}
 
-		logrus.Infof(
+		logrus.Info(
 			formatter.Colorize(
 				"The backups have been submitted for deletion.\n",
 				formatter.GreenColor),
@@ -74,9 +69,7 @@ func buildBackupInfo(backupInfos []string) []ybaclient.DeleteBackupInfo {
 		for _, backupDetailString := range strings.Split(backupInfo, ",") {
 			kvp := strings.Split(backupDetailString, "=")
 			if len(kvp) != 2 {
-				logrus.Fatalln(
-					formatter.Colorize("Incorrect format in backup info description.",
-						formatter.RedColor))
+				util.Fatal("Incorrect format in backup info description.")
 			}
 			key := kvp[0]
 			val := kvp[1]
@@ -85,9 +78,7 @@ func buildBackupInfo(backupInfos []string) []ybaclient.DeleteBackupInfo {
 				if !util.IsEmptyString(val) {
 					backupDetails["backup-uuid"] = val
 				} else {
-					logrus.Fatalf(
-						formatter.Colorize("Backup UUID cannot be empty",
-							formatter.RedColor))
+					util.Fatal("Backup UUID cannot be empty")
 				}
 			case "storage-config-uuid":
 				backupDetails["storage-config-uuid"] = ""

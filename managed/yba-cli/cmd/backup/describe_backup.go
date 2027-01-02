@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -29,16 +28,11 @@ var describeBackupCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		backupUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(backupUUID) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No backup UUID specified to describe backup\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No backup UUID specified to describe backup")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -46,7 +40,7 @@ var describeBackupCmd = &cobra.Command{
 
 		backupUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var limit int32 = 10
@@ -90,7 +84,7 @@ var describeBackupCmd = &cobra.Command{
 		backup.KMSConfigs, err = authAPI.GetListOfKMSConfigs(
 			"Backup", "Describe - Get KMS Configurations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if len(r.GetEntities()) > 0 && util.IsOutputType(formatter.TableFormatKey) {
@@ -103,11 +97,7 @@ var describeBackupCmd = &cobra.Command{
 		}
 
 		if len(r.GetEntities()) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No backups with UUID: %s found\n", backupUUID),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No backups with UUID: %s found", backupUUID))
 		}
 
 		backupCtx := formatter.Context{

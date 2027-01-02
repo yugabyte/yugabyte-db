@@ -62,14 +62,14 @@ func (u *UniverseContext) Write(index int) error {
 	// Section 1
 	tmpl, err := u.startSubsection(defaultUniverse)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	u.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Universe %d: Details", index+1), formatter.BlueColor)))
 	u.Output.Write([]byte("\n"))
 	if err := u.ContextFormat(tmpl, rc.Universe); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	u.PostFormat(tmpl, NewUniverseContext())

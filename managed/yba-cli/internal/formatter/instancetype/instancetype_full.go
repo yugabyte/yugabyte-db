@@ -59,13 +59,13 @@ func (fiT *FullInstanceTypesContext) Write() error {
 	// Section 1
 	tmpl, err := fiT.startSubsection(defaultFullInstanceTypesGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fiT.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fiT.Output.Write([]byte("\n"))
 	if err := fiT.ContextFormat(tmpl, fpc.InstanceTypes); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fiT.PostFormat(tmpl, NewInstanceTypesContext())
@@ -74,12 +74,12 @@ func (fiT *FullInstanceTypesContext) Write() error {
 	// Section 2: InstanceTypes Details subSection 1
 	tmpl, err = fiT.startSubsection(details)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fiT.subSection("Instance Type Details")
 	if err := fiT.ContextFormat(tmpl, fpc.InstanceTypes); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fiT.PostFormat(tmpl, NewInstanceTypesContext())
@@ -89,7 +89,7 @@ func (fiT *FullInstanceTypesContext) Write() error {
 	instanceTypeDetails := fiT.iT.GetInstanceTypeDetails()
 
 	if len(instanceTypeDetails.GetVolumeDetailsList()) != 0 {
-		logrus.Debugf("Number of Volumes: %d", len(instanceTypeDetails.GetVolumeDetailsList()))
+		logrus.Debugf("Number of Volumes: %d\n", len(instanceTypeDetails.GetVolumeDetailsList()))
 		fiT.subSection("Volumes")
 		for i, v := range instanceTypeDetails.GetVolumeDetailsList() {
 			volumeContext := *NewVolumeContext()

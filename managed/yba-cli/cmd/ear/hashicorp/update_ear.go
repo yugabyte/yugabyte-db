@@ -26,30 +26,25 @@ var updateHashicorpVaultEARCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No encryption at rest config name found to update\n",
-					formatter.RedColor))
+			util.Fatal("No encryption at rest config name found to update")
 		}
 
 		token, err := cmd.Flags().GetString("token")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		roleID, err := cmd.Flags().GetString("role-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(token) > 0 && len(roleID) > 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Cannot set both AppRole credentials and token"+
-					"\n", formatter.RedColor))
+			util.Fatal("Cannot set both AppRole credentials and token")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -57,16 +52,16 @@ var updateHashicorpVaultEARCmd = &cobra.Command{
 
 		configName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		config, err := earutil.GetEARConfig(authAPI, configName, util.HashicorpVaultEARType)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		hashicorp := config.Hashicorp
 		if hashicorp == nil {
-			logrus.Fatalf("No Hashicorp Vault details found for %s\n", configName)
+			util.Fatal(fmt.Sprintf("No Hashicorp Vault details found for %s", configName))
 		}
 
 		requestBody := make(map[string]interface{})
@@ -77,11 +72,11 @@ var updateHashicorpVaultEARCmd = &cobra.Command{
 
 		roleID, err := cmd.Flags().GetString("role-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		token, err := cmd.Flags().GetString("token")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if !util.IsEmptyString(roleID) {
@@ -99,7 +94,7 @@ var updateHashicorpVaultEARCmd = &cobra.Command{
 			hashicorp.HcVaultRoleID != "" {
 			namespace, err := cmd.Flags().GetString("auth-namespace")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(namespace) {
 				logrus.Debug("Updating Hashicorp Vault auth namespace\n")
@@ -108,7 +103,7 @@ var updateHashicorpVaultEARCmd = &cobra.Command{
 			}
 			secretID, err := cmd.Flags().GetString("secret-id")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(secretID) {
 				logrus.Debug("Updating Hashicorp Vault secret ID\n")
@@ -126,7 +121,7 @@ var updateHashicorpVaultEARCmd = &cobra.Command{
 				requestBody)
 			return
 		}
-		logrus.Fatal(formatter.Colorize("No fields found to update\n", formatter.RedColor))
+		util.Fatal("No fields found to update")
 
 	},
 }

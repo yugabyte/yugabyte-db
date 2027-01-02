@@ -7,7 +7,6 @@ package hashicorp
 import (
 	"fmt"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/ear/earutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -27,18 +26,16 @@ var createHashicorpVaultEARCmd = &cobra.Command{
 		earutil.CreateEARValidation(cmd)
 		token, err := cmd.Flags().GetString("token")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		roleID, err := cmd.Flags().GetString("role-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(token) > 0 && len(roleID) > 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Cannot set both AppRole credentials and token"+
-					"\n", formatter.RedColor))
+			util.Fatal("Cannot set both AppRole credentials and token")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -48,24 +45,24 @@ var createHashicorpVaultEARCmd = &cobra.Command{
 
 		configName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody["name"] = configName
 
 		roleID, err := cmd.Flags().GetString("role-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(roleID) {
 			token := ""
 			token, err = cmd.Flags().GetString("token")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(token) {
 				token, err = util.HashicorpVaultTokenFromEnv()
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			// set token here
@@ -73,11 +70,11 @@ var createHashicorpVaultEARCmd = &cobra.Command{
 		} else {
 			secretID, err := cmd.Flags().GetString("secret-id")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			namespace, err := cmd.Flags().GetString("auth-namespace")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			requestBody[util.HashicorpVaultRoleIDField] = roleID
 			if !util.IsEmptyString(secretID) {
@@ -90,26 +87,26 @@ var createHashicorpVaultEARCmd = &cobra.Command{
 
 		address, err := cmd.Flags().GetString("vault-address")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(address) {
 			address, err = util.HashicorpVaultAddressFromEnv()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		requestBody[util.HashicorpVaultAddressField] = address
 
 		engine, err := cmd.Flags().GetString("secret-engine")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(engine) {
 			requestBody[util.HashicorpVaultEngineField] = engine
 		}
 		keyName, err := cmd.Flags().GetString("key-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(keyName) {
 			requestBody[util.HashicorpVaultKeyNameField] = keyName
@@ -117,7 +114,7 @@ var createHashicorpVaultEARCmd = &cobra.Command{
 
 		mountPath, err := cmd.Flags().GetString("mount-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(mountPath) {
 			requestBody[util.HashicorpVaultMountPathField] = mountPath

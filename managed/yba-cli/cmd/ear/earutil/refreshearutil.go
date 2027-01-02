@@ -22,14 +22,11 @@ import (
 func RefreshEARValidation(cmd *cobra.Command) {
 	configNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(configNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No encryption at rest config name found to refresh\n",
-				formatter.RedColor))
+		util.Fatal("No encryption at rest config name found to refresh")
 	}
 }
 
@@ -45,14 +42,13 @@ func RefreshEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 
 	earNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	var earName string
 	if len(earNameFlag) > 0 {
 		earName = earNameFlag
 	} else {
-		logrus.Fatalln(
-			formatter.Colorize("No configuration name found to refresh\n", formatter.RedColor))
+		util.Fatal("No configuration name found to refresh")
 	}
 
 	kmsConfigsMap, response, err := authAPI.ListKMSConfigs().Execute()
@@ -65,7 +61,7 @@ func RefreshEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 		for _, kmsConfig := range kmsConfigsMap {
 			k, err := util.ConvertToKMSConfig(kmsConfig)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if strings.Compare(k.Name, earName) == 0 {
 				if earCode != "" {
@@ -83,16 +79,12 @@ func RefreshEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 	if len(r) < 1 {
 		errMessage := ""
 		if util.IsEmptyString(earCode) {
-			errMessage = fmt.Sprintf("No configurations with name: %s found\n", earName)
+			errMessage = fmt.Sprintf("No configurations with name: %s found", earName)
 		} else {
 			errMessage = fmt.Sprintf(
-				"No configurations with name: %s and type: %s found\n", earName, earCode)
+				"No configurations with name: %s and type: %s found", earName, earCode)
 		}
-		logrus.Fatalf(
-			formatter.Colorize(
-				errMessage,
-				formatter.RedColor,
-			))
+		util.Fatal(errMessage)
 	}
 
 	earUUID := r[0].ConfigUUID
@@ -110,12 +102,9 @@ func RefreshEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 
 		logrus.Infoln(msg + "\n")
 	} else {
-		logrus.Errorf(
-			formatter.Colorize(
-				fmt.Sprintf(
-					"An error occurred while refreshing configuration %s (%s)\n",
-					earName, earUUID),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while refreshing configuration %s (%s)",
+			earName, earUUID))
 	}
 
 	earCtx := formatter.Context{

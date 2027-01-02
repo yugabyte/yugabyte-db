@@ -188,7 +188,7 @@ func (c *Context) Write(sub SubContext, f SubFormat) error {
 
 	tmpl, err := c.ParseFormat()
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 
@@ -196,7 +196,7 @@ func (c *Context) Write(sub SubContext, f SubFormat) error {
 		return c.ContextFormat(tmpl, subContext)
 	}
 	if err := f(subFormat); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 

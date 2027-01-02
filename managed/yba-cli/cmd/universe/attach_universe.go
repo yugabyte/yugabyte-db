@@ -78,26 +78,21 @@ var attachUniverseCmd = &cobra.Command{
 
 		allowed, version, err := authAPI.NewAttachDetachYBAVersionCheck()
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if !allowed {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"YugabyteDB Anywhere version %s does not support attach/detach universe commands."+
-							" Upgrade to stable version %s.\n",
-						version,
-						util.YBAAllowNewAttachDetachMinStableVersion,
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"YugabyteDB Anywhere version %s does not support attach/detach universe commands."+
+					" Upgrade to stable version %s.\n",
+				version,
+				util.YBAAllowNewAttachDetachMinStableVersion,
+			))
 		}
 
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeListRequest := authAPI.ListUniverses()
@@ -114,19 +109,15 @@ var attachUniverseCmd = &cobra.Command{
 		}
 
 		if len(rList) > 0 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"Universe with name '%s' already exists. Cannot attach universe with duplicate name.\n",
-						universeName,
-					),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf(
+				"Universe with name '%s' already exists. Cannot attach universe with duplicate name.",
+				universeName,
+			))
 		}
 
 		path, err := cmd.Flags().GetString("path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		directoryPath := ""
@@ -144,7 +135,7 @@ var attachUniverseCmd = &cobra.Command{
 		} else {
 			directoryPath, _, err = util.GetCLIConfigDirectoryPath()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if len(directoryPath) == 0 {
 				directoryPath = "."
@@ -154,24 +145,18 @@ var attachUniverseCmd = &cobra.Command{
 		}
 
 		if _, err := os.Stat(specFilePath); os.IsNotExist(err) {
-			logrus.Fatalf(formatter.Colorize(
-				fmt.Sprintf("Specified spec file does not exist: %s\n", specFilePath),
-				formatter.RedColor,
-			))
+			util.Fatal(fmt.Sprintf("Specified spec file does not exist: %s", specFilePath))
 		}
 
 		sourceUniverseUUID, err := extractUniverseUUIDFromSpec(specFilePath)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(
-				fmt.Sprintf("Failed to extract universe UUID from spec file: %s\n", err.Error()),
-				formatter.RedColor,
-			))
+			util.Fatal(fmt.Sprintf("Failed to extract universe UUID from spec file: %s", err.Error()))
 		}
 
 		// Use the REST API from the internal client
 		err = authAPI.AttachUniverseRest(sourceUniverseUUID, specFilePath)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		logrus.Infof("The universe %s (%s) has been attached\n",

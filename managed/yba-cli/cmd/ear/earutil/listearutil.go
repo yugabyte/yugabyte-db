@@ -30,12 +30,12 @@ func ListEARUtil(cmd *cobra.Command, commandCall, earCode string) {
 
 	kmsConfigsList, err := authAPI.GetListOfKMSConfigs(callSite, "List")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	// filter by name and/or by ear code
 	earName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	kmsConfigs := KMSConfigNameAndCodeFilter(earName, earCode, kmsConfigsList)

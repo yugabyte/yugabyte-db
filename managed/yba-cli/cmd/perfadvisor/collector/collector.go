@@ -47,9 +47,8 @@ var describeCollectorCmd = &cobra.Command{
 
 		collectors, response, err := authAPI.ListAllPACollectors().Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(
+			util.FatalHTTPError(
 				response, err, "Perf Advisor Collector", "Describe")
-			logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
 		}
 		if len(collectors) < 1 {
 			if util.IsOutputType(formatter.TableFormatKey) {

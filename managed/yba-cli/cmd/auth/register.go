@@ -30,7 +30,7 @@ var RegisterCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		force, err := cmd.Flags().GetBool("force")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		var email, password, confirmPassword string
 		var name, code string
@@ -42,9 +42,7 @@ var RegisterCmd = &cobra.Command{
 			readerName := bufio.NewReader(os.Stdin)
 			inputName, err := readerName.ReadString('\n')
 			if err != nil {
-				logrus.Fatalln(
-					formatter.Colorize("Could not read name: "+err.Error()+"\n",
-						formatter.RedColor))
+				util.Fatal("Could not read name: " + err.Error())
 			}
 			name = strings.TrimSpace(inputName)
 
@@ -53,9 +51,7 @@ var RegisterCmd = &cobra.Command{
 			readerCode := bufio.NewReader(os.Stdin)
 			inputCode, err := readerCode.ReadString('\n')
 			if err != nil {
-				logrus.Fatalln(
-					formatter.Colorize("Could not read environment: "+err.Error()+"\n",
-						formatter.RedColor))
+				util.Fatal("Could not read environment: " + err.Error())
 			}
 			code = strings.TrimSpace(inputCode)
 			if len(code) == 0 {
@@ -66,9 +62,7 @@ var RegisterCmd = &cobra.Command{
 			fmt.Print("Enter email: ")
 			_, err = fmt.Scanln(&email)
 			if err != nil {
-				logrus.Fatalln(
-					formatter.Colorize("Could not read email: "+err.Error()+"\n",
-						formatter.RedColor))
+				util.Fatal("Could not read email: " + err.Error())
 			}
 
 			// Prompt for the password
@@ -78,9 +72,7 @@ var RegisterCmd = &cobra.Command{
 					"of the !@#$^&* (special) characters): ")
 			data, err = term.ReadPassword(int(os.Stdin.Fd()))
 			if err != nil {
-				logrus.Fatalln(
-					formatter.Colorize("Could not read password: "+err.Error()+"\n",
-						formatter.RedColor))
+				util.Fatal("Could not read password: " + err.Error())
 			}
 			password = string(data)
 
@@ -88,66 +80,50 @@ var RegisterCmd = &cobra.Command{
 			fmt.Print("Confirm entered password: ")
 			data, err = term.ReadPassword(int(os.Stdin.Fd()))
 			if err != nil {
-				logrus.Fatalln(
-					formatter.Colorize("Could not read password: "+err.Error()+"\n",
-						formatter.RedColor))
+				util.Fatal("Could not read password: " + err.Error())
 			}
 			confirmPassword = string(data)
 
 			if !strings.EqualFold(password, confirmPassword) {
-				logrus.Fatalln(
-					formatter.Colorize("Passwords do not match.\n",
-						formatter.RedColor))
+				util.Fatal("Passwords do not match.")
 			}
 
 		} else {
 			name, err = cmd.Flags().GetString("name")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			email, err = cmd.Flags().GetString("email")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			password, err = cmd.Flags().GetString("password")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			code, err = cmd.Flags().GetString("environment")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 
 		if util.IsEmptyString(name) {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Name cannot be empty.\n",
-					formatter.RedColor))
+			util.Fatal("Name cannot be empty.")
 		}
 
 		if util.IsEmptyString(email) {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Email cannot be empty.\n",
-					formatter.RedColor))
+			util.Fatal("Email cannot be empty.")
 		}
 
 		if util.IsEmptyString(password) {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Password cannot be empty.\n",
-					formatter.RedColor))
+			util.Fatal("Password cannot be empty.")
 		}
 
-		logrus.Infoln("\n")
+		logrus.Info("\n")
 
 		authAPI, err := ybaAuthClient.NewAuthAPIClientInitialize(url, "")
 		if err != nil {
-			logrus.Fatal(
-				formatter.Colorize(
-					err.Error()+"\n",
-					formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		req := ybaclient.CustomerRegisterFormData{
@@ -176,7 +152,7 @@ var RegisterCmd = &cobra.Command{
 
 		showToken, err := cmd.Flags().GetBool("show-api-token")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		InitializeAuthenticatedSession(url, r.GetApiToken(), showToken)

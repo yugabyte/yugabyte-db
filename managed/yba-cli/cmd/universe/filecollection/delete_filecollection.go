@@ -35,14 +35,12 @@ yba universe file-collection delete --name <universe-name> --uuid <collection-uu
 		uuid := util.MustGetFlagString(cmd, "uuid")
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, "FileCollectionOperation")
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 		}
 
@@ -55,13 +53,13 @@ yba universe file-collection delete --name <universe-name> --uuid <collection-uu
 			viper.GetBool("force"),
 		)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.FileCollectionOperation)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -69,17 +67,17 @@ yba universe file-collection delete --name <universe-name> --uuid <collection-uu
 
 		collectionUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		deleteFromDbNodes, err := cmd.Flags().GetBool("delete-from-db-nodes")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		deleteFromYba, err := cmd.Flags().GetBool("delete-from-yba")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		deleteRequest := authAPI.DeleteFileCollection(universeUUID, collectionUUID).

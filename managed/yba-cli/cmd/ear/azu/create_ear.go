@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/ear/earutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -30,18 +29,16 @@ var createAzureEARCmd = &cobra.Command{
 		earutil.CreateEARValidation(cmd)
 		isIAM, err := cmd.Flags().GetBool("use-managed-identity")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		clientSecret, err := cmd.Flags().GetString("client-secret")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if isIAM && len(clientSecret) > 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Cannot set both client-secret and use-managed-identity"+
-					"\n", formatter.RedColor))
+			util.Fatal("Cannot set both client-secret and use-managed-identity")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -51,18 +48,18 @@ var createAzureEARCmd = &cobra.Command{
 
 		configName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody["name"] = configName
 
 		clientID, err := cmd.Flags().GetString("client-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(clientID) {
 			clientID, _, err = util.AzureClientIDFromEnv()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 		}
@@ -70,12 +67,12 @@ var createAzureEARCmd = &cobra.Command{
 
 		tenantID, err := cmd.Flags().GetString("tenant-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(tenantID) {
 			tenantID, _, err = util.AzureTenantIDFromEnv()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 		}
@@ -83,18 +80,18 @@ var createAzureEARCmd = &cobra.Command{
 
 		isIAM, err := cmd.Flags().GetBool("use-managed-identity")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !isIAM {
 
 			clientSecret, err := cmd.Flags().GetString("client-secret")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if len(clientSecret) == 0 {
 				clientSecret, _, err = util.AzureClientSecretFromEnv()
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 
@@ -104,7 +101,7 @@ var createAzureEARCmd = &cobra.Command{
 
 		vaultURL, err := cmd.Flags().GetString("vault-url")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(vaultURL) {
 			requestBody[util.AzureVaultURLField] = vaultURL
@@ -112,7 +109,7 @@ var createAzureEARCmd = &cobra.Command{
 
 		keyName, err := cmd.Flags().GetString("key-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(keyName) {
 			requestBody[util.AzureKeyNameField] = keyName
@@ -120,7 +117,7 @@ var createAzureEARCmd = &cobra.Command{
 
 		keyAlgorithm, err := cmd.Flags().GetString("key-algorithm")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(keyAlgorithm) {
 			requestBody[util.AzureKeyAlgorithmField] = strings.ToUpper(keyAlgorithm)
@@ -129,19 +126,19 @@ var createAzureEARCmd = &cobra.Command{
 		if cmd.Flags().Changed("key-size") {
 			keySize, err := cmd.Flags().GetInt("key-size")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.AzureCheckKeySizeForAlgo(keySize, keyAlgorithm) {
 				requestBody[util.AzureKeySizeField] = keySize
 			} else {
-				logrus.Fatalf(formatter.Colorize("Invalid key size for algorithm\n", formatter.RedColor))
+				util.Fatal("Invalid key size for algorithm")
 			}
 		} else {
 			keySize := util.AzureGetDefaultKeySizeForAlgo(keyAlgorithm)
 			if keySize != 0 {
 				requestBody[util.AzureKeySizeField] = keySize
 			} else {
-				logrus.Fatalf(formatter.Colorize("Invalid key size for algorithm\n", formatter.RedColor))
+				util.Fatal("Invalid key size for algorithm")
 			}
 		}
 

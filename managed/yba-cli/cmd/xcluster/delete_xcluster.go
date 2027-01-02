@@ -29,18 +29,17 @@ var deleteXClusterCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(uuid) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No xcluster uuid found to delete\n", formatter.RedColor))
+			util.Fatal("No xcluster uuid found to delete")
 		}
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to delete %s: %s", "xcluster", uuid),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -48,12 +47,12 @@ var deleteXClusterCmd = &cobra.Command{
 
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		forceDelete, err := cmd.Flags().GetBool("force-delete")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rTask, response, err := authAPI.DeleteXClusterConfig(uuid).
@@ -74,7 +73,7 @@ var deleteXClusterCmd = &cobra.Command{
 					formatter.Colorize(uuid, formatter.GreenColor)))
 				err = authAPI.WaitForTask(rTask.GetTaskUUID(), msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof("The xcluster %s has been deleted\n",

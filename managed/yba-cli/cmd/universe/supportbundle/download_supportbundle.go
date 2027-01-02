@@ -28,14 +28,12 @@ var downloadSupportBundleUniverseCmd = &cobra.Command{
 		_ = util.MustGetFlagString(cmd, "uuid")
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.SupportBundleOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 
 		}
@@ -43,7 +41,7 @@ var downloadSupportBundleUniverseCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.SupportBundleOperation)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -51,7 +49,7 @@ var downloadSupportBundleUniverseCmd = &cobra.Command{
 
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		bundle, response, err := authAPI.GetSupportBundle(universeUUID, uuid).Execute()
@@ -60,32 +58,22 @@ var downloadSupportBundleUniverseCmd = &cobra.Command{
 		}
 
 		if bundle.GetBundleUUID() == "" {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"No support bundles with uuid: %s found for universe %s (%s)\n",
-						uuid,
-						universeName,
-						universeUUID,
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"No support bundles with uuid: %s found for universe %s (%s)",
+				uuid,
+				universeName,
+				universeUUID,
+			))
 		}
 
 		bundlePath := bundle.GetPath()
 		if len(bundlePath) == 0 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"Support bundle with uuid: %s is not available to download for universe %s (%s)\n",
-						uuid,
-						universeName,
-						universeUUID,
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"Support bundle with uuid: %s is not available to download for universe %s (%s)",
+				uuid,
+				universeName,
+				universeUUID,
+			))
 		}
 		fileName := filepath.Base(bundlePath)
 
@@ -96,7 +84,7 @@ var downloadSupportBundleUniverseCmd = &cobra.Command{
 
 		path, err := cmd.Flags().GetString("path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		directoryPath := ""
 		perms := fs.FileMode(0644)
@@ -106,7 +94,7 @@ var downloadSupportBundleUniverseCmd = &cobra.Command{
 		} else {
 			directoryPath, perms, err = util.GetCLIConfigDirectoryPath()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		if len(directoryPath) == 0 {
@@ -121,12 +109,7 @@ var downloadSupportBundleUniverseCmd = &cobra.Command{
 			)
 			err = os.WriteFile(filePath, []byte(rDownload), perms)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Error writing support bundle: "+err.Error()+"\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Error writing support bundle: " + err.Error())
 			}
 
 			logrus.Info(

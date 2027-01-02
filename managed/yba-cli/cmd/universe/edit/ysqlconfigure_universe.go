@@ -29,78 +29,67 @@ var editYSQLUniverseCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to edit\n", formatter.RedColor))
+			util.Fatal("No universe name found to edit")
 		}
 
 		ysql, err := cmd.Flags().GetString("ysql")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(ysql) {
 			ysql = strings.ToUpper(ysql)
 			if strings.Compare(ysql, util.EnableOpType) != 0 &&
 				strings.Compare(ysql, util.DisableOpType) != 0 {
-				logrus.Fatalf(
-					formatter.Colorize("Invalid ysql value\n", formatter.RedColor))
+				util.Fatal("Invalid ysql value")
 			}
 		}
 
 		ysqlAuth, err := cmd.Flags().GetString("ysql-auth")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(ysqlAuth) {
 			ysqlAuth = strings.ToUpper(ysqlAuth)
 			if strings.Compare(ysqlAuth, util.EnableOpType) != 0 &&
 				strings.Compare(ysqlAuth, util.DisableOpType) != 0 {
-				logrus.Fatalf(
-					formatter.Colorize("Invalid ysql-auth value\n", formatter.RedColor))
+				util.Fatal("Invalid ysql-auth value")
 			}
 		}
 		if strings.Compare(ysqlAuth, util.EnableOpType) == 0 ||
 			strings.Compare(ysqlAuth, util.DisableOpType) == 0 {
 			ysqlPassword, err := cmd.Flags().GetString("ysql-password")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(ysqlPassword) {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"YSQL password is required when enabling or disabling auth\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("YSQL password is required when enabling or disabling auth")
 			}
 		}
 
 		connectionPooling, err := cmd.Flags().GetString("connection-pooling")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(connectionPooling) {
 			connectionPooling = strings.ToUpper(connectionPooling)
 			if strings.Compare(connectionPooling, util.EnableOpType) != 0 &&
 				strings.Compare(connectionPooling, util.DisableOpType) != 0 {
-				logrus.Fatalf(
-					formatter.Colorize("Invalid connection-pooling value\n", formatter.RedColor))
+				util.Fatal("Invalid connection-pooling value")
 			}
 		}
 
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.UpgradeOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 
 		}
@@ -109,13 +98,13 @@ var editYSQLUniverseCmd = &cobra.Command{
 				util.UniverseType, universeName),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.EditOperation)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -123,12 +112,8 @@ var editYSQLUniverseCmd = &cobra.Command{
 		universeDetails := universe.GetUniverseDetails()
 		clusters := universeDetails.GetClusters()
 		if len(clusters) < 1 {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No clusters found in universe "+
-						universeName+" ("+universeUUID+")\n",
-					formatter.RedColor),
-			)
+			util.Fatal("No clusters found in universe " +
+				universeName + " (" + universeUUID + ")")
 		}
 
 		req := ybaclient.ConfigureYSQLFormData{}
@@ -139,7 +124,7 @@ var editYSQLUniverseCmd = &cobra.Command{
 
 		ysql, err := cmd.Flags().GetString("ysql")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(ysql) {
 			ysql = strings.ToUpper(ysql)
@@ -159,7 +144,7 @@ var editYSQLUniverseCmd = &cobra.Command{
 
 		ysqlAuth, err := cmd.Flags().GetString("ysql-auth")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(ysqlAuth) {
 			ysqlAuth = strings.ToUpper(ysqlAuth)
@@ -169,7 +154,7 @@ var editYSQLUniverseCmd = &cobra.Command{
 			}
 			ysqlPassword, err := cmd.Flags().GetString("ysql-password")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(ysqlPassword) {
 				req.SetYsqlPassword(ysqlPassword)
@@ -186,7 +171,7 @@ var editYSQLUniverseCmd = &cobra.Command{
 
 		connectionPooling, err := cmd.Flags().GetString("connection-pooling")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(connectionPooling) {
 			connectionPooling = strings.ToUpper(connectionPooling)
@@ -232,7 +217,7 @@ var editYSQLUniverseCmd = &cobra.Command{
 		if cmd.Flags().Changed("ysql-server-http-port") {
 			httpPort, err := cmd.Flags().GetInt32("ysql-server-http-port")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			logrus.Debugf("Setting YSQL Server HTTP Port to %d\n", httpPort)
 			ports.SetYsqlServerHttpPort(httpPort)
@@ -241,7 +226,7 @@ var editYSQLUniverseCmd = &cobra.Command{
 		if cmd.Flags().Changed("ysql-server-rpc-port") {
 			rpcPort, err := cmd.Flags().GetInt32("ysql-server-rpc-port")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			logrus.Debugf("Setting YSQL Server RPC Port to %d\n", rpcPort)
 			ports.SetYsqlServerRpcPort(rpcPort)
@@ -250,7 +235,7 @@ var editYSQLUniverseCmd = &cobra.Command{
 		if cmd.Flags().Changed("internal-ysql-server-rpc-port") {
 			rpcPort, err := cmd.Flags().GetInt32("internal-ysql-server-rpc-port")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			logrus.Debugf("Setting Internal YSQL Server RPC Port to %d\n", rpcPort)
 			ports.SetInternalYsqlServerRpcPort(rpcPort)

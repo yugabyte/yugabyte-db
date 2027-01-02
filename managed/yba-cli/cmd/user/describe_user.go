@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -28,12 +27,11 @@ var describeUserCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		emailFlag, err := cmd.Flags().GetString("email")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(emailFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No user email found to describe\n", formatter.RedColor))
+			util.Fatal("No user email found to describe")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -42,7 +40,7 @@ var describeUserCmd = &cobra.Command{
 		userListRequest := authAPI.ListUsers()
 		email, err := cmd.Flags().GetString("email")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rUsers, response, err := userListRequest.Execute()
@@ -73,11 +71,7 @@ var describeUserCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No users with email: %s found\n", email),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No users with email: %s found", email))
 		}
 
 		userCtx := formatter.Context{

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -24,14 +23,13 @@ func DescribeProviderUtil(cmd *cobra.Command, commandCall, providerCode string) 
 	providerListRequest := authAPI.GetListOfProviders()
 	providerNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	var providerName string
 	if len(providerNameFlag) > 0 {
 		providerName = providerNameFlag
 	} else {
-		logrus.Fatalln(
-			formatter.Colorize("No provider name found to describe\n", formatter.RedColor))
+		util.Fatal("No provider name found to describe")
 	}
 	providerListRequest = providerListRequest.Name(providerName)
 
@@ -58,11 +56,7 @@ func DescribeProviderUtil(cmd *cobra.Command, commandCall, providerCode string) 
 	}
 
 	if len(r) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf("No providers with name: %s found\n", providerName),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf("No providers with name: %s found", providerName))
 	}
 
 	providerCtx := formatter.Context{
@@ -77,11 +71,10 @@ func DescribeProviderUtil(cmd *cobra.Command, commandCall, providerCode string) 
 func DescribeProviderValidation(cmd *cobra.Command) {
 	providerNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(providerNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize("No provider name found to describe\n", formatter.RedColor))
+		util.Fatal("No provider name found to describe")
 	}
 }

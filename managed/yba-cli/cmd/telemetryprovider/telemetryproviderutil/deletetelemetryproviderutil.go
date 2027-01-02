@@ -32,7 +32,7 @@ func DeleteTelemetryProviderUtil(
 
 	telemetryProviderName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	r := ListAndFilterTelemetryProviders(
@@ -44,9 +44,7 @@ func DeleteTelemetryProviderUtil(
 	)
 
 	if len(r) < 1 {
-		logrus.Fatalf(formatter.Colorize(
-			fmt.Sprintf("No telemetry provider with name %s found\n", telemetryProviderName),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf("No telemetry provider with name %s found", telemetryProviderName))
 	}
 
 	telemetryProvider := r[0]
@@ -63,12 +61,9 @@ func DeleteTelemetryProviderUtil(
 
 		logrus.Infoln(msg + "\n")
 	} else {
-		logrus.Errorf(
-			formatter.Colorize(
-				fmt.Sprintf(
-					"An error occurred while removing telemetry provider %s (%s)\n",
-					telemetryProviderName, telemetryProviderUUID),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while removing telemetry provider %s (%s)",
+			telemetryProviderName, telemetryProviderUUID))
 	}
 }
 
@@ -77,14 +72,11 @@ func DeleteTelemetryProviderValidation(cmd *cobra.Command) {
 	viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 	telemetryProviderNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(telemetryProviderNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No telemetry provider name found to delete\n",
-				formatter.RedColor))
+		util.Fatal("No telemetry provider name found to delete")
 	}
 	err = util.ConfirmCommand(
 		fmt.Sprintf(
@@ -92,7 +84,7 @@ func DeleteTelemetryProviderValidation(cmd *cobra.Command) {
 			telemetryProviderNameFlag),
 		viper.GetBool("force"))
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }
 
@@ -100,12 +92,11 @@ func DeleteTelemetryProviderValidation(cmd *cobra.Command) {
 func VersionCheck(authAPI *ybaAuthClient.AuthAPIClient) {
 	allowed, version, err := authAPI.TelemetryProviderYBAVersionCheck()
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if !allowed {
-		logrus.Fatalf(formatter.Colorize(
-			fmt.Sprintf("Telemetry Provider operations below version %s (or on restricted"+
-				" versions) is not supported, currently on %s\n", util.YBAAllowTelemetryProviderMinStableVersion,
-				version), formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Telemetry Provider operations below version %s (or on restricted"+
+			" versions) is not supported, currently on %s\n", util.YBAAllowTelemetryProviderMinStableVersion,
+			version))
 	}
 }

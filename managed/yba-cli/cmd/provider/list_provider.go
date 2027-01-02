@@ -7,11 +7,9 @@ package provider
 import (
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/provider/providerutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 var listProviderCmd = &cobra.Command{
@@ -24,7 +22,7 @@ var listProviderCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		providerCode, err := cmd.Flags().GetString("code")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		providerutil.ListProviderUtil(cmd, "", strings.ToLower(providerCode))
 

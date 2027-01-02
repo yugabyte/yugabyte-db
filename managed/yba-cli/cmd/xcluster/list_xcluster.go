@@ -29,17 +29,16 @@ var listXClusterCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		sourceUniName, err := cmd.Flags().GetString("source-universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		targetUniName, err := cmd.Flags().GetString("target-universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(sourceUniName) ||
 			util.IsEmptyString(targetUniName) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Missing source or target universe name\n", formatter.RedColor))
+			util.Fatal("Missing source or target universe name")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -47,11 +46,11 @@ var listXClusterCmd = &cobra.Command{
 
 		sourceUniverseName, err := cmd.Flags().GetString("source-universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		targetUniverseName, err := cmd.Flags().GetString("target-universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		sourceUniverse, targetUniverse := GetSourceAndTargetXClusterUniverse(
@@ -60,27 +59,19 @@ var listXClusterCmd = &cobra.Command{
 		sourceDetails := sourceUniverse.GetUniverseDetails()
 		sourceXClusterConfigList := sourceDetails.GetSourceXClusterConfigs()
 		if len(sourceXClusterConfigList) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"No source xcluster found in universe: %s\n",
-						sourceUniverse.GetName(),
-					),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf(
+				"No source xcluster found in universe: %s",
+				sourceUniverse.GetName(),
+			))
 		}
 
 		targetDetails := targetUniverse.GetUniverseDetails()
 		targetXClusterConfigList := targetDetails.GetTargetXClusterConfigs()
 		if len(targetXClusterConfigList) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"No target xcluster found in universe: %s\n",
-						targetUniverse.GetName(),
-					),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf(
+				"No target xcluster found in universe: %s",
+				targetUniverse.GetName(),
+			))
 		}
 
 		xclusterUUIDs := util.FindCommonStringElements(
@@ -88,12 +79,8 @@ var listXClusterCmd = &cobra.Command{
 			targetXClusterConfigList,
 		)
 		if len(xclusterUUIDs) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No xclusters found between universes %s and %s\n",
-						sourceUniverse.GetName(), targetUniverse.GetName()),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No xclusters found between universes %s and %s",
+				sourceUniverse.GetName(), targetUniverse.GetName()))
 		}
 
 		r := make([]ybaclient.XClusterConfigGetResp, 0)

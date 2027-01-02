@@ -204,7 +204,7 @@ func buildClusters(
 			k8sTserverMemSize, err = util.GetFloat64SliceFromString(
 				k8sTserverMemSizeInterface.(string))
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		} else {
 			k8sTserverMemSize = k8sTserverMemSizeInterface.([]float64)
@@ -217,7 +217,7 @@ func buildClusters(
 			k8sTserverCPUCoreCount, err = util.GetFloat64SliceFromString(
 				k8sTserverCPUCoreCountInterface.(string))
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		} else {
 			k8sTserverCPUCoreCount = k8sTserverCPUCoreCountInterface.([]float64)
@@ -496,7 +496,7 @@ func buildClusters(
 	}
 	var k8sUniverseOverrides string
 	if len(k8sUniverseOverridesFilePath) > 0 {
-		logrus.Debug("Reading Helm Universe Overrides")
+		logrus.Debug("Reading Helm Universe Overrides\n")
 		k8sUniverseOverrides = util.YAMLtoString(k8sUniverseOverridesFilePath)
 	}
 
@@ -519,7 +519,7 @@ func buildClusters(
 	for _, k := range k8sAZOverridesFilePaths {
 		var k8sAZOverrides string
 		if len(k) > 0 {
-			logrus.Debug("Reading Helm AZ Overrides")
+			logrus.Debug("Reading Helm AZ Overrides\n")
 			k8sAZOverrides = util.YAMLtoString(k)
 		}
 		regionIndex := strings.Index(k8sAZOverrides, "\n")
@@ -548,7 +548,7 @@ func buildClusters(
 	} else {
 		masterGflagsMap := v1.GetStringMapString("master-gflags")
 		if len(masterGflagsMap) != 0 {
-			logrus.Debugf("Master GFlags from config file: %v", masterGflagsMap)
+			logrus.Debugf("Master GFlags from config file: %v\n", masterGflagsMap)
 			masterGFlags = masterGflagsMap
 		}
 	}
@@ -573,13 +573,13 @@ func buildClusters(
 	if !util.IsEmptyString(tserverGflagsString) {
 		if err := universeutil.ProcessTServerGFlagsFromString(
 			tserverGflagsString, &tserverGflagsMapOfMaps); err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	} else {
 		tserverGflags := v1.GetStringMap("tserver-gflags")
 		if len(tserverGflags) != 0 {
 			tserverGflagsMapOfMaps = universeutil.ProcessTServerGFlagsFromConfig(tserverGflags)
-			logrus.Debugf("TServer GFlags from config file: %v", tserverGflagsMapOfMaps)
+			logrus.Debugf("TServer GFlags from config file: %v\n", tserverGflagsMapOfMaps)
 		}
 	}
 
@@ -975,7 +975,7 @@ func getProviderType() {
 	// Lowercase the code, because the provider type checks compare it exactly.
 	providerType = strings.ToLower(v1.GetString("provider-code"))
 	if util.IsEmptyString(providerType) {
-		logrus.Fatalln(formatter.Colorize("No provider code found\n", formatter.RedColor))
+		util.Fatal("No provider code found")
 	}
 	if strings.Compare(providerType, "azure") == 0 || strings.Compare(providerType, "az") == 0 {
 		providerType = util.AzureProviderType
@@ -996,7 +996,7 @@ func buildKMSConfigs(authAPI *ybaAuthClient.AuthAPIClient) string {
 		"Create - Get KMS Configurations",
 	)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	cveKMSConfigName := v1.GetString("cloud-volume-encryption-kms-config")
@@ -1014,15 +1014,9 @@ func buildKMSConfigs(authAPI *ybaAuthClient.AuthAPIClient) string {
 					cveKMSConfigName,
 					formatter.Colorize(cveKMSConfigUUID, formatter.GreenColor)), " for cloud volume encryption\n")
 			} else if len(cveKMSConfigs) > 1 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						fmt.Sprintf("Multiple kms configurations with same name %s found", cveKMSConfigName),
-						formatter.RedColor))
+				util.Fatal(fmt.Sprintf("Multiple kms configurations with same name %s found", cveKMSConfigName))
 			} else {
-				logrus.Fatalf(formatter.Colorize(
-					fmt.Sprintf("No kms configurations with name: %s found\n", cveKMSConfigName),
-					formatter.RedColor,
-				))
+				util.Fatal(fmt.Sprintf("No kms configurations with name: %s found", cveKMSConfigName))
 			}
 		}
 	}
@@ -1042,15 +1036,9 @@ func buildKMSConfigs(authAPI *ybaAuthClient.AuthAPIClient) string {
 				),
 			), " for encryption at rest\n")
 		} else if len(earKMSConfigs) > 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("Multiple kms configurations with same name %s found", earKMSConfigName),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf("Multiple kms configurations with same name %s found", earKMSConfigName))
 		} else {
-			logrus.Fatalf(formatter.Colorize(
-				fmt.Sprintf("No kms configurations with name: %s found\n", earKMSConfigName),
-				formatter.RedColor,
-			))
+			util.Fatal(fmt.Sprintf("No kms configurations with name: %s found", earKMSConfigName))
 		}
 	}
 

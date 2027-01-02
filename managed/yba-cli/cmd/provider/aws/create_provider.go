@@ -33,38 +33,35 @@ var createAWSProviderCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		providerNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(providerNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to create\n", formatter.RedColor))
+			util.Fatal("No provider name found to create")
 		}
 		isIAM, err := cmd.Flags().GetBool("use-iam-instance-profile")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		accessKeyID, err := cmd.Flags().GetString("access-key-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if isIAM && len(accessKeyID) > 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Cannot set both credentials and use-iam-instance-profile"+
-					"\n", formatter.RedColor))
+			util.Fatal("Cannot set both credentials and use-iam-instance-profile")
 		}
 		regions, err := cmd.Flags().GetStringArray("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		zones, err := cmd.Flags().GetStringArray("zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if err := providerutil.ValidateCreateZoneRegions(regions, zones); err != nil {
-			logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -72,12 +69,12 @@ var createAWSProviderCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		allowed, version, err := authAPI.NewProviderYBAVersionCheck()
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		providerCode := util.AWSProviderType
 
@@ -85,27 +82,27 @@ var createAWSProviderCmd = &cobra.Command{
 
 		isIAM, err := cmd.Flags().GetBool("use-iam-instance-profile")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		hostedZoneID, err := cmd.Flags().GetString("hosted-zone-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		awsCloudInfo.SetAwsHostedZoneId(hostedZoneID)
 
 		if !isIAM {
 			accessKeyID, err := cmd.Flags().GetString("access-key-id")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			secretAccessKey, err := cmd.Flags().GetString("secret-access-key")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if len(accessKeyID) == 0 && len(secretAccessKey) == 0 {
 				awsCreds, err := util.AwsCredentialsFromEnv()
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				awsCloudInfo.SetAwsAccessKeyID(awsCreds.AccessKeyID)
 				awsCloudInfo.SetAwsAccessKeySecret(awsCreds.SecretAccessKey)
@@ -117,58 +114,58 @@ var createAWSProviderCmd = &cobra.Command{
 
 		airgapInstall, err := cmd.Flags().GetBool("airgap-install")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		ntpServers, err := cmd.Flags().GetStringArray("ntp-servers")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		keyPairName, err := cmd.Flags().GetString("custom-ssh-keypair-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		filePath, err := cmd.Flags().GetString("custom-ssh-keypair-file-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var sshFileContent string
 		if len(filePath) > 0 {
 			sshFileContentByte, err := os.ReadFile(filePath)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			sshFileContent = string(sshFileContentByte)
 		}
 
 		skipKeyValidateAndUpload, err := cmd.Flags().GetBool("skip-ssh-keypair-validation")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		regions, err := cmd.Flags().GetStringArray("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		zones, err := cmd.Flags().GetStringArray("zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		awsRegions := buildAWSRegions(regions, zones, allowed, version)
 
 		imageBundles, err := cmd.Flags().GetStringArray("image-bundle")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		regionOverrides, err := cmd.Flags().GetStringArray("image-bundle-region-override")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		awsImageBundles := buildAWSImageBundles(imageBundles, regionOverrides, len(awsRegions))
@@ -314,9 +311,7 @@ func init() {
 func buildAWSRegions(regionStrings, zoneStrings []string, allowed bool,
 	version string) (res []ybaclient.Region) {
 	if len(regionStrings) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one region is required per provider.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one region is required per provider.")
 	}
 	for _, regionString := range regionStrings {
 		region := providerutil.BuildRegionMapFromString(regionString, "")
@@ -350,9 +345,7 @@ func buildAWSZones(zoneStrings []string, regionName string) (res []ybaclient.Ava
 		zone := providerutil.BuildZoneMapFromString(zoneString, "")
 
 		if _, ok := zone["subnet"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize("Subnet not specified in zone info.\n",
-					formatter.RedColor))
+			util.Fatal("Subnet not specified in zone info.")
 		}
 
 		if strings.Compare(zone["region-name"], regionName) == 0 {
@@ -366,9 +359,7 @@ func buildAWSZones(zoneStrings []string, regionName string) (res []ybaclient.Ava
 		}
 	}
 	if len(res) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 	return res
 }
@@ -382,24 +373,18 @@ func buildAWSImageBundles(
 		bundle = providerutil.DefaultImageBundleValues(bundle)
 
 		if _, ok := bundle["ssh-user"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"SSH User not specified in image bundle.\n",
-					formatter.RedColor))
+			util.Fatal("SSH User not specified in image bundle.")
 		}
 
 		regionOverrides := buildAWSImageBundleRegionOverrides(regionOverrides, bundle["name"])
 
 		if len(regionOverrides) < numberOfRegions {
-			logrus.Fatalf(formatter.Colorize(
-				"Overrides must be provided for every region added.\n",
-				formatter.RedColor,
-			))
+			util.Fatal("Overrides must be provided for every region added.")
 		}
 
 		sshPort, err := providerutil.ImageBundleSSHPort(bundle)
 		if err != nil {
-			logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		defaultBundle, err := strconv.ParseBool(bundle["default"])

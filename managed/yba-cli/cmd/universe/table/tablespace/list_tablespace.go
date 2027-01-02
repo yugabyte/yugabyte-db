@@ -5,6 +5,7 @@
 package tablespace
 
 import (
+	"fmt"
 	"os"
 	"strings"
 
@@ -27,13 +28,11 @@ var listTablespaceCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(universeName) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to list tablespaces"+
-					"\n", formatter.RedColor))
+			util.Fatal("No universe name found to list tablespaces")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -43,7 +42,7 @@ var listTablespaceCmd = &cobra.Command{
 
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeListRequest = universeListRequest.Name(universeName)
 
@@ -53,7 +52,7 @@ var listTablespaceCmd = &cobra.Command{
 		}
 
 		if len(universeList) < 1 {
-			logrus.Fatalf("No universes with name: %s found\n", universeName)
+			util.Fatal(fmt.Sprintf("No universes with name: %s found", universeName))
 		}
 		selectedUniverse := universeList[0]
 		universeUUID := selectedUniverse.GetUniverseUUID()
@@ -65,7 +64,7 @@ var listTablespaceCmd = &cobra.Command{
 
 		tablespaceName, err := cmd.Flags().GetString("tablespace-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tablespaces := make([]ybaclient.TableSpaceInfo, 0)

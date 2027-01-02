@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 var createPITRCmd = &cobra.Command{
@@ -30,33 +28,18 @@ var createPITRCmd = &cobra.Command{
 		} else if strings.EqualFold(tableType, "ycql") {
 			tableType = util.YCQLWorkloadType
 		} else {
-			logrus.Fatalln(
-				formatter.Colorize(
-					fmt.Sprintf("Table type provided %s is not supported.", tableType),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf("Table type provided %s is not supported.", tableType))
 		}
 		retentionInSecs := util.MustGetFlagInt64(cmd, "retention-in-secs")
 		scheduleIntervalInSecs := util.MustGetFlagInt64(cmd, "schedule-interval-in-secs")
 		if scheduleIntervalInSecs <= 0 {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Schedule interval should be greater than 0.",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Schedule interval should be greater than 0.")
 		}
 		if retentionInSecs <= scheduleIntervalInSecs {
-			logrus.Fatalln(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"Retention period should be greater than %d.",
-						scheduleIntervalInSecs,
-					),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf(
+				"Retention period should be greater than %d.",
+				scheduleIntervalInSecs,
+			))
 		}
 		CreatePITRUtil(
 			cmd,

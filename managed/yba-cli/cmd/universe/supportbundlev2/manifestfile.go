@@ -167,7 +167,7 @@ func devopsHomeFromYbaConf(confPath string) string {
 		if util.IsEmptyString(value) || strings.HasPrefix(value, "$") {
 			continue
 		}
-		logrus.Debugf("Read yb.devops.home %s from %s", value, confPath)
+		logrus.Debugf("Read yb.devops.home %s from %s\n", value, confPath)
 		return value
 	}
 	return ""

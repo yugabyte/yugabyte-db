@@ -62,14 +62,14 @@ func (z *ZoneContext) Write(index int) error {
 	// Section 1
 	tmpl, err := z.startSubsection(defaultZone)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	z.Output.Write([]byte(formatter.Colorize(fmt.Sprintf(
 		"Zone %d: Details", index+1), formatter.RedColor)))
 	z.Output.Write([]byte("\n"))
 	if err := z.ContextFormat(tmpl, zc.Zone); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	z.PostFormat(tmpl, NewZoneContext())

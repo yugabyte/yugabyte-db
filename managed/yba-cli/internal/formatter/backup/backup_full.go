@@ -70,13 +70,13 @@ func (fb *FullBackupContext) Write() error {
 	// Section 1
 	tmpl, err := fb.startSubsection(defaultFullBackupGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fb.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fb.Output.Write([]byte("\n"))
 	if err := fb.ContextFormat(tmpl, fbc.Backup); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fb.PostFormat(tmpl, NewBackupContext())
@@ -85,11 +85,11 @@ func (fb *FullBackupContext) Write() error {
 	// Backup information
 	tmpl, err = fb.startSubsection(backupDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fb.ContextFormat(tmpl, fbc.Backup); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fb.PostFormat(tmpl, NewBackupContext())
@@ -97,11 +97,11 @@ func (fb *FullBackupContext) Write() error {
 
 	tmpl, err = fb.startSubsection(backupDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fb.ContextFormat(tmpl, fbc.Backup); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fb.PostFormat(tmpl, NewBackupContext())
@@ -109,11 +109,11 @@ func (fb *FullBackupContext) Write() error {
 
 	tmpl, err = fb.startSubsection(backupDetails3)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fb.ContextFormat(tmpl, fbc.Backup); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fb.PostFormat(tmpl, NewBackupContext())
@@ -121,7 +121,7 @@ func (fb *FullBackupContext) Write() error {
 
 	commonBackupInfo := fbc.Backup.b.GetCommonBackupInfo()
 	// Section 2: Keyspace details subSection 1
-	logrus.Debugf("Number of keyspaces: %d", len(commonBackupInfo.GetResponseList()))
+	logrus.Debugf("Number of keyspaces: %d\n", len(commonBackupInfo.GetResponseList()))
 	fb.subSection("Keyspace Details")
 	for i, v := range commonBackupInfo.GetResponseList() {
 		keyspaceLocationContext := *NewKeyspaceLocationContext()

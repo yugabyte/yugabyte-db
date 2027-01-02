@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/storageconfiguration/storageconfigurationutil"
@@ -28,14 +27,11 @@ var createGCSStorageConfigurationCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		storageNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage configuration name found to create\n",
-					formatter.RedColor))
+			util.Fatal("No storage configuration name found to create")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -43,12 +39,12 @@ var createGCSStorageConfigurationCmd = &cobra.Command{
 
 		storageName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		backupLocation, err := cmd.Flags().GetString("backup-location")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		storageCode := util.GCSStorageConfigType
@@ -58,7 +54,7 @@ var createGCSStorageConfigurationCmd = &cobra.Command{
 		}
 		isIAM, err := cmd.Flags().GetBool("use-gcp-iam")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if isIAM {
@@ -66,19 +62,19 @@ var createGCSStorageConfigurationCmd = &cobra.Command{
 		} else {
 			gcsFilePath, err := cmd.Flags().GetString("credentials-file-path")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			var gcsCreds string
 			if len(gcsFilePath) == 0 {
 				gcsCreds, err = util.GcpGetCredentialsAsString()
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 
 			} else {
 				gcsCreds, err = util.GcpGetCredentialsAsStringFromFilePath(gcsFilePath)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			data[util.GCSCredentialsJSON] = gcsCreds

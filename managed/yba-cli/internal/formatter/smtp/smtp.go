@@ -77,7 +77,7 @@ func Write(ctx formatter.Context, smtps []ybaclient.SmtpData) error {
 		for _, smtp := range smtps {
 			err := format(&Context{smtp: smtp})
 			if err != nil {
-				logrus.Debugf("Error rendering smtp: %v", err)
+				logrus.Debugf("Error rendering smtp: %v\n", err)
 				return err
 			}
 		}

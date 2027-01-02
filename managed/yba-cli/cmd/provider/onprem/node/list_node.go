@@ -27,13 +27,11 @@ var listNodesCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(providerName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to list node instances"+
-					"\n", formatter.RedColor))
+			util.Fatal("No provider name found to list node instances")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -41,7 +39,7 @@ var listNodesCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		providerListRequest := authAPI.GetListOfProviders()
 		providerListRequest = providerListRequest.Name(providerName).
@@ -51,11 +49,7 @@ var listNodesCmd = &cobra.Command{
 			util.FatalHTTPError(response, err, "Node Instance", "List - Fetch Provider")
 		}
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No on premises providers with name: %s found\n", providerName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No on premises providers with name: %s found", providerName))
 		}
 
 		providerUUID := r[0].GetUuid()

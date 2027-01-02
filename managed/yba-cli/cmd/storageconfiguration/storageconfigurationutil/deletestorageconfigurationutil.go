@@ -22,16 +22,14 @@ func DeleteStorageConfigurationValidation(cmd *cobra.Command) {
 	viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 	storageNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	var storageName string
 	if len(storageNameFlag) > 0 {
 		storageName = storageNameFlag
 	} else {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize("No storage configuration name found to delete\n",
-				formatter.RedColor))
+		util.Fatal("No storage configuration name found to delete")
 	}
 	err = util.ConfirmCommand(
 		fmt.Sprintf(
@@ -39,7 +37,7 @@ func DeleteStorageConfigurationValidation(cmd *cobra.Command) {
 			storageName),
 		viper.GetBool("force"))
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+		util.FatalErr(err)
 	}
 }
 
@@ -48,7 +46,7 @@ func DeleteStorageConfigurationUtil(cmd *cobra.Command, commandCall, storageCode
 
 	storageName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	storageConfigListRequest := authAPI.GetListOfCustomerConfig()
@@ -65,8 +63,7 @@ func DeleteStorageConfigurationUtil(cmd *cobra.Command, commandCall, storageCode
 	r = FilterStorageConfigs(r, storageName, storageCode)
 
 	if len(r) < 1 {
-		logrus.Fatalf(formatter.Colorize(
-			storageConfigNotFoundMessage(storageName, commandCall), formatter.RedColor))
+		util.Fatal(storageConfigNotFoundMessage(storageName, commandCall))
 	}
 
 	var storageUUID string
@@ -96,7 +93,7 @@ func DeleteStorageConfigurationUtil(cmd *cobra.Command, commandCall, storageCode
 				formatter.Colorize(storageName, formatter.GreenColor), storageUUID))
 			err = authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The storage configuration %s (%s) has been deleted\n",

@@ -29,7 +29,7 @@ var listBackupScheduleCmd = &cobra.Command{
 
 		universeName, err := cmd.Flags().GetString("universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeUUIDs := make([]string, 0)
@@ -42,14 +42,9 @@ var listBackupScheduleCmd = &cobra.Command{
 				util.FatalHTTPError(response, err, "Backup Schedule", "List - List Universes")
 			}
 			if len(r) < 1 {
-				logrus.Fatalf(
-					formatter.Colorize(fmt.Sprintf("Universe with name %s not found", universeName),
-						formatter.RedColor))
+				util.Fatal(fmt.Sprintf("Universe with name %s not found", universeName))
 			} else if len(r) > 1 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						fmt.Sprintf("Multiple universes with same name %s found", universeName),
-						formatter.RedColor))
+				util.Fatal(fmt.Sprintf("Multiple universes with same name %s found", universeName))
 			}
 			universeUUIDs = append(universeUUIDs, r[0].GetUniverseUUID())
 		}
@@ -87,7 +82,7 @@ var listBackupScheduleCmd = &cobra.Command{
 			// Execute backup schedule list request
 			r, err := authAPI.ListBackupSchedulesRest(backupScheduleAPIQuery, "List")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			// Check if backup schedules found
@@ -120,7 +115,7 @@ var listBackupScheduleCmd = &cobra.Command{
 				"List more entries",
 				viper.GetBool("force"))
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			offset += int32(len(r.GetEntities()))

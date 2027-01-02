@@ -67,14 +67,14 @@ func (ce *ConfigEntryContext) Write(index int) error {
 	// Section 1
 	tmpl, err := ce.startSubsection(defaultConfigEntry)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ce.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Config Entry %d: Details", index+1), formatter.BlueColor)))
 	ce.Output.Write([]byte("\n"))
 	if err := ce.ContextFormat(tmpl, cec.ConfigEntry); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ce.PostFormat(tmpl, NewConfigEntryContext())

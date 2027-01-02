@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -29,13 +28,10 @@ var describeBackupScheduleCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		scheduleName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(scheduleName) == 0 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No schedule name specified to describe schedule backup\n",
-					formatter.RedColor))
+			util.Fatal("No schedule name specified to describe schedule backup")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -43,12 +39,12 @@ var describeBackupScheduleCmd = &cobra.Command{
 
 		scheduleName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName, err := cmd.Flags().GetString("universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeUUIDs := make([]string, 0)
@@ -61,14 +57,9 @@ var describeBackupScheduleCmd = &cobra.Command{
 				util.FatalHTTPError(response, err, "Backup Schedule", "List - List Universes")
 			}
 			if len(r) < 1 {
-				logrus.Fatalf(
-					formatter.Colorize(fmt.Sprintf("Universe with name %s not found", universeName),
-						formatter.RedColor))
+				util.Fatal(fmt.Sprintf("Universe with name %s not found", universeName))
 			} else if len(r) > 1 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						fmt.Sprintf("Multiple universes with same name %s found", universeName),
-						formatter.RedColor))
+				util.Fatal(fmt.Sprintf("Multiple universes with same name %s found", universeName))
 			}
 			universeUUIDs = append(universeUUIDs, r[0].GetUniverseUUID())
 		}
@@ -99,7 +90,7 @@ var describeBackupScheduleCmd = &cobra.Command{
 			// Execute backup schedule describe request
 			r, err := authAPI.ListBackupSchedulesRest(backupScheduleAPIQuery, "Describe")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			// Check if backup schedules found
@@ -134,14 +125,10 @@ var describeBackupScheduleCmd = &cobra.Command{
 		}
 
 		if len(backupSchedules) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No schedule with name: %s for universe %s found\n",
-						scheduleName,
-						universeName,
-					),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No schedule with name: %s for universe %s found",
+				scheduleName,
+				universeName,
+			))
 		}
 
 		backupScheduleCtx := formatter.Context{

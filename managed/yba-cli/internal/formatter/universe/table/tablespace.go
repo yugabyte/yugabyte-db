@@ -68,7 +68,7 @@ func TablespaceWrite(ctx formatter.Context, tables []ybaclient.TableSpaceInfo) e
 		for _, table := range tables {
 			err := format(&TablespaceContext{t: table})
 			if err != nil {
-				logrus.Debugf("Error rendering table: %v", err)
+				logrus.Debugf("Error rendering table: %v\n", err)
 				return err
 			}
 		}

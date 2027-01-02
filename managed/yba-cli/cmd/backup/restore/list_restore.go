@@ -28,12 +28,12 @@ var listRestoreCmd = &cobra.Command{
 
 		universeUUIDs, err := cmd.Flags().GetString("universe-uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeNames, err := cmd.Flags().GetString("universe-names")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		restoreCtx := formatter.Context{
@@ -109,7 +109,7 @@ var listRestoreCmd = &cobra.Command{
 				"List more entries",
 				force)
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			offset += int32(len(r.GetEntities()))

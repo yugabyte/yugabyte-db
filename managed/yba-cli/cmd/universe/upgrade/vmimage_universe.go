@@ -30,25 +30,22 @@ var upgradeVMImageCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to upgrade\n", formatter.RedColor))
+			util.Fatal("No universe name found to upgrade")
 		}
 
 		// universeutil.Validations before vm image upgrade operation
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.UpgradeOperation)
 			if err != nil {
-				logrus.Fatal(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 
 		}
@@ -57,18 +54,18 @@ var upgradeVMImageCmd = &cobra.Command{
 				util.UniverseType, universeName),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		primaryLinuxVersionName, err := cmd.Flags().GetString("primary-linux-version")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		imageBundleInfo := make([]ybaclient.ImageBundleUpgradeInfo, 0)
@@ -78,12 +75,8 @@ var upgradeVMImageCmd = &cobra.Command{
 		universeDetails := universe.GetUniverseDetails()
 		clusters := universeDetails.GetClusters()
 		if len(clusters) < 1 {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No clusters found in universe "+
-						universeName+" ("+universeUUID+")\n",
-					formatter.RedColor),
-			)
+			util.Fatal("No clusters found in universe " +
+				universeName + " (" + universeUUID + ")")
 		}
 
 		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
@@ -100,7 +93,7 @@ var upgradeVMImageCmd = &cobra.Command{
 		providerImageBundles := provider.GetImageBundles()
 		if len(providerImageBundles) == 0 {
 			err := fmt.Errorf("no image bundles found for provider %s", provider.GetName())
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		for _, im := range providerImageBundles {
@@ -114,31 +107,29 @@ var upgradeVMImageCmd = &cobra.Command{
 		}
 
 		if len(imageBundleInfo) == 0 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"The provided linux version name cannot be found\n", formatter.RedColor))
+			util.Fatal("The provided linux version name cannot be found")
 		}
 
 		if len(clusters) > 1 {
 			inheritFromPrimary, err := cmd.Flags().GetBool("inherit-from-primary")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			rrCluster, rrIndex := util.FindClusterByType(clusters, util.ReadReplicaClusterType)
 
 			if rrIndex < 0 {
 				err := fmt.Errorf(
-					"No read replica cluster found in universe %s (%s)\n",
+					"No read replica cluster found in universe %s (%s)",
 					universeName, universeUUID,
 				)
-				logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			rrImageBundle := ""
 			if !inheritFromPrimary {
 				rrLinuxVersionName, err := cmd.Flags().GetString("rr-linux-version")
 				if err != nil {
-					logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				for _, im := range providerImageBundles {
 					if strings.Compare(im.GetName(), rrLinuxVersionName) == 0 {
@@ -146,10 +137,7 @@ var upgradeVMImageCmd = &cobra.Command{
 					}
 				}
 				if len(rrImageBundle) == 0 {
-					logrus.Fatal(
-						formatter.Colorize(
-							"The provided linux version name cannot be found\n",
-							formatter.RedColor))
+					util.Fatal("The provided linux version name cannot be found")
 				}
 			} else {
 				rrImageBundle = primaryResultImageBundle
@@ -162,12 +150,12 @@ var upgradeVMImageCmd = &cobra.Command{
 
 		masterDelay, err := cmd.Flags().GetInt32("delay-between-master-servers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tserverDelay, err := cmd.Flags().GetInt32("delay-between-tservers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		req := ybaclient.VMImageUpgradeParams{

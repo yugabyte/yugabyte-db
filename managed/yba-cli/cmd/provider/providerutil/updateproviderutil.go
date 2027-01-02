@@ -44,7 +44,7 @@ func WaitForUpdateProviderTask(
 				formatter.Colorize(providerName, formatter.GreenColor), providerUUID))
 			err = authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The provider %s (%s) has been updated\n",
@@ -84,9 +84,7 @@ func BuildZoneMapFromString(
 	for _, zoneInfo := range strings.Split(zoneString, util.Separator) {
 		kvp := strings.Split(zoneInfo, "=")
 		if len(kvp) != 2 {
-			logrus.Fatalln(
-				formatter.Colorize("Incorrect format in zone description\n",
-					formatter.RedColor))
+			util.Fatal("Incorrect format in zone description")
 		}
 		key := kvp[0]
 		val := kvp[1]
@@ -180,10 +178,7 @@ func BuildZoneMapFromString(
 		} else {
 			callsite = fmt.Sprintf("%s-zone", operation)
 		}
-		logrus.Fatalln(
-			formatter.Colorize(
-				fmt.Sprintf("Name not specified in %s.\n", callsite),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Name not specified in %s.", callsite))
 	}
 	if _, ok := zone["region-name"]; !ok {
 		callsite := ""
@@ -192,10 +187,7 @@ func BuildZoneMapFromString(
 		} else {
 			callsite = fmt.Sprintf("%s-zone", operation)
 		}
-		logrus.Fatalln(
-			formatter.Colorize(
-				fmt.Sprintf("Region name not specified in %s.\n", callsite),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Region name not specified in %s.", callsite))
 	}
 	return zone
 }
@@ -224,9 +216,7 @@ func buildRegionMapFromString(
 	for _, regionInfo := range strings.Split(regionString, util.Separator) {
 		kvp := strings.Split(regionInfo, "=")
 		if len(kvp) != 2 {
-			logrus.Fatalln(
-				formatter.Colorize("Incorrect format in region description.\n",
-					formatter.RedColor))
+			util.Fatal("Incorrect format in region description.")
 		}
 		key := kvp[0]
 		val := kvp[1]
@@ -361,10 +351,7 @@ func buildRegionMapFromString(
 		} else {
 			callsite = fmt.Sprintf("%s-zone", operation)
 		}
-		logrus.Fatalln(
-			formatter.Colorize(
-				fmt.Sprintf("Name not specified in %s.\n", callsite),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Name not specified in %s.", callsite))
 	}
 	return region
 }
@@ -377,9 +364,7 @@ func BuildImageBundleMapFromString(
 	for _, ibInfo := range strings.Split(imageBundleString, util.Separator) {
 		kvp := strings.Split(ibInfo, "=")
 		if len(kvp) != 2 {
-			logrus.Fatalln(
-				formatter.Colorize("Incorrect format in image bundle description.\n",
-					formatter.RedColor))
+			util.Fatal("Incorrect format in image bundle description.")
 		}
 		key := kvp[0]
 		val := kvp[1]
@@ -438,17 +423,11 @@ func BuildImageBundleMapFromString(
 	}
 	if strings.Compare(operation, "add") == 0 {
 		if _, ok := imageBundle["name"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Name not specified in image bundle.\n",
-					formatter.RedColor))
+			util.Fatal("Name not specified in image bundle.")
 		}
 	} else if strings.Compare(operation, "edit") == 0 {
 		if _, ok := imageBundle["uuid"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Image bundle uuid not specified in image bundle.\n",
-					formatter.RedColor))
+			util.Fatal("Image bundle uuid not specified in image bundle.")
 		}
 	}
 
@@ -463,9 +442,7 @@ func BuildImageBundleRegionOverrideMapFromString(
 	for _, o := range strings.Split(regionString, util.Separator) {
 		kvp := strings.Split(o, "=")
 		if len(kvp) != 2 {
-			logrus.Fatalln(
-				formatter.Colorize("Incorrect format in image bundle description.\n",
-					formatter.RedColor))
+			util.Fatal("Incorrect format in image bundle description.")
 		}
 		key := kvp[0]
 		val := kvp[1]
@@ -500,25 +477,16 @@ func BuildImageBundleRegionOverrideMapFromString(
 	}
 	if strings.Compare(operation, "add") == 0 {
 		if _, ok := override["name"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Name not specified in image bundle region override.\n",
-					formatter.RedColor))
+			util.Fatal("Name not specified in image bundle region override.")
 		}
 	} else if strings.Compare(operation, "edit") == 0 {
 		if _, ok := override["uuid"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Image bundle uuid not specified in image bundle region override.\n",
-					formatter.RedColor))
+			util.Fatal("Image bundle uuid not specified in image bundle region override.")
 		}
 	}
 
 	if _, ok := override["region-name"]; !ok {
-		logrus.Fatalln(
-			formatter.Colorize(
-				"Region Name not specified in image bundle region override.\n",
-				formatter.RedColor))
+		util.Fatal("Region Name not specified in image bundle region override.")
 	}
 
 	return override

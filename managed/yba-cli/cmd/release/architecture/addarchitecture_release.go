@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -40,7 +39,7 @@ var addArchitectureReleaseCmd = &cobra.Command{
 
 		version, err := cmd.Flags().GetString("version")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		releasesListRequest := authAPI.ListNewReleases()
@@ -59,28 +58,24 @@ var addArchitectureReleaseCmd = &cobra.Command{
 		}
 
 		if len(requestedReleaseList) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No YugabyteDB version: %s found\n", version),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No YugabyteDB version: %s found", version))
 		}
 
 		requestedRelease := requestedReleaseList[0]
 
 		platform, err := cmd.Flags().GetString("platform")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		architecture, err := cmd.Flags().GetString("arch")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		fileID, err := cmd.Flags().GetString("file-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var sha256 string
@@ -88,13 +83,13 @@ var addArchitectureReleaseCmd = &cobra.Command{
 		if !util.IsEmptyString(fileID) {
 			sha256, err = cmd.Flags().GetString("sha256")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 
 		url, err := cmd.Flags().GetString("url")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		artifact := ybaclient.Artifact{
@@ -131,13 +126,10 @@ var addArchitectureReleaseCmd = &cobra.Command{
 		)
 
 		if !updateResult.GetSuccess() {
-			logrus.Errorf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while updating YugabyteDB version %s (%s)\n",
-						formatter.Colorize(version, formatter.GreenColor),
-						requestedRelease.GetReleaseUuid()),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while updating YugabyteDB version %s (%s)",
+				formatter.Colorize(version, formatter.GreenColor),
+				requestedRelease.GetReleaseUuid()))
 
 		}
 

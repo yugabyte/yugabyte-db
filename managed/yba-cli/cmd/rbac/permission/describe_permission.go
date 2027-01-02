@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -29,12 +28,11 @@ var describePermissionCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		permissionNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(permissionNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No permission name found to describe\n", formatter.RedColor))
+			util.Fatal("No permission name found to describe")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -53,7 +51,7 @@ var describePermissionCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(name) {
 			for _, p := range rList {
@@ -77,11 +75,7 @@ var describePermissionCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No permissions with name: %s found\n", name),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No permissions with name: %s found", name))
 		}
 
 		permissionCtx := formatter.Context{

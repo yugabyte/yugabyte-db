@@ -82,7 +82,7 @@ func Write(
 			})
 
 			if err != nil {
-				logrus.Debugf("Error rendering releases: %v", err)
+				logrus.Debugf("Error rendering releases: %v\n", err)
 				return err
 			}
 		}

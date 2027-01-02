@@ -82,7 +82,7 @@ func Write(
 			})
 
 			if err != nil {
-				logrus.Debugf("Error rendering extract metadatas: %v", err)
+				logrus.Debugf("Error rendering extract metadatas: %v\n", err)
 				return err
 			}
 		}

@@ -28,29 +28,19 @@ var createHAInstanceCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		instanceIP, err := cmd.Flags().GetString("ip")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configUUID) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Config UUID is required to create HA instance\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Config UUID is required to create HA instance")
 		}
 		if util.IsEmptyString(instanceIP) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"IP Address of Instance is required to create HA instance\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("IP Address of Instance is required to create HA instance")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -58,19 +48,19 @@ var createHAInstanceCmd = &cobra.Command{
 
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		instanceIP, err := cmd.Flags().GetString("ip")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		isLeader, err := cmd.Flags().GetBool("is-leader")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		isLocal, err := cmd.Flags().GetBool("is-local")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		formData := ybaclient.PlatformInstanceFormData{

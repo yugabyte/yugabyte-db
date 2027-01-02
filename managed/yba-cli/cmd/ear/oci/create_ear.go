@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/ear/earutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -34,7 +33,7 @@ var createOCIEARCmd = &cobra.Command{
 		earutil.CreateEARValidation(cmd)
 		authType, err := cmd.Flags().GetString("auth-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		authType = strings.ToUpper(authType)
 		switch authType {
@@ -48,29 +47,21 @@ var createOCIEARCmd = &cobra.Command{
 			}
 			if len(missing) > 0 {
 				cmd.Help()
-				logrus.Fatalln(formatter.Colorize(
-					fmt.Sprintf("Missing required values for API_KEY auth-type: %s\n",
-						strings.Join(missing, ", ")),
-					formatter.RedColor))
+				util.Fatal(fmt.Sprintf("Missing required values for API_KEY auth-type: %s",
+					strings.Join(missing, ", ")))
 			}
 		case util.OCIAuthTypeInstancePrincipal:
 			if apiKeyFlagsSetCount(cmd) > 0 {
 				cmd.Help()
-				logrus.Fatalln(formatter.Colorize(
-					"API key flags cannot be set with INSTANCE_PRINCIPAL auth-type\n",
-					formatter.RedColor))
+				util.Fatal("API key flags cannot be set with INSTANCE_PRINCIPAL auth-type")
 			}
 		default:
 			cmd.Help()
-			logrus.Fatalln(formatter.Colorize(
-				"Invalid --auth-type. Allowed values: API_KEY, INSTANCE_PRINCIPAL\n",
-				formatter.RedColor))
+			util.Fatal("Invalid --auth-type. Allowed values: API_KEY, INSTANCE_PRINCIPAL")
 		}
 		if util.IsEmptyString(valueFromFlagOrEnv(cmd, "region", util.OCIRegionEnv)) {
 			cmd.Help()
-			logrus.Fatalln(formatter.Colorize(
-				fmt.Sprintf("Missing required value: --region (or %s)\n", util.OCIRegionEnv),
-				formatter.RedColor))
+			util.Fatal(fmt.Sprintf("Missing required value: --region (or %s)", util.OCIRegionEnv))
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -125,26 +116,26 @@ func runCreateOCIEAR(cmd *cobra.Command) {
 
 	configName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	authType, err := cmd.Flags().GetString("auth-type")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	authType = strings.ToUpper(authType)
 
 	vaultID, err := cmd.Flags().GetString("vault-id")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	region := valueFromFlagOrEnv(cmd, "region", util.OCIRegionEnv)
 	compartmentID, err := cmd.Flags().GetString("compartment-id")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	keyName, err := cmd.Flags().GetString("key-name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	requestBody := map[string]interface{}{
@@ -161,7 +152,7 @@ func runCreateOCIEAR(cmd *cobra.Command) {
 		requestBody[util.OCIFingerprintField] = apiKeyValueFromFlagOrEnv(cmd, "fingerprint")
 		privateKey, err := readPrivateKey(apiKeyValueFromFlagOrEnv(cmd, "private-key-file-path"))
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody[util.OCIPrivateKeyContentField] = privateKey
 	}
@@ -194,7 +185,7 @@ var apiKeyEnvNames = map[string]string{
 func valueFromFlagOrEnv(cmd *cobra.Command, flagName, envName string) string {
 	value, err := cmd.Flags().GetString(flagName)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if !util.IsEmptyString(value) {
 		return value
@@ -215,7 +206,7 @@ func apiKeyFlagsSetCount(cmd *cobra.Command) int {
 	for _, name := range apiKeyFlagNames {
 		value, err := cmd.Flags().GetString(name)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(value) {
 			n++

@@ -64,7 +64,7 @@ func Write(ctx formatter.Context, eitDownloadClients []ybaclient.CertificateDeta
 		for _, eitDownloadClient := range eitDownloadClients {
 			err := format(&Context{eitDownloadClient: eitDownloadClient})
 			if err != nil {
-				logrus.Debugf("Error rendering eit config: %v", err)
+				logrus.Debugf("Error rendering eit config: %v\n", err)
 				return err
 			}
 		}

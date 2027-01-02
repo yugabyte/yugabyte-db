@@ -5,10 +5,8 @@
 package ciphertrust
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // updateCipherTrustEARCmd represents the ear command
@@ -23,12 +21,7 @@ var updateCipherTrustEARCmd = &cobra.Command{
 		configNameFlag := util.MustGetFlagString(cmd, "name")
 		if util.IsEmptyString(configNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No encryption at rest config name found to update\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No encryption at rest config name found to update")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {

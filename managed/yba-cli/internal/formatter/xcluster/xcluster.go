@@ -84,7 +84,7 @@ func Write(ctx formatter.Context, xClusters []ybaclient.XClusterConfigGetResp) e
 		for _, xCluster := range xClusters {
 			err := format(&Context{x: xCluster})
 			if err != nil {
-				logrus.Debugf("Error rendering xCluster: %v", err)
+				logrus.Debugf("Error rendering xCluster: %v\n", err)
 				return err
 			}
 		}

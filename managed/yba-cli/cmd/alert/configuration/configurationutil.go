@@ -10,11 +10,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 	alertconfiguration "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter/alert/configuration"
 )
 
@@ -103,7 +101,7 @@ func findAlertConfigurationByName(
 	alert, err := uniqueAlertConfiguration(
 		findAlertConfigurationsByName(authAPI, name, operation), name)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	return alert
 }

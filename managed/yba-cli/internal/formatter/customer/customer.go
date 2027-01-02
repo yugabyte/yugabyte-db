@@ -93,7 +93,7 @@ func Write(ctx formatter.Context, customers []ybaclient.CustomerDetailsData) err
 		for _, customer := range customers {
 			err := format(&Context{c: customer})
 			if err != nil {
-				logrus.Debugf("Error rendering customer: %v", err)
+				logrus.Debugf("Error rendering customer: %v\n", err)
 				return err
 			}
 		}

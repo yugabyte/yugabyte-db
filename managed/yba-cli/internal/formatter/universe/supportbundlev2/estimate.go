@@ -78,7 +78,7 @@ func WriteEstimate(
 	render := func(format func(subContext formatter.SubContext) error) error {
 		for _, row := range rows {
 			if err := format(&EstimateContext{e: row}); err != nil {
-				logrus.Debugf("Error rendering support bundle size estimate: %v", err)
+				logrus.Debugf("Error rendering support bundle size estimate: %v\n", err)
 				return err
 			}
 		}

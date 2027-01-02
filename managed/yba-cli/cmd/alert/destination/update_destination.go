@@ -31,13 +31,10 @@ var updateDestinationAlertCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(name) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No name specified to update alert destination\n",
-					formatter.RedColor))
+			util.Fatal("No name specified to update alert destination")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -46,7 +43,7 @@ var updateDestinationAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var existingAlertDestination ybaclient.AlertDestination
@@ -67,15 +64,12 @@ var updateDestinationAlertCmd = &cobra.Command{
 		}
 
 		if util.IsEmptyString(existingAlertDestination.GetUuid()) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"Alert destination with name: "+name+" not found\n",
-					formatter.RedColor))
+			util.Fatal("Alert destination with name: " + name + " not found")
 		}
 
 		newName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(newName) {
 			logrus.Debug("Updating alert destination name\n")
@@ -85,7 +79,7 @@ var updateDestinationAlertCmd = &cobra.Command{
 		if cmd.Flags().Changed("set-default") {
 			setDefault, err := cmd.Flags().GetBool("set-default")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			logrus.Debug("Updating alert destination is default\n")
 			existingAlertDestination.SetDefaultDestination(setDefault)
@@ -93,7 +87,7 @@ var updateDestinationAlertCmd = &cobra.Command{
 
 		addChannelString, err := cmd.Flags().GetString("add-channel")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		addChannelNames := strings.Split(addChannelString, ",")
 		if len(addChannelString) == 0 {
@@ -101,7 +95,7 @@ var updateDestinationAlertCmd = &cobra.Command{
 		}
 		removeChannelString, err := cmd.Flags().GetString("remove-channel")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		removeChannelNames := strings.Split(removeChannelString, ",")
 		if len(removeChannelString) == 0 {
@@ -130,21 +124,14 @@ var updateDestinationAlertCmd = &cobra.Command{
 		}
 
 		if len(addChannelUUIDs) != len(addChannelNames) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"Alert channel(s) not found to add: "+strings.Join(addChannelNames, ", ")+".\n",
-					formatter.RedColor))
+			util.Fatal("Alert channel(s) not found to add: " + strings.Join(addChannelNames, ", ") + ".")
 		}
 
 		if len(removeChannelUUIDs) != len(removeChannelNames) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"Alert channel(s) not found to remove: "+strings.Join(
-						removeChannelNames,
-						", ",
-					)+".\n",
-					formatter.RedColor,
-				))
+			util.Fatal("Alert channel(s) not found to remove: " + strings.Join(
+				removeChannelNames,
+				", ",
+			) + ".")
 		}
 
 		if len(removeChannelUUIDs) > 0 {
@@ -201,11 +188,9 @@ var updateDestinationAlertCmd = &cobra.Command{
 		alertDestinationUUID := alertDestination.GetUuid()
 
 		if util.IsEmptyString(alertDestinationUUID) {
-			logrus.Fatal(formatter.Colorize(
-				fmt.Sprintf(
-					"An error occurred while adding alert destination %s\n",
-					name),
-				formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while adding alert destination %s",
+				name))
 		}
 
 		logrus.Infof(

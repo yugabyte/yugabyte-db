@@ -23,12 +23,11 @@ var abortTaskCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		taskUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(taskUUID) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No task UUID found to abort\n", formatter.RedColor))
+			util.Fatal("No task UUID found to abort")
 		}
 
 	},
@@ -37,7 +36,7 @@ var abortTaskCmd = &cobra.Command{
 
 		taskUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		abortRequest := authAPI.AbortTask(taskUUID)
@@ -52,12 +51,9 @@ var abortTaskCmd = &cobra.Command{
 				formatter.Colorize(taskUUID, formatter.GreenColor)))
 
 		} else {
-			logrus.Errorf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while aborting task %s\n",
-						formatter.Colorize(taskUUID, formatter.GreenColor)),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while aborting task %s",
+				formatter.Colorize(taskUUID, formatter.GreenColor)))
 		}
 	},
 }

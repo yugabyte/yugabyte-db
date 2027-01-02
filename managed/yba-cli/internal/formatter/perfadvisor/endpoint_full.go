@@ -59,7 +59,7 @@ func (fe *FullEndpointContext) Write() error {
 	for _, section := range sections {
 		tmpl, err := fe.startSubsection(section.format)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if section.title != "" {
@@ -67,7 +67,7 @@ func (fe *FullEndpointContext) Write() error {
 		}
 		fe.Output.Write([]byte("\n"))
 		if err := fe.ContextFormat(tmpl, fec.Endpoint); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fe.PostFormat(tmpl, NewEndpointContext())

@@ -35,15 +35,14 @@ var upgradeFinalizeCmd = &cobra.Command{
 		if !skipValidations {
 			authAPI, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			details := universe.GetUniverseDetails()
 			state := details.GetSoftwareUpgradeState()
 			if state != preFinalizeState && state != finalizeFailedState {
-				logrus.Fatal(formatter.Colorize(fmt.Sprintf(
+				util.Fatal(fmt.Sprintf(
 					"Cannot finalize: universe %s is in software upgrade state %s, "+
-						"expected PreFinalize or FinalizeFailed\n", universeName, state),
-					formatter.RedColor))
+						"expected PreFinalize or FinalizeFailed\n", universeName, state))
 			}
 			// The xCluster list only adds context to the prompt, so a lookup error must not block.
 			info, _, err := authAPI.PreFinalizeSoftwareUpgradeInfo(
@@ -57,13 +56,13 @@ var upgradeFinalizeCmd = &cobra.Command{
 		}
 		err := util.ConfirmCommand(prompt, viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeName := universe.GetName()
 		universeUUID := universe.GetUniverseUUID()

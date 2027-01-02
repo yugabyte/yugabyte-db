@@ -198,14 +198,10 @@ func (a *AuthAPIClient) WaitForTaskCI(taskUUID, message string) error {
 					))
 
 				if subtasksFailure != "" {
-					logrus.Fatalf(
-						formatter.Colorize(
-							"Operation failed with state: "+currentStatus+", error: "+
-								subtasksFailure+"\n", formatter.RedColor))
+					util.Fatal("Operation failed with state: " + currentStatus + ", error: " +
+						subtasksFailure)
 				}
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Operation failed with state: "+currentStatus+"\n", formatter.RedColor))
+				util.Fatal("Operation failed with state: " + currentStatus)
 			}
 
 			if previousStatus != currentStatus {
@@ -297,14 +293,10 @@ func (a *AuthAPIClient) WaitForTaskProgressBar(taskUUID, message string) error {
 					))
 
 				if subtasksFailure != "" {
-					logrus.Fatalf(
-						formatter.Colorize(
-							"Operation failed with state: "+currentStatus+", error: "+
-								subtasksFailure, formatter.RedColor))
+					util.Fatal("Operation failed with state: " + currentStatus + ", error: " +
+						subtasksFailure)
 				}
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Operation failed with state: "+currentStatus, formatter.RedColor))
+				util.Fatal("Operation failed with state: " + currentStatus)
 			}
 
 			s.Suffix = output
@@ -334,5 +326,5 @@ func abortAfterCtrlC(taskUUID string, a *AuthAPIClient) error {
 		logrus.Info(fmt.Sprintf("Task %s aborted successfully\n", taskUUID))
 		return fmt.Errorf("Task %s aborted by user", taskUUID)
 	}
-	return fmt.Errorf("Failed to abort task %s\n", taskUUID)
+	return fmt.Errorf("Failed to abort task %s", taskUUID)
 }

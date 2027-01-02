@@ -9,12 +9,10 @@ import (
 	"maps"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/ear/earutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // updateOCIEARCmd represents the ear command
@@ -37,14 +35,11 @@ yba ear oci update --name <config-name> --compartment-id <compartment-ocid>`,
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No encryption at rest config name found to update\n",
-					formatter.RedColor))
+			util.Fatal("No encryption at rest config name found to update")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -77,14 +72,14 @@ func runUpdateOCIEAR(cmd *cobra.Command) {
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
 	configName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	config, err := earutil.GetEARConfig(authAPI, configName, util.OCIEARType)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if config.OCI == nil {
-		logrus.Fatalf("No OCI details found for %s\n", configName)
+		util.Fatal(fmt.Sprintf("No OCI details found for %s", configName))
 	}
 
 	requestBody := map[string]interface{}{}
@@ -93,15 +88,13 @@ func runUpdateOCIEAR(cmd *cobra.Command) {
 
 	if strings.EqualFold(config.OCI.AuthType, util.OCIAuthTypeInstancePrincipal) &&
 		apiKeyFlags > 0 {
-		logrus.Fatalln(formatter.Colorize(
-			"API key flags cannot be set on a configuration that uses "+
-				"INSTANCE_PRINCIPAL auth\n",
-			formatter.RedColor))
+		util.Fatal("API key flags cannot be set on a configuration that uses " +
+			"INSTANCE_PRINCIPAL auth")
 	}
 
 	apiKeyFields, err := apiKeyUpdateFields(cmd)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if len(apiKeyFields) > 0 {
 		hasUpdates = true
@@ -111,11 +104,10 @@ func runUpdateOCIEAR(cmd *cobra.Command) {
 	if cmd.Flags().Changed("compartment-id") {
 		compartmentID, err := cmd.Flags().GetString("compartment-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(compartmentID) {
-			logrus.Fatalln(formatter.Colorize(
-				"--compartment-id cannot be empty\n", formatter.RedColor))
+			util.Fatal("--compartment-id cannot be empty")
 		}
 		hasUpdates = true
 		requestBody[util.OCICompartmentIDField] = compartmentID
@@ -130,7 +122,7 @@ func runUpdateOCIEAR(cmd *cobra.Command) {
 			requestBody)
 		return
 	}
-	logrus.Fatal(formatter.Colorize("No fields found to update\n", formatter.RedColor))
+	util.Fatal("No fields found to update")
 }
 
 // apiKeyUpdateFields returns the auth config fields for the API key flags that

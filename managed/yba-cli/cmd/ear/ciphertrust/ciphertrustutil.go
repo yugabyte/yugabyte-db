@@ -7,12 +7,10 @@ package ciphertrust
 import (
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/ear/earutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 func runCreateCipherTrustEAR(cmd *cobra.Command) {
@@ -58,7 +56,7 @@ func runUpdateCipherTrustEAR(cmd *cobra.Command) {
 	configName := util.MustGetFlagString(cmd, "name")
 	config, err := earutil.GetEARConfig(authAPI, configName, util.CipherTrustEARType)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	authType := strings.ToUpper(util.MustGetFlagString(cmd, "auth-type"))
@@ -89,5 +87,5 @@ func runUpdateCipherTrustEAR(cmd *cobra.Command) {
 			requestBody)
 		return
 	}
-	logrus.Fatal(formatter.Colorize("No fields found to update\n", formatter.RedColor))
+	util.Fatal("No fields found to update")
 }

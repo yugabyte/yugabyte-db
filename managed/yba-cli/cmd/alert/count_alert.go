@@ -28,7 +28,7 @@ var countAlertCmd = &cobra.Command{
 
 		sourceUUIDs, err := cmd.Flags().GetString("source-uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(sourceUUIDs) {
 			alertAPIFilter.SetSourceUUIDs(strings.Split(sourceUUIDs, ","))
@@ -36,7 +36,7 @@ var countAlertCmd = &cobra.Command{
 
 		sourceName, err := cmd.Flags().GetString("source-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(sourceName) {
 			alertAPIFilter.SetSourceName(sourceName)
@@ -44,7 +44,7 @@ var countAlertCmd = &cobra.Command{
 
 		configurationUUID, err := cmd.Flags().GetString("configuration-uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(configurationUUID) {
 			alertAPIFilter.SetConfigurationUuid(configurationUUID)
@@ -52,7 +52,7 @@ var countAlertCmd = &cobra.Command{
 
 		configurationTypes, err := cmd.Flags().GetString("configuration-types")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(configurationTypes) {
 			alertAPIFilter.SetConfigurationTypes(strings.Split(configurationTypes, ","))
@@ -60,7 +60,7 @@ var countAlertCmd = &cobra.Command{
 
 		severities, err := cmd.Flags().GetString("severities")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(severities) {
 			severitiesList := strings.Split(severities, ",")
@@ -74,7 +74,7 @@ var countAlertCmd = &cobra.Command{
 
 		states, err := cmd.Flags().GetString("states")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(states) {
 			statesList := strings.Split(states, ",")
@@ -88,7 +88,7 @@ var countAlertCmd = &cobra.Command{
 
 		uuids, err := cmd.Flags().GetString("uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(uuids) {
 			alertAPIFilter.SetUuids(strings.Split(uuids, ","))

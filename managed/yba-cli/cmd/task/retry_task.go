@@ -29,12 +29,11 @@ var retryTaskCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		taskUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(taskUUID) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No task UUID found to retry\n", formatter.RedColor))
+			util.Fatal("No task UUID found to retry")
 		}
 
 	},
@@ -43,7 +42,7 @@ var retryTaskCmd = &cobra.Command{
 
 		taskUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		retryRequest := authAPI.RetryTask(taskUUID)
@@ -77,7 +76,7 @@ var retryTaskCmd = &cobra.Command{
 					formatter.Colorize(currentTask.GetTitle(), formatter.GreenColor), newTaskUUID))
 				err = authAPI.WaitForTask(newTaskUUID, msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof("The task - \"(%s)\" (%s) has been completed\n",

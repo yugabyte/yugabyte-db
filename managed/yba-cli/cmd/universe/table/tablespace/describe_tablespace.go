@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -29,22 +28,20 @@ var describeTablespaceCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		universeNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to describe\n", formatter.RedColor))
+			util.Fatal("No universe name found to describe")
 		}
 
 		tablespaceNameFlag, err := cmd.Flags().GetString("tablespace-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(tablespaceNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No tablespace name found to describe\n", formatter.RedColor))
+			util.Fatal("No tablespace name found to describe")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -53,7 +50,7 @@ var describeTablespaceCmd = &cobra.Command{
 		universeListRequest := authAPI.ListUniverses()
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeListRequest = universeListRequest.Name(universeName)
 
@@ -63,18 +60,14 @@ var describeTablespaceCmd = &cobra.Command{
 		}
 
 		if len(rUniverse) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No universes with name: %s found\n", universeName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No universes with name: %s found", universeName))
 		}
 
 		universeUUID := rUniverse[0].GetUniverseUUID()
 
 		tablespaceName, err := cmd.Flags().GetString("tablespace-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rTablespace, response, err := authAPI.GetAllTableSpaces(universeUUID).Execute()
@@ -91,11 +84,7 @@ var describeTablespaceCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No tablespace with name: %s found\n", tablespaceName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No tablespace with name: %s found", tablespaceName))
 		}
 
 		if len(r) > 0 && util.IsOutputType(formatter.TableFormatKey) {

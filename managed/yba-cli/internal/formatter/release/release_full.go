@@ -65,13 +65,13 @@ func (fr *FullReleaseContext) Write() error {
 	// Section 1
 	tmpl, err := fr.startSubsection(defaultFullReleaseGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fr.Output.Write([]byte("\n"))
 	if err := fr.ContextFormat(tmpl, frc.Release); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewReleaseContext())
@@ -80,12 +80,12 @@ func (fr *FullReleaseContext) Write() error {
 	// Section 2: Release Details subSection 1
 	tmpl, err = fr.startSubsection(releaseDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.subSection("Release Details")
 	if err := fr.ContextFormat(tmpl, frc.Release); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewReleaseContext())
@@ -94,18 +94,18 @@ func (fr *FullReleaseContext) Write() error {
 	// Section 2: Release Details subSection 2
 	tmpl, err = fr.startSubsection(releaseDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fr.ContextFormat(tmpl, frc.Release); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewReleaseContext())
 	fr.Output.Write([]byte("\n"))
 
 	// Artifacts subSection
-	logrus.Debugf("Number of Artifacts: %d", len(fr.r.GetArtifacts()))
+	logrus.Debugf("Number of Artifacts: %d\n", len(fr.r.GetArtifacts()))
 	fr.subSection("Artifacts")
 	for i, v := range fr.r.GetArtifacts() {
 		artifactContext := *NewArtifactContext()
@@ -118,7 +118,7 @@ func (fr *FullReleaseContext) Write() error {
 	// Universes
 	noOfUniverses := len(fr.r.GetUniverses())
 	if noOfUniverses > 0 {
-		logrus.Debugf("Number of Universes: %d", noOfUniverses)
+		logrus.Debugf("Number of Universes: %d\n", noOfUniverses)
 		fr.subSection("Universes")
 		for i, v := range fr.r.GetUniverses() {
 			universeContext := *NewUniverseContext()

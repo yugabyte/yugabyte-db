@@ -67,6 +67,11 @@ endif
 	@echo "Folder path for ${PACKAGE_DIR}:"
 	@realpath "${PACKAGE_DIR}"
 
+# PR lint runs vet; the release build does not.
+.PHONY: vet
+vet:
+	go vet ./...
+
 .PHONY: test
 test:
 

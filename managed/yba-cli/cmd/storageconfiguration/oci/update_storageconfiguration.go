@@ -31,14 +31,11 @@ yba storage-config oci update --name <storage-configuration-name> \
 	PreRun: func(cmd *cobra.Command, args []string) {
 		storageNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage configuration name found to update\n",
-					formatter.RedColor))
+			util.Fatal("No storage configuration name found to update")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -65,7 +62,7 @@ yba storage-config oci update --name <storage-configuration-name> \
 
 		storageName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if storageName != "" {
 			storageConfigsName := make([]ybaclient.CustomerConfigUI, 0)
@@ -80,12 +77,8 @@ yba storage-config oci update --name <storage-configuration-name> \
 		r = storageConfigs
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No storage configurations with name: %s found\n",
-						storageName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No storage configurations with name: %s found",
+				storageName))
 		}
 
 		storageConfig := r[0]
@@ -95,7 +88,7 @@ yba storage-config oci update --name <storage-configuration-name> \
 
 		newStorageName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(newStorageName) > 0 {
 			storageName = newStorageName
@@ -104,7 +97,7 @@ yba storage-config oci update --name <storage-configuration-name> \
 		if strings.Compare(storageConfig.GetName(), storageCode) != 0 {
 			err := fmt.Sprintf("Incorrect command to edit selected storage configuration."+
 				" Use %s command.", strings.ToLower(storageConfig.GetName()))
-			logrus.Fatalf(formatter.Colorize(err+"\n", formatter.RedColor))
+			util.Fatal(err)
 		}
 
 		data := storageConfig.GetData()
@@ -112,7 +105,7 @@ yba storage-config oci update --name <storage-configuration-name> \
 		if cmd.Flags().Changed("region") {
 			region, err := cmd.Flags().GetString("region")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			data[util.OCIStorageRegionField] = region
 		}
@@ -120,7 +113,7 @@ yba storage-config oci update --name <storage-configuration-name> \
 		if cmd.Flags().Changed("namespace") {
 			namespace, err := cmd.Flags().GetString("namespace")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(namespace) {
 				delete(data, util.OCINamespaceField)
@@ -134,36 +127,33 @@ yba storage-config oci update --name <storage-configuration-name> \
 		if cmd.Flags().Changed("use-oci-iam") {
 			isIAM, err = cmd.Flags().GetBool("use-oci-iam")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		data[util.UseOCIIAM] = isIAM
 
 		accessKeyID, err := cmd.Flags().GetString("access-key-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		secretAccessKey, err := cmd.Flags().GetString("secret-access-key")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		hostBase, err := cmd.Flags().GetString("s3-host-base")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if isIAM {
 			if !util.IsEmptyString(accessKeyID) || !util.IsEmptyString(secretAccessKey) ||
 				!util.IsEmptyString(hostBase) {
-				logrus.Fatalln(formatter.Colorize(
-					"--access-key-id, --secret-access-key and --s3-host-base cannot be "+
-						"used with OCI IAM based storage configurations\n", formatter.RedColor))
+				util.Fatal("--access-key-id, --secret-access-key and --s3-host-base cannot be " +
+					"used with OCI IAM based storage configurations")
 			}
 			if ns, ok := data[util.OCINamespaceField]; !ok ||
 				util.IsEmptyString(fmt.Sprintf("%v", ns)) {
-				logrus.Fatalln(formatter.Colorize(
-					"--namespace is required for OCI IAM based storage configurations\n",
-					formatter.RedColor))
+				util.Fatal("--namespace is required for OCI IAM based storage configurations")
 			}
 			delete(data, util.OCIS3AccessKeyIDField)
 			delete(data, util.OCIS3SecretAccessKeyField)
@@ -173,13 +163,11 @@ yba storage-config oci update --name <storage-configuration-name> \
 				cmd.Flags().Changed("secret-access-key")
 			err = applyOCIS3Keys(data, accessKeyID, secretAccessKey, keyFlagSet, wasIAM)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if wasIAM && util.IsEmptyString(hostBase) {
-				logrus.Fatalln(formatter.Colorize(
-					"--s3-host-base is required when switching from OCI IAM "+
-						"to S3-compatible credentials\n",
-					formatter.RedColor))
+				util.Fatal("--s3-host-base is required when switching from OCI IAM " +
+					"to S3-compatible credentials")
 			}
 			if !util.IsEmptyString(hostBase) {
 				data[util.OCIS3HostBaseField] = hostBase

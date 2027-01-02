@@ -68,7 +68,7 @@ func (k *KeyspaceLocationContext) Write(index int) error {
 	// Section 1
 	tmpl, err := k.startSubsection(defaultKeyspaceLocation)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	k.Output.Write(
@@ -78,7 +78,7 @@ func (k *KeyspaceLocationContext) Write(index int) error {
 	)
 	k.Output.Write([]byte("\n"))
 	if err := k.ContextFormat(tmpl, kc.KeyspaceLocation); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	k.PostFormat(tmpl, NewKeyspaceLocationContext())
@@ -86,11 +86,11 @@ func (k *KeyspaceLocationContext) Write(index int) error {
 
 	tmpl, err = k.startSubsection(keyspaceLocationDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := k.ContextFormat(tmpl, kc.KeyspaceLocation); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	k.PostFormat(tmpl, NewKeyspaceLocationContext())
@@ -98,11 +98,11 @@ func (k *KeyspaceLocationContext) Write(index int) error {
 
 	tmpl, err = k.startSubsection(keyspaceLocationDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := k.ContextFormat(tmpl, kc.KeyspaceLocation); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	k.PostFormat(tmpl, NewKeyspaceLocationContext())

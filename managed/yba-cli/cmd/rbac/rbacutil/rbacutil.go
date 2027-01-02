@@ -54,15 +54,11 @@ func CheckRBACEnablementOnYBA(
 	commandCall, operation string) {
 	rbacAllow, err := RBACRuntimeConfigurationCheck(authAPI, commandCall, operation)
 	if err != nil {
-		logrus.Fatalf(err.Error())
+		util.FatalErr(err)
 	}
 	if !rbacAllow {
-		logrus.Fatalf(
-			formatter.Colorize(
-				"RBAC is not enabled in YugabyteDB Anywhere. "+
-					"Please enable `yb.rbac.use_new_authz` runtime configuration to use rbac commands\n.",
-				formatter.RedColor),
-		)
+		util.Fatal("RBAC is not enabled in YugabyteDB Anywhere. " +
+			"Please enable `yb.rbac.use_new_authz` runtime configuration to use rbac commands\n.")
 	}
 }
 
@@ -82,10 +78,7 @@ func parseroleResourceDefinitionString(roleResourceDefinitionString string) Role
 	for _, roleInfo := range strings.Split(roleResourceDefinitionString, util.Separator) {
 		kvp := strings.Split(roleInfo, "=")
 		if len(kvp) != 2 {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Incorrect format in role resource definition description.\n",
-					formatter.RedColor))
+			util.Fatal("Incorrect format in role resource definition description.")
 		}
 		key := kvp[0]
 		val := kvp[1]
@@ -135,17 +128,11 @@ func parseroleResourceDefinitionString(roleResourceDefinitionString string) Role
 				providerutil.ValueNotFoundForKeyError(key)
 			}
 		default:
-			logrus.Fatalln(
-				formatter.Colorize(
-					fmt.Sprintf("Unknown key %s in role resource definition description.\n", key),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf("Unknown key %s in role resource definition description.", key))
 		}
 	}
 	if roleResourceDefinition.RoleUUID == "" {
-		logrus.Fatalln(
-			formatter.Colorize(
-				"Role UUID not specified in role resource definition description.\n",
-				formatter.RedColor))
+		util.Fatal("Role UUID not specified in role resource definition description.")
 	}
 	if len(roleResourceDefinition.ResourceUUIDs) == 0 {
 		roleResourceDefinition.AllowAll = true
@@ -156,16 +143,10 @@ func parseroleResourceDefinitionString(roleResourceDefinitionString string) Role
 // validateRoleResourceDefinitionForSytemRoles - Validate role resource definition for system roles
 func validateRoleResourceDefinitionForSytemRoles(roleResourceDefinition RoleResourceDefinition) {
 	if len(roleResourceDefinition.ResourceUUIDs) > 0 {
-		logrus.Fatalln(
-			formatter.Colorize(
-				"System role cannot have resource uuids\n",
-				formatter.RedColor))
+		util.Fatal("System role cannot have resource uuids")
 	}
 	if len(roleResourceDefinition.ResourceType) > 0 {
-		logrus.Fatalln(
-			formatter.Colorize(
-				"System role cannot have resource type\n",
-				formatter.RedColor))
+		util.Fatal("System role cannot have resource type")
 	}
 }
 
@@ -177,16 +158,12 @@ func IsSystemRole(
 ) bool {
 	role, response, err := authAPI.GetRole(roleUUID).Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response,
 			err,
 			callsite,
 			"Get Role",
 		)
-		logrus.Fatalln(
-			formatter.Colorize(
-				errMessage.Error()+"\n",
-				formatter.RedColor))
 	}
 	return role.GetRoleType() == util.SystemRoleType
 }

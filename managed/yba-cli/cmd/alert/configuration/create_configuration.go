@@ -32,24 +32,18 @@ var createConfigurationAlertCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(name) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No name specified to create alert policy\n",
-					formatter.RedColor))
+			util.Fatal("No name specified to create alert policy")
 		}
 
 		templateName, err := cmd.Flags().GetString("template")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(templateName) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No template name specified to create alert policy\n",
-					formatter.RedColor))
+			util.Fatal("No template name specified to create alert policy")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -58,17 +52,17 @@ var createConfigurationAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		description, err := cmd.Flags().GetString("description")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		targetUUIDsString, err := cmd.Flags().GetString("target-uuids")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		targetUUIDs := make([]string, 0)
 		useAllTargets := false
@@ -81,20 +75,20 @@ var createConfigurationAlertCmd = &cobra.Command{
 
 		thresholdString, err := cmd.Flags().GetStringArray("threshold")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		threshold := buildThresholdObjectFromString(thresholdString, "add")
 
 		templateName, err := cmd.Flags().GetString("template")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		useDefaultAlertDestination := false
 
 		destinationType, err := cmd.Flags().GetString("destination-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(destinationType) {
 			switch destinationType {
@@ -105,7 +99,7 @@ var createConfigurationAlertCmd = &cobra.Command{
 			case "selected":
 				destinationType = util.SelectedDestinationAlertConfigurationDestinationType
 			default:
-				logrus.Fatalf(formatter.Colorize("Invalid destination type\n", formatter.RedColor))
+				util.Fatal("Invalid destination type")
 			}
 			if destinationType == util.DefaultDestinationAlertConfigurationDestinationType {
 				useDefaultAlertDestination = true
@@ -115,7 +109,7 @@ var createConfigurationAlertCmd = &cobra.Command{
 		destinationUUID := ""
 		destination, err := cmd.Flags().GetString("destination")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		rList, response, err := authAPI.ListAlertDestinations().Execute()
 		if err != nil {
@@ -129,20 +123,15 @@ var createConfigurationAlertCmd = &cobra.Command{
 				}
 			}
 			if len(destinationUUID) == 0 {
-				logrus.Fatalln(
-					formatter.Colorize(
-						"No destination found with name: "+destination+"\n",
-						formatter.RedColor))
+				util.Fatal("No destination found with name: " + destination)
 			}
 		} else if destinationType == util.SelectedDestinationAlertConfigurationDestinationType {
-			logrus.Fatalf(
-				formatter.Colorize("Destination name is required for \"selected\" destination type.\n",
-					formatter.RedColor))
+			util.Fatal("Destination name is required for \"selected\" destination type.")
 		}
 
 		duration, err := cmd.Flags().GetInt("duration")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		templates, response, err := authAPI.ListAlertTemplates().ListTemplatesRequest(
@@ -155,15 +144,11 @@ var createConfigurationAlertCmd = &cobra.Command{
 		}
 
 		if len(templates) == 0 {
-			logrus.Fatalf(
-				formatter.Colorize("No template found with name: "+templateName+"\n",
-					formatter.RedColor))
+			util.Fatal("No template found with name: " + templateName)
 		}
 
 		if len(templates) > 1 {
-			logrus.Fatalf(
-				formatter.Colorize("More than one template found with name: "+templateName+"\n",
-					formatter.RedColor))
+			util.Fatal("More than one template found with name: " + templateName)
 		}
 
 		targetType := ""
@@ -212,11 +197,9 @@ var createConfigurationAlertCmd = &cobra.Command{
 		alertConfigUUID := alertConfig.GetUuid()
 
 		if util.IsEmptyString(alertConfigUUID) {
-			logrus.Fatal(formatter.Colorize(
-				fmt.Sprintf(
-					"An error occurred while adding alert policy %s\n",
-					name),
-				formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while adding alert policy %s",
+				name))
 		}
 
 		logrus.Infof(
@@ -287,9 +270,7 @@ func buildThresholdObjectFromString(thresholdStrings []string, operation string,
 		for _, thresholdInfo := range strings.Split(thresholdString, util.Separator) {
 			kvp := strings.Split(thresholdInfo, "=")
 			if len(kvp) != 2 {
-				logrus.Fatalln(
-					formatter.Colorize("Incorrect format in threshold description.\n",
-						formatter.RedColor))
+				util.Fatal("Incorrect format in threshold description.")
 			}
 			key := kvp[0]
 			val := kvp[1]

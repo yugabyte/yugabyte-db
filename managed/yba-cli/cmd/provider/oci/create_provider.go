@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/provider/providerutil"
@@ -38,23 +37,22 @@ var createOCIProviderCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		providerNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !(len(providerNameFlag) > 0) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to create\n", formatter.RedColor))
+			util.Fatal("No provider name found to create")
 		}
 		regions, err := cmd.Flags().GetStringArray("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		zones, err := cmd.Flags().GetStringArray("zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if err := providerutil.ValidateCreateZoneRegions(regions, zones); err != nil {
-			logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -62,7 +60,7 @@ var createOCIProviderCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerCode := util.OCIProviderType
@@ -70,56 +68,56 @@ var createOCIProviderCmd = &cobra.Command{
 
 		airgapInstall, err := cmd.Flags().GetBool("airgap-install")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		ntpServers, err := cmd.Flags().GetStringArray("ntp-servers")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		keyPairName, err := cmd.Flags().GetString("custom-ssh-keypair-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		filePath, err := cmd.Flags().GetString("custom-ssh-keypair-file-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var sshFileContent string
 		if len(filePath) > 0 {
 			sshFileContentByte, err := os.ReadFile(filePath)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			sshFileContent = string(sshFileContentByte)
 		}
 
 		regions, err := cmd.Flags().GetStringArray("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		zones, err := cmd.Flags().GetStringArray("zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		imageBundles, err := cmd.Flags().GetStringArray("image-bundle")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		regionOverrides, err := cmd.Flags().GetStringArray("image-bundle-region-override")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		ociRegions := buildOCIRegions(regions, zones)
 		imageBundleList, err := addOCIImageBundles(
 			imageBundles, nil, ociRegionCodes(ociRegions), regionOverrides)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		requestBody := ybaclient.Provider{
@@ -275,14 +273,14 @@ func ociCloudInfoFromFlags(cmd *cobra.Command) ybaclient.OCICloudInfo {
 
 	authType, err := cmd.Flags().GetString("auth-type")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if len(authType) == 0 {
 		authType = util.OCIAuthTypeFromEnv()
 	}
 	authType, err = util.NormalizeOCIAuthType(authType)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	ociCloudInfo.SetOciAuthType(authType)
 
@@ -297,16 +295,14 @@ func ociCloudInfoFromFlags(cmd *cobra.Command) ybaclient.OCICloudInfo {
 	switch authType {
 	case util.OCIAuthTypeInstancePrincipal:
 		if apiKeyFlagsSet {
-			logrus.Fatalln(formatter.Colorize(
-				fmt.Sprintf("API key flags cannot be set with %s auth-type\n",
-					util.OCIAuthTypeInstancePrincipal),
-				formatter.RedColor))
+			util.Fatal(fmt.Sprintf("API key flags cannot be set with %s auth-type",
+				util.OCIAuthTypeInstancePrincipal))
 		}
 	case util.OCIAuthTypeAPIKey:
 		if apiKeyFlagsSet {
 			privateKey, err := util.ReadFileToString(keyPath)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			ociCloudInfo.SetOciTenancyId(tenancyID)
 			ociCloudInfo.SetOciUserId(userID)
@@ -315,7 +311,7 @@ func ociCloudInfoFromFlags(cmd *cobra.Command) ybaclient.OCICloudInfo {
 		} else {
 			creds, err := util.OCIAPIKeyCredentialsFromEnv()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			ociCloudInfo.SetOciTenancyId(creds.TenancyID)
 			ociCloudInfo.SetOciUserId(creds.UserID)
@@ -326,7 +322,7 @@ func ociCloudInfoFromFlags(cmd *cobra.Command) ybaclient.OCICloudInfo {
 
 	hostedZoneID, err := cmd.Flags().GetString("hosted-zone-id")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if len(hostedZoneID) == 0 {
 		hostedZoneID, _ = util.OCIValueFromEnv(util.OCIHostedZoneIDEnv)
@@ -342,16 +338,14 @@ func ociCloudInfoFromFlags(cmd *cobra.Command) ybaclient.OCICloudInfo {
 func requiredOCIValueFromFlagOrEnv(cmd *cobra.Command, flagName, envName string) string {
 	value, err := cmd.Flags().GetString(flagName)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if len(value) > 0 {
 		return value
 	}
 	value, err = util.OCIValueFromEnv(envName)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(
-			fmt.Sprintf("Missing required value: --%s (or %s)\n", flagName, envName),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Missing required value: --%s (or %s)", flagName, envName))
 	}
 	return value
 }
@@ -360,35 +354,31 @@ func ociAPIKeyFlags(cmd *cobra.Command) (tenancyID, userID, fingerprint, keyPath
 	var err error
 	tenancyID, err = cmd.Flags().GetString("tenancy-id")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	userID, err = cmd.Flags().GetString("user-id")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	fingerprint, err = cmd.Flags().GetString("fingerprint")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	keyPath, err = cmd.Flags().GetString("private-key-file-path")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	return tenancyID, userID, fingerprint, keyPath
 }
 
 func buildOCIRegions(regionStrings, zoneStrings []string) (res []ybaclient.Region) {
 	if len(regionStrings) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one region is required per provider.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one region is required per provider.")
 	}
 	for _, regionString := range regionStrings {
 		region := providerutil.BuildRegionMapFromString(regionString, "")
 		if _, ok := region["vnet"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize("Virtual Network not specified in region info.\n",
-					formatter.RedColor))
+			util.Fatal("Virtual Network not specified in region info.")
 		}
 
 		zones := buildOCIZones(zoneStrings, region["name"])
@@ -415,9 +405,7 @@ func buildOCIZones(zoneStrings []string, regionName string) (res []ybaclient.Ava
 		zone := providerutil.BuildZoneMapFromString(zoneString, "")
 
 		if _, ok := zone["subnet"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize("Subnet not specified in zone info.\n",
-					formatter.RedColor))
+			util.Fatal("Subnet not specified in zone info.")
 		}
 
 		if strings.Compare(zone["region-name"], regionName) == 0 {
@@ -430,9 +418,7 @@ func buildOCIZones(zoneStrings []string, regionName string) (res []ybaclient.Ava
 		}
 	}
 	if len(res) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 	return res
 }

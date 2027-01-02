@@ -28,23 +28,19 @@ var preflightNodesCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		providerNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(providerNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to preflight check node"+
-					"\n", formatter.RedColor))
+			util.Fatal("No provider name found to preflight check node")
 		}
 		ip, err := cmd.Flags().GetString("ip")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(ip) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No node name found to preflight check"+
-					"\n", formatter.RedColor))
+			util.Fatal("No node name found to preflight check")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -52,7 +48,7 @@ var preflightNodesCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		providerListRequest := authAPI.GetListOfProviders()
 		providerListRequest = providerListRequest.Name(providerName).
@@ -62,11 +58,7 @@ var preflightNodesCmd = &cobra.Command{
 			util.FatalHTTPError(response, err, "Node Instance", "Preflight - Fetch Provider")
 		}
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No on premises providers with name: %s found\n", providerName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No on premises providers with name: %s found", providerName))
 		}
 
 		providerUUID := r[0].GetUuid()
@@ -78,7 +70,7 @@ var preflightNodesCmd = &cobra.Command{
 
 		ip, err := cmd.Flags().GetString("ip")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var preflightNode ybaclient.NodeInstance
@@ -118,7 +110,7 @@ var preflightNodesCmd = &cobra.Command{
 					formatter.Colorize(ip, formatter.GreenColor), nodeUUID))
 				err = authAPI.WaitForTask(taskUUID, msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof("The node %s (%s) has been checked\n",

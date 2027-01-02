@@ -24,36 +24,26 @@ var deleteHAInstanceCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		instanceUUID, err := cmd.Flags().GetString("instance-uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configUUID) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Config UUID is required to delete HA instance\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Config UUID is required to delete HA instance")
 		}
 		if util.IsEmptyString(instanceUUID) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Instance UUID is required to delete HA instance\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Instance UUID is required to delete HA instance")
 		}
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to delete HA instance: %s", instanceUUID),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -61,11 +51,11 @@ var deleteHAInstanceCmd = &cobra.Command{
 
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		instanceUUID, err := cmd.Flags().GetString("instance-uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		response, err := authAPI.DeleteHAInstance(configUUID, instanceUUID).Execute()

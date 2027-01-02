@@ -28,7 +28,7 @@ func nodeOperationsUtil(cmd *cobra.Command, operation, command string) {
 
 	universeName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if universeName != "" {
 		universeListRequest = universeListRequest.Name(universeName)
@@ -37,19 +37,14 @@ func nodeOperationsUtil(cmd *cobra.Command, operation, command string) {
 	r, response, err := universeListRequest.Execute()
 	if err != nil {
 
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response, err,
 			"Node",
 			fmt.Sprintf("%s - List Universes", operation))
-		logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
 
 	if len(r) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf("No universe with name: %s found\n", universeName),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf("No universe with name: %s found", universeName))
 	}
 
 	universeInUse := r[0]
@@ -57,9 +52,7 @@ func nodeOperationsUtil(cmd *cobra.Command, operation, command string) {
 	universeDetails := universeInUse.GetUniverseDetails()
 	clusters := universeDetails.GetClusters()
 	if len(clusters) < 1 {
-		err := fmt.Errorf(
-			"No clusters found in universe " + universeName + " (" + universeUUID + ")")
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.Fatal("No clusters found in universe " + universeName + " (" + universeUUID + ")")
 	}
 
 	primaryCluster, _ := universeutil.MustFindPrimaryCluster(clusters, universeName, universeUUID)
@@ -67,17 +60,15 @@ func nodeOperationsUtil(cmd *cobra.Command, operation, command string) {
 	userIntent := primaryCluster.GetUserIntent()
 	if userIntent.GetProviderType() == util.K8sProviderType {
 		errMessage := "Node operations are blocked for Kubernetes universe"
-		logrus.Fatalf(formatter.Colorize(errMessage+"\n", formatter.RedColor))
+		util.Fatal(errMessage)
 	}
 	nodeName, err := cmd.Flags().GetString("node-name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(nodeName) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize("No node name found to perform operation"+
-				"\n", formatter.RedColor))
+		util.Fatal("No node name found to perform operation")
 	}
 	nodeActionAPI := authAPI.NodeAction(universeUUID, nodeName)
 	nodeActionAPI = nodeActionAPI.NodeAction(
@@ -104,7 +95,7 @@ func nodeOperationsUtil(cmd *cobra.Command, operation, command string) {
 					formatter.Colorize(nodeName, formatter.GreenColor), operation))
 			err = authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The node %s operation %s has been completed\n",
@@ -119,9 +110,8 @@ func nodeOperationsUtil(cmd *cobra.Command, operation, command string) {
 		if !isNodeRemovingOperation(operation) {
 			nodeInstance, response, err := authAPI.GetNodeDetails(universeUUID, nodeName).Execute()
 			if err != nil {
-				errMessage := util.ErrorFromHTTPResponse(response, err, "Node",
+				util.FatalHTTPError(response, err, "Node",
 					fmt.Sprintf("%s - Fetch Nodes", operation))
-				logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 			}
 
 			nodeInstanceList := util.CheckAndAppend(
@@ -138,11 +128,10 @@ func nodeOperationsUtil(cmd *cobra.Command, operation, command string) {
 		r, response, err := universeListRequest.Execute()
 		if err != nil {
 
-			errMessage := util.ErrorFromHTTPResponse(
+			util.FatalHTTPError(
 				response, err,
 				"Node",
 				fmt.Sprintf("%s - List Universes", operation))
-			logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 		}
 
 		selectedUniverse := r[0]

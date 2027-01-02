@@ -75,7 +75,7 @@ func Write(ctx formatter.Context, endpoints []ybav2client.PerfAdvisorEndpoint) e
 		for _, endpoint := range endpoints {
 			err := format(&EndpointContext{pe: endpoint})
 			if err != nil {
-				logrus.Debugf("Error rendering Perf Advisor endpoint: %v", err)
+				logrus.Debugf("Error rendering Perf Advisor endpoint: %v\n", err)
 				return err
 			}
 		}

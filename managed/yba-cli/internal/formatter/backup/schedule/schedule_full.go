@@ -52,13 +52,13 @@ func (fs *FullScheduleContext) Write() error {
 	// Section 1
 	tmpl, err := fs.startSubsection(defaultScheduleListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fs.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fs.Output.Write([]byte("\n"))
 	if err := fs.ContextFormat(tmpl, fsc.Schedule); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fs.PostFormat(tmpl, NewScheduleContext())
@@ -67,11 +67,11 @@ func (fs *FullScheduleContext) Write() error {
 	// Schedule information
 	tmpl, err = fs.startSubsection(scheduleListing1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fs.ContextFormat(tmpl, fsc.Schedule); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fs.PostFormat(tmpl, NewScheduleContext())
@@ -79,11 +79,11 @@ func (fs *FullScheduleContext) Write() error {
 
 	tmpl, err = fs.startSubsection(scheduleListing2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fs.ContextFormat(tmpl, fsc.Schedule); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fs.PostFormat(tmpl, NewScheduleContext())

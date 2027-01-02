@@ -59,14 +59,14 @@ func (p *PermissionContext) Write(index int) error {
 	// Section 1
 	tmpl, err := p.startSubsection(defaultPermission)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	p.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Permission %d: Details", index+1), formatter.BlueColor)))
 	p.Output.Write([]byte("\n"))
 	if err := p.ContextFormat(tmpl, rc.Permission); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	p.PostFormat(tmpl, NewPermissionContext())

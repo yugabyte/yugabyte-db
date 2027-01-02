@@ -52,13 +52,13 @@ func (fki *FullKeyInfoContext) Write() error {
 	// Section 1
 	tmpl, err := fki.startSubsection(defaultKeyInfoListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fki.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fki.Output.Write([]byte("\n"))
 	if err := fki.ContextFormat(tmpl, fpc.KeyInfo); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fki.PostFormat(tmpl, NewKeyInfoContext())
@@ -67,12 +67,12 @@ func (fki *FullKeyInfoContext) Write() error {
 	// Section 2: KeyInfo Details subSection 1
 	tmpl, err = fki.startSubsection(keyInfo1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fki.subSection("Key Info Details")
 	if err := fki.ContextFormat(tmpl, fpc.KeyInfo); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fki.PostFormat(tmpl, NewKeyInfoContext())

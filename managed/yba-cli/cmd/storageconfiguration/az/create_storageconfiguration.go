@@ -7,13 +7,11 @@ package azure
 import (
 	"fmt"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/storageconfiguration/storageconfigurationutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // createAZStorageConfigurationCmd represents the storage config command
@@ -27,14 +25,11 @@ var createAZStorageConfigurationCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		storageNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage configuration name found to create\n",
-					formatter.RedColor))
+			util.Fatal("No storage configuration name found to create")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -42,12 +37,12 @@ var createAZStorageConfigurationCmd = &cobra.Command{
 
 		storageName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		backupLocation, err := cmd.Flags().GetString("backup-location")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		storageCode := util.AzureStorageConfigType
@@ -58,13 +53,13 @@ var createAZStorageConfigurationCmd = &cobra.Command{
 
 		sasToken, err := cmd.Flags().GetString("sas-token")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(sasToken) == 0 {
 
 			sasToken, err = util.AzureStorageCredentialsFromEnv()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 		}

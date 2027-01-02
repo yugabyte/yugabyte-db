@@ -36,7 +36,7 @@ var listRoleCmd = &cobra.Command{
 		// filter by roleType and/or by role code
 		roleType, err := cmd.Flags().GetString("type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		rList := make([]ybaclient.Role, 0)
 		var response *http.Response
@@ -67,7 +67,7 @@ var listRoleCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(name) {
 			for _, p := range rList {

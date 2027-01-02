@@ -5,11 +5,9 @@
 package storageconfiguration
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/storageconfiguration/storageconfigurationutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 var listStorageConfigurationCmd = &cobra.Command{
@@ -22,7 +20,7 @@ var listStorageConfigurationCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		storageCode, err := cmd.Flags().GetString("code")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		storageconfigurationutil.ListStorageConfigurationUtil(cmd, "", storageCode)
 

@@ -5,12 +5,10 @@
 package splunk
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/telemetryprovider/telemetryproviderutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // createSplunkTelemetryProviderCmd represents the telemetryprovider command
@@ -36,33 +34,31 @@ var createSplunkTelemetryProviderCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetName(name)
 
 		accessToken, err := cmd.Flags().GetString("access-token")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(accessToken) {
-			logrus.Fatalf(
-				formatter.Colorize("Splunk Access Token is required\n", formatter.RedColor),
-			)
+			util.Fatal("Splunk Access Token is required")
 		}
 		config.SetToken(accessToken)
 
 		endpoint, err := cmd.Flags().GetString("endpoint")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(endpoint) {
-			logrus.Fatalf(formatter.Colorize("Splunk Endpoint is required\n", formatter.RedColor))
+			util.Fatal("Splunk Endpoint is required")
 		}
 		config.SetEndpoint(endpoint)
 
 		source, err := cmd.Flags().GetString("source")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(source) {
 			config.SetSource(source)
@@ -70,7 +66,7 @@ var createSplunkTelemetryProviderCmd = &cobra.Command{
 
 		sourceType, err := cmd.Flags().GetString("source-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(sourceType) {
 			config.SetSourceType(sourceType)
@@ -78,7 +74,7 @@ var createSplunkTelemetryProviderCmd = &cobra.Command{
 
 		index, err := cmd.Flags().GetString("index")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(index) {
 			config.SetIndex(index)
@@ -88,7 +84,7 @@ var createSplunkTelemetryProviderCmd = &cobra.Command{
 
 		tags, err := cmd.Flags().GetStringToString("tags")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetTags(tags)
 

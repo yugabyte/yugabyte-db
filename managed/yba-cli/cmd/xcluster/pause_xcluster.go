@@ -29,18 +29,17 @@ var pauseXClusterCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(uuid) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No xcluster uuid found to pause\n", formatter.RedColor))
+			util.Fatal("No xcluster uuid found to pause")
 		}
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to pause %s: %s", "xcluster", uuid),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -48,7 +47,7 @@ var pauseXClusterCmd = &cobra.Command{
 
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		req := ybaclient.XClusterConfigEditFormData{
@@ -72,7 +71,7 @@ var pauseXClusterCmd = &cobra.Command{
 					formatter.Colorize(uuid, formatter.GreenColor)))
 				err = authAPI.WaitForTask(rTask.GetTaskUUID(), msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof("The xcluster %s has been paused\n",

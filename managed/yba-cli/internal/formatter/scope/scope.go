@@ -75,7 +75,7 @@ func Write(ctx formatter.Context, scopes []ybaclient.ScopedConfig) error {
 		for _, scope := range scopes {
 			err := format(&Context{s: scope})
 			if err != nil {
-				logrus.Debugf("Error rendering scope: %v", err)
+				logrus.Debugf("Error rendering scope: %v\n", err)
 				return err
 			}
 		}

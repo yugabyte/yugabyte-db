@@ -56,20 +56,20 @@ func (ft *FullTablespaceContext) Write() error {
 	// Section 1
 	tmpl, err := ft.startSubsection(tablespaceList1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ft.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	ft.Output.Write([]byte("\n"))
 	if err := ft.ContextFormat(tmpl, ftc.Table); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	ft.PostFormat(tmpl, NewTablespaceContext())
 	ft.Output.Write([]byte("\n"))
 
 	// placement blocks
-	logrus.Debugf("Number of Placement Blocks: %d", len(ft.t.GetPlacementBlocks()))
+	logrus.Debugf("Number of Placement Blocks: %d\n", len(ft.t.GetPlacementBlocks()))
 	ft.subSection("Placement Blocks")
 	for i, v := range ft.t.GetPlacementBlocks() {
 		placementBlockContext := *NewPlacementBlockContext()

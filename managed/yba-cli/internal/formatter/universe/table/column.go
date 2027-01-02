@@ -67,26 +67,26 @@ func (c *ColumnContext) Write(index int) error {
 	// Section 1
 	tmpl, err := c.startSubsection(defaultColumn)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Column %d: Details", index+1), formatter.BlueColor)))
 	c.Output.Write([]byte("\n"))
 	if err := c.ContextFormat(tmpl, cc.Column); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.PostFormat(tmpl, NewColumnContext())
 
 	tmpl, err = c.startSubsection(columnDetail1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.Output.Write([]byte("\n"))
 	if err := c.ContextFormat(tmpl, cc.Column); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	c.PostFormat(tmpl, NewColumnContext())

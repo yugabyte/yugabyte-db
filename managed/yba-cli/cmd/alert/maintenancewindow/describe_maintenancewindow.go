@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -28,13 +27,10 @@ var describeMaintenanceWindowCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(uuid) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No uuid specified to describe maintenance window\n",
-					formatter.RedColor))
+			util.Fatal("No uuid specified to describe maintenance window")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -50,7 +46,7 @@ var describeMaintenanceWindowCmd = &cobra.Command{
 
 		maintenanceWindowUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		mw, response, err := authAPI.GetMaintenanceWindow(maintenanceWindowUUID).Execute()
@@ -80,14 +76,10 @@ var describeMaintenanceWindowCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"No maintenance windows with uuid: %s found\n",
-						maintenanceWindowUUID,
-					),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf(
+				"No maintenance windows with uuid: %s found",
+				maintenanceWindowUUID,
+			))
 		}
 
 		maintenanceWindowCtx := formatter.Context{

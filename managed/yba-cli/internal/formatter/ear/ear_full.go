@@ -105,13 +105,13 @@ func (fear *FullEARContext) Write() error {
 	// Section 1
 	tmpl, err := fear.startSubsection(defaultFullEARGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fear.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fear.Output.Write([]byte("\n"))
 	if err := fear.ContextFormat(tmpl, fearc.EAR); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fear.PostFormat(tmpl, NewEARContext())
@@ -121,12 +121,12 @@ func (fear *FullEARContext) Write() error {
 	case util.AWSEARType:
 		tmpl, err = fear.startSubsection(aws.EAR1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.subSection("AWS KMS Details")
 		if err := fear.ContextFormat(tmpl, fearc.AWSEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, aws.NewEARContext())
@@ -134,11 +134,11 @@ func (fear *FullEARContext) Write() error {
 
 		tmpl, err = fear.startSubsection(aws.EAR2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.AWSEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, aws.NewEARContext())
@@ -146,23 +146,23 @@ func (fear *FullEARContext) Write() error {
 
 		tmpl, err = fear.startSubsection(aws.EAR3)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.AWSEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, aws.NewEARContext())
 	case util.AzureEARType:
 		tmpl, err = fear.startSubsection(azu.EAR1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.subSection("Azure KMS Details")
 		if err := fear.ContextFormat(tmpl, fearc.AzureEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, azu.NewEARContext())
@@ -170,11 +170,11 @@ func (fear *FullEARContext) Write() error {
 
 		tmpl, err = fear.startSubsection(azu.EAR2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.AzureEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, azu.NewEARContext())
@@ -182,12 +182,12 @@ func (fear *FullEARContext) Write() error {
 	case util.GCPEARType:
 		tmpl, err = fear.startSubsection(gcp.EAR1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.subSection("GCP KMS Details")
 		if err := fear.ContextFormat(tmpl, fearc.GCPEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, gcp.NewEARContext())
@@ -195,11 +195,11 @@ func (fear *FullEARContext) Write() error {
 
 		tmpl, err = fear.startSubsection(gcp.EAR2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.GCPEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, gcp.NewEARContext())
@@ -207,11 +207,11 @@ func (fear *FullEARContext) Write() error {
 
 		tmpl, err = fear.startSubsection(gcp.EAR3)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.GCPEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, gcp.NewEARContext())
@@ -219,12 +219,12 @@ func (fear *FullEARContext) Write() error {
 	case util.HashicorpVaultEARType:
 		tmpl, err = fear.startSubsection(hashicorp.EAR1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.subSection("Hashicorp Vault KMS Details")
 		if err := fear.ContextFormat(tmpl, fearc.HashicorpEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, hashicorp.NewEARContext())
@@ -232,11 +232,11 @@ func (fear *FullEARContext) Write() error {
 
 		tmpl, err = fear.startSubsection(hashicorp.EAR2)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.HashicorpEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, hashicorp.NewEARContext())
@@ -244,11 +244,11 @@ func (fear *FullEARContext) Write() error {
 
 		tmpl, err = fear.startSubsection(hashicorp.EAR3)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.HashicorpEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, hashicorp.NewEARContext())
@@ -256,11 +256,11 @@ func (fear *FullEARContext) Write() error {
 
 		tmpl, err = fear.startSubsection(hashicorp.EAR4)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.HashicorpEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, hashicorp.NewEARContext())
@@ -268,11 +268,11 @@ func (fear *FullEARContext) Write() error {
 
 		tmpl, err = fear.startSubsection(hashicorp.EAR5)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.HashicorpEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, hashicorp.NewEARContext())
@@ -280,12 +280,12 @@ func (fear *FullEARContext) Write() error {
 	case util.CipherTrustEARType:
 		tmpl, err = fear.startSubsection(ciphertrust.EAR1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.subSection("CipherTrust KMS Details")
 		if err := fear.ContextFormat(tmpl, fearc.CipherTrust); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, ciphertrust.NewEARContext())
@@ -299,11 +299,11 @@ func (fear *FullEARContext) Write() error {
 		}
 		tmpl, err = fear.startSubsection(tmplFormat)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.CipherTrust); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, ciphertrust.NewEARContext())
@@ -311,11 +311,11 @@ func (fear *FullEARContext) Write() error {
 
 		tmpl, err = fear.startSubsection(ciphertrust.EAR4)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.CipherTrust); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, ciphertrust.NewEARContext())
@@ -323,12 +323,12 @@ func (fear *FullEARContext) Write() error {
 	case util.OCIEARType:
 		tmpl, err = fear.startSubsection(oci.EAR1)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.subSection("OCI KMS Details")
 		if err := fear.ContextFormat(tmpl, fearc.OCIEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, oci.NewEARContext())
@@ -338,11 +338,11 @@ func (fear *FullEARContext) Write() error {
 		if !strings.EqualFold(fearc.OCIEAR.Oci.AuthType, util.OCIAuthTypeInstancePrincipal) {
 			tmpl, err = fear.startSubsection(oci.EAR2)
 			if err != nil {
-				logrus.Errorf("%s", err.Error())
+				logrus.Errorf("%s\n", err.Error())
 				return err
 			}
 			if err := fear.ContextFormat(tmpl, fearc.OCIEAR); err != nil {
-				logrus.Errorf("%s", err.Error())
+				logrus.Errorf("%s\n", err.Error())
 				return err
 			}
 			fear.PostFormat(tmpl, oci.NewEARContext())
@@ -351,11 +351,11 @@ func (fear *FullEARContext) Write() error {
 
 		tmpl, err = fear.startSubsection(oci.EAR3)
 		if err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		if err := fear.ContextFormat(tmpl, fearc.OCIEAR); err != nil {
-			logrus.Errorf("%s", err.Error())
+			logrus.Errorf("%s\n", err.Error())
 			return err
 		}
 		fear.PostFormat(tmpl, oci.NewEARContext())

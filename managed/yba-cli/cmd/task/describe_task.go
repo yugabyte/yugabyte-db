@@ -31,19 +31,17 @@ var describeTaskCmd = &cobra.Command{
 		authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
 		taskUUID := strings.TrimSpace(util.MaybeGetFlagString(cmd, "uuid"))
 		if taskUUID == "" {
-			logrus.Fatal(formatter.Colorize("--uuid cannot be empty\n", formatter.RedColor))
+			util.Fatal("--uuid cannot be empty")
 		}
 		t, err := describeTask(authAPI, taskUUID)
 		if errors.Is(err, ybaAuthClient.ErrTaskNotFound) {
-			logrus.Fatal(formatter.Colorize(
-				fmt.Sprintf("No task with UUID %s found (%s)\n", taskUUID, err.Error()),
-				formatter.RedColor))
+			util.Fatal(fmt.Sprintf("No task with UUID %s found (%s)", taskUUID, err.Error()))
 		}
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if err := task.WriteDescribe(os.Stdout, viper.GetString("output"), t); err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 }

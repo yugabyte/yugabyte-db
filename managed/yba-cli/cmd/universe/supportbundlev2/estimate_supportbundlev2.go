@@ -44,12 +44,12 @@ yba universe support-bundlev2 estimate --name <universe-name> \
 func runEstimateSupportBundleV2(cmd *cobra.Command, args []string) {
 	runCtx, err := prepareSupportBundleV2Run(cmd)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	dryRun, err := cmd.Flags().GetBool("dry-run")
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	if dryRun {
@@ -82,6 +82,6 @@ func runEstimateSupportBundleV2(cmd *cobra.Command, args []string) {
 		Format:  sbv2formatter.NewEstimateFormat(viper.GetString("output")),
 	}
 	if err := sbv2formatter.WriteEstimate(estimateCtx, estimate); err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }

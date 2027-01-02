@@ -66,14 +66,14 @@ func (p *PlacementBlockContext) Write(index int) error {
 	// Section 1
 	tmpl, err := p.startSubsection(defaultPlacementBlock)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	p.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Placement Block %d: Details", index+1), formatter.BlueColor)))
 	p.Output.Write([]byte("\n"))
 	if err := p.ContextFormat(tmpl, pc.PlacementBlock); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	p.PostFormat(tmpl, NewPlacementBlockContext())

@@ -22,14 +22,11 @@ func DeleteEITValidation(cmd *cobra.Command) {
 	viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 	configNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(configNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No encryption in transit config name found to delete\n",
-				formatter.RedColor))
+		util.Fatal("No encryption in transit config name found to delete")
 	}
 	err = util.ConfirmCommand(
 		fmt.Sprintf(
@@ -37,7 +34,7 @@ func DeleteEITValidation(cmd *cobra.Command) {
 			configNameFlag),
 		viper.GetBool("force"))
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }
 
@@ -47,14 +44,13 @@ func DeleteEITUtil(cmd *cobra.Command, commandCall, certType string) {
 
 	eitNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	var eitName string
 	if len(eitNameFlag) > 0 {
 		eitName = eitNameFlag
 	} else {
-		logrus.Fatalln(
-			formatter.Colorize("No configuration name found to delete\n", formatter.RedColor))
+		util.Fatal("No configuration name found to delete")
 	}
 
 	certs, response, err := authAPI.GetListOfCertificates().Execute()
@@ -85,16 +81,12 @@ func DeleteEITUtil(cmd *cobra.Command, commandCall, certType string) {
 	if len(r) < 1 {
 		errMessage := ""
 		if util.IsEmptyString(certType) {
-			errMessage = fmt.Sprintf("No configurations with name: %s found\n", eitName)
+			errMessage = fmt.Sprintf("No configurations with name: %s found", eitName)
 		} else {
 			errMessage = fmt.Sprintf(
-				"No configurations with name: %s and type: %s found\n", eitName, certType)
+				"No configurations with name: %s and type: %s found", eitName, certType)
 		}
-		logrus.Fatalf(
-			formatter.Colorize(
-				errMessage,
-				formatter.RedColor,
-			))
+		util.Fatal(errMessage)
 	}
 
 	eitUUID := r[0].GetUuid()
@@ -113,11 +105,8 @@ func DeleteEITUtil(cmd *cobra.Command, commandCall, certType string) {
 
 		logrus.Infoln(msg + "\n")
 	} else {
-		logrus.Errorf(
-			formatter.Colorize(
-				fmt.Sprintf(
-					"An error occurred while removing configuration %s (%s)\n",
-					eitName, eitUUID),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while removing configuration %s (%s)",
+			eitName, eitUUID))
 	}
 }

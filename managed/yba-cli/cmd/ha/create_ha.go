@@ -27,14 +27,12 @@ var createHACmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		clusterKey, err := cmd.Flags().GetString("cluster-key")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if util.IsEmptyString(clusterKey) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No cluster key found to create HA config\n",
-					formatter.RedColor))
+			util.Fatal("No cluster key found to create HA config")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -42,12 +40,12 @@ var createHACmd = &cobra.Command{
 
 		clusterKey, err := cmd.Flags().GetString("cluster-key")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		acceptAnyCert, err := cmd.Flags().GetBool("accept-any-certificate")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		formData := ybaclient.HAConfigFormData{
@@ -61,9 +59,7 @@ var createHACmd = &cobra.Command{
 		}
 
 		if haConfig == nil {
-			logrus.Fatalf(
-				formatter.Colorize("Failed to create HA config\n", formatter.RedColor),
-			)
+			util.Fatal("Failed to create HA config")
 		}
 
 		logrus.Infof("The HA configuration %s has been created\n",

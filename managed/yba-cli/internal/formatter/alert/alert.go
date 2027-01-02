@@ -86,7 +86,7 @@ func Write(ctx formatter.Context, alerts []ybaclient.Alert) error {
 		for _, alert := range alerts {
 			err := format(&Context{a: alert})
 			if err != nil {
-				logrus.Debugf("Error rendering alert: %v", err)
+				logrus.Debugf("Error rendering alert: %v\n", err)
 				return err
 			}
 		}

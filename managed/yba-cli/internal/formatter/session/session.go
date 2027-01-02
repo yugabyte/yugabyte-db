@@ -66,7 +66,7 @@ func Write(ctx formatter.Context, sessions []ybaclient.SessionInfo) error {
 		for _, session := range sessions {
 			err := format(&Context{s: session})
 			if err != nil {
-				logrus.Debugf("Error rendering session: %v", err)
+				logrus.Debugf("Error rendering session: %v\n", err)
 				return err
 			}
 		}

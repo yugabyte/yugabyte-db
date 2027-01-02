@@ -31,7 +31,7 @@ var listDestinationAlertCmd = &cobra.Command{
 		// filter by name and/or by destination code
 		destinationName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		r, response, err := destinationListRequest.Execute()

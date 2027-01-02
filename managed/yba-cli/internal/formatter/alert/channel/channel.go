@@ -96,7 +96,7 @@ func Write(ctx formatter.Context, alertChannels []util.AlertChannel) error {
 		for _, alertChannel := range alertChannels {
 			err := format(&Context{a: alertChannel})
 			if err != nil {
-				logrus.Debugf("Error rendering alert channel: %v", err)
+				logrus.Debugf("Error rendering alert channel: %v\n", err)
 				return err
 			}
 		}

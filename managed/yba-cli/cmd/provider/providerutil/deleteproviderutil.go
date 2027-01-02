@@ -23,21 +23,20 @@ func DeleteProviderValidation(cmd *cobra.Command) {
 	viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 	providerNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	var providerName string
 	if !util.IsEmptyString(providerNameFlag) {
 		providerName = providerNameFlag
 	} else {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize("No provider name found to delete\n", formatter.RedColor))
+		util.Fatal("No provider name found to delete")
 	}
 	err = util.ConfirmCommand(
 		fmt.Sprintf("Are you sure you want to delete %s: %s", util.ProviderType, providerName),
 		viper.GetBool("force"))
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }
 
@@ -47,7 +46,7 @@ func DeleteProviderUtil(cmd *cobra.Command, commandCall, providerCode string) {
 
 	providerName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	providerListRequest := authAPI.GetListOfProviders()
@@ -67,11 +66,7 @@ func DeleteProviderUtil(cmd *cobra.Command, commandCall, providerCode string) {
 	}
 
 	if len(r) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf("No providers with name: %s found\n", providerName),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf("No providers with name: %s found", providerName))
 	}
 
 	var providerUUID string
@@ -99,7 +94,7 @@ func DeleteProviderUtil(cmd *cobra.Command, commandCall, providerCode string) {
 				formatter.Colorize(providerName, formatter.GreenColor), providerUUID))
 			err = authAPI.WaitForTask(rTask.GetTaskUUID(), msg)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The provider %s (%s) has been deleted\n",

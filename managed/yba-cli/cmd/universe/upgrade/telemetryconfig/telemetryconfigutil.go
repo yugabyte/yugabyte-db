@@ -18,7 +18,6 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/universeutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 const allowOTLPRuntimeConfigKey = "yb.telemetry.allow_otlp"
@@ -94,10 +93,8 @@ func ResolveExporters(
 	for _, ref := range refs {
 		value := strings.TrimSpace(*ref)
 		if util.IsEmptyString(value) {
-			logrus.Fatal(formatter.Colorize(
-				"Every exporter requires an exporter_uuid, set to a telemetry provider "+
-					"UUID or name\n",
-				formatter.RedColor))
+			util.Fatal("Every exporter requires an exporter_uuid, set to a telemetry provider " +
+				"UUID or name")
 		}
 
 		// UUID first, so a provider named after another provider's UUID cannot
@@ -106,17 +103,13 @@ func ResolveExporters(
 		if !found {
 			matches := byName[value]
 			if len(matches) == 0 {
-				logrus.Fatal(formatter.Colorize(
-					"No telemetry provider found with UUID or name "+value+
-						". Run \"yba telemetry-provider list\" to see the available "+
-						"providers\n",
-					formatter.RedColor))
+				util.Fatal("No telemetry provider found with UUID or name " + value +
+					". Run \"yba telemetry-provider list\" to see the available " +
+					"providers")
 			}
 			if len(matches) > 1 {
-				logrus.Fatal(formatter.Colorize(
-					"More than one telemetry provider is named "+value+
-						". Use the exporter UUID instead\n",
-					formatter.RedColor))
+				util.Fatal("More than one telemetry provider is named " + value +
+					". Use the exporter UUID instead")
 			}
 			match = matches[0]
 			logrus.Debugf("Resolved exporter %s to %s\n", value, match.GetUuid())
@@ -179,11 +172,9 @@ func ValidateExporters(
 		for _, exporterUUID := range section.ExporterUUIDs {
 			info := resolved[exporterUUID]
 			if seen[exporterUUID] {
-				logrus.Fatal(formatter.Colorize(
-					fmt.Sprintf(
-						"Section %s references telemetry provider %s more than once\n",
-						section.Name, describeExporter(exporterUUID, info)),
-					formatter.RedColor))
+				util.Fatal(fmt.Sprintf(
+					"Section %s references telemetry provider %s more than once",
+					section.Name, describeExporter(exporterUUID, info)))
 			}
 			seen[exporterUUID] = true
 
@@ -198,15 +189,13 @@ func ValidateExporters(
 			if allowed {
 				continue
 			}
-			logrus.Fatal(formatter.Colorize(
-				fmt.Sprintf(
-					"Section %s exports %s, but telemetry provider %s is a %s sink. "+
-						"Reference it from %s instead\n",
-					section.Name, section.Signal,
-					describeExporter(exporterUUID, info),
-					signalDescription(capability),
-					otherSignalSections(section.Signal)),
-				formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"Section %s exports %s, but telemetry provider %s is a %s sink. "+
+					"Reference it from %s instead\n",
+				section.Name, section.Signal,
+				describeExporter(exporterUUID, info),
+				signalDescription(capability),
+				otherSignalSections(section.Signal)))
 		}
 	}
 }
@@ -255,17 +244,15 @@ func ValidateServerLogsSupport(
 	}
 	allowed, version, err := authAPI.ServerLogsExportYBAVersionCheck()
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if !allowed {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf(
-				"Server log export sections (%s) are not supported by YBA version %s. "+
-					"They require stable %s or preview %s\n",
-				strings.Join(used, ", "), version,
-				util.YBAAllowServerLogsExportMinStableVersion,
-				util.YBAAllowServerLogsExportMinPreviewVersion),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"Server log export sections (%s) are not supported by YBA version %s. "+
+				"They require stable %s or preview %s\n",
+			strings.Join(used, ", "), version,
+			util.YBAAllowServerLogsExportMinStableVersion,
+			util.YBAAllowServerLogsExportMinPreviewVersion))
 	}
 }
 
@@ -286,13 +273,11 @@ func ValidateKubernetesSupport(
 		}
 	}
 	if len(unsupported) > 0 {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf(
-				"Export types %s are not supported on Kubernetes universes, because their "+
-					"source runs on the VM rather than in the yb-master or yb-tserver "+
-					"pods the collector sidecar can reach. Remove the sections\n",
-				strings.Join(unsupported, ", ")),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"Export types %s are not supported on Kubernetes universes, because their "+
+				"source runs on the VM rather than in the yb-master or yb-tserver "+
+				"pods the collector sidecar can reach. Remove the sections\n",
+			strings.Join(unsupported, ", ")))
 	}
 
 	if config.Metrics == nil {
@@ -301,13 +286,11 @@ func ValidateKubernetesSupport(
 	// An empty list means every target server side, which includes NODE_AGENT_EXPORT that
 	// Kubernetes rejects, so it has to be spelled out rather than merely filtered.
 	if len(config.Metrics.ScrapeConfigTargets) == 0 {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf(
-				"metrics.scrape_config_targets must be set explicitly on a Kubernetes "+
-					"universe, since an empty list means every target. Supported "+
-					"targets: %s\n",
-				strings.Join(sortedK8sScrapeTargets(), ", ")),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"metrics.scrape_config_targets must be set explicitly on a Kubernetes "+
+				"universe, since an empty list means every target. Supported "+
+				"targets: %s\n",
+			strings.Join(sortedK8sScrapeTargets(), ", ")))
 	}
 	unsupportedTargets := make([]string, 0)
 	for _, target := range config.Metrics.ScrapeConfigTargets {
@@ -317,13 +300,11 @@ func ValidateKubernetesSupport(
 	}
 	if len(unsupportedTargets) > 0 {
 		sort.Strings(unsupportedTargets)
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf(
-				"metrics.scrape_config_targets %s cannot be scraped on a Kubernetes "+
-					"universe. Supported targets: %s\n",
-				strings.Join(unsupportedTargets, ", "),
-				strings.Join(sortedK8sScrapeTargets(), ", ")),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"metrics.scrape_config_targets %s cannot be scraped on a Kubernetes "+
+				"universe. Supported targets: %s\n",
+			strings.Join(unsupportedTargets, ", "),
+			strings.Join(sortedK8sScrapeTargets(), ", ")))
 	}
 }
 
@@ -377,12 +358,10 @@ func ValidateOTLPAllowed(
 	if strings.EqualFold(strings.TrimSpace(r), "true") {
 		return
 	}
-	logrus.Fatal(formatter.Colorize(
-		fmt.Sprintf(
-			"This config references an OTLP telemetry provider, which requires the global "+
-				"runtime configuration %s to be true\n",
-			allowOTLPRuntimeConfigKey),
-		formatter.RedColor))
+	util.Fatal(fmt.Sprintf(
+		"This config references an OTLP telemetry provider, which requires the global "+
+			"runtime configuration %s to be true\n",
+		allowOTLPRuntimeConfigKey))
 }
 
 // IsSameConfig reports whether two configs describe the same export setup. The API rejects

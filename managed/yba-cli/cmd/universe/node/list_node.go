@@ -5,6 +5,7 @@
 package node
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/sirupsen/logrus"
@@ -25,13 +26,11 @@ var listNodeCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(universeName) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to list node"+
-					"\n", formatter.RedColor))
+			util.Fatal("No universe name found to list node")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -41,7 +40,7 @@ var listNodeCmd = &cobra.Command{
 
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeListRequest = universeListRequest.Name(universeName)
 
@@ -51,7 +50,7 @@ var listNodeCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf("No universes with name: %s found\n", universeName)
+			util.Fatal(fmt.Sprintf("No universes with name: %s found", universeName))
 		}
 		selectedUniverse := r[0]
 		details := selectedUniverse.GetUniverseDetails()

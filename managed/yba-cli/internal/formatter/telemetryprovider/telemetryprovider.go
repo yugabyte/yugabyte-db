@@ -137,7 +137,7 @@ func Write(ctx formatter.Context, telemetryProviders []util.TelemetryProvider) e
 		for _, telemetryProvider := range telemetryProviders {
 			err := format(&Context{tp: telemetryProvider})
 			if err != nil {
-				logrus.Debugf("Error rendering telemetry provider: %v", err)
+				logrus.Debugf("Error rendering telemetry provider: %v\n", err)
 				return err
 			}
 		}

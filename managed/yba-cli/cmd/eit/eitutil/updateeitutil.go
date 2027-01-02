@@ -24,14 +24,11 @@ func UpdateEITValidation(cmd *cobra.Command) {
 	viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 	configNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(configNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No encryption in transit config name found to update\n",
-				formatter.RedColor))
+		util.Fatal("No encryption in transit config name found to update")
 	}
 	err = util.ConfirmCommand(
 		fmt.Sprintf(
@@ -39,7 +36,7 @@ func UpdateEITValidation(cmd *cobra.Command) {
 			configNameFlag),
 		viper.GetBool("force"))
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }
 
@@ -75,16 +72,12 @@ func GetEITConfig(
 	if len(r) < 1 {
 		errMessage := ""
 		if util.IsEmptyString(certType) {
-			errMessage = fmt.Sprintf("No configurations with name: %s found\n", eitName)
+			errMessage = fmt.Sprintf("No configurations with name: %s found", eitName)
 		} else {
 			errMessage = fmt.Sprintf(
-				"No configurations with name: %s and type: %s found\n", eitName, certType)
+				"No configurations with name: %s and type: %s found", eitName, certType)
 		}
-		logrus.Fatalf(
-			formatter.Colorize(
-				errMessage,
-				formatter.RedColor,
-			))
+		util.Fatal(errMessage)
 	}
 
 	return r[0]
@@ -103,12 +96,9 @@ func UpdateEITUtil(
 	}
 
 	if !rUpdate.GetSuccess() {
-		logrus.Errorf(
-			formatter.Colorize(
-				fmt.Sprintf(
-					"An error occurred while updating encryption in transit configration %s (%s)\n",
-					formatter.Colorize(eitName, formatter.GreenColor), eitUUID),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while updating encryption in transit configration %s (%s)",
+			formatter.Colorize(eitName, formatter.GreenColor), eitUUID))
 	}
 	logrus.Info(fmt.Sprintf("The encryption in transit configration %s (%s) has been updated\n",
 		formatter.Colorize(eitName, formatter.GreenColor), eitUUID))
@@ -131,11 +121,9 @@ func UpdateEITUtil(
 		Format: eit.NewEITFormat(viper.GetString("output")),
 	}
 	if len(r) < 1 {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf(
-				"An error occurred while adding encryption in transit configration %s (%s)\n",
-				eitName, eitUUID),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while adding encryption in transit configration %s (%s)",
+			eitName, eitUUID))
 	}
 	eit.Write(eitCtx, r)
 

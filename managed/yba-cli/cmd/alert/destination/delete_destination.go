@@ -28,19 +28,16 @@ var deleteDestinationAlertCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(name) == 0 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No name specified to delete alert destination\n",
-					formatter.RedColor))
+			util.Fatal("No name specified to delete alert destination")
 		}
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to delete %s: %s", "alert destination", name),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -48,7 +45,7 @@ var deleteDestinationAlertCmd = &cobra.Command{
 
 		destinationName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		alerts, response, err := authAPI.ListAlertDestinations().Execute()
@@ -72,11 +69,7 @@ var deleteDestinationAlertCmd = &cobra.Command{
 		}
 
 		if len(alerts) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No alert destinations with name: %s found\n", destinationName),
-					formatter.RedColor),
-			)
+			util.Fatal(fmt.Sprintf("No alert destinations with name: %s found", destinationName))
 		}
 
 		alertUUID := alerts[0].GetUuid()
@@ -93,12 +86,9 @@ var deleteDestinationAlertCmd = &cobra.Command{
 				formatter.Colorize(destinationName, formatter.GreenColor), alertUUID))
 
 		} else {
-			logrus.Errorf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while deleting alert destination %s (%s)\n",
-						formatter.Colorize(destinationName, formatter.GreenColor), alertUUID),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while deleting alert destination %s (%s)",
+				formatter.Colorize(destinationName, formatter.GreenColor), alertUUID))
 		}
 	},
 }

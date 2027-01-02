@@ -7,11 +7,9 @@ package ciphertrust
 import (
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/ear/earutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // createCipherTrustEARCmd represents the ear command
@@ -32,30 +30,17 @@ var createCipherTrustEARCmd = &cobra.Command{
 			password := util.MaybeGetFlagString(cmd, "password")
 			if len(username) == 0 || len(password) == 0 {
 				cmd.Help()
-				logrus.Fatalln(
-					formatter.Colorize(
-						"--username and --password are required for PASSWORD auth-type\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("--username and --password are required for PASSWORD auth-type")
 			}
 		} else if strings.EqualFold(authType, "REFRESH_TOKEN") {
 			refreshToken := util.MaybeGetFlagString(cmd, "refresh-token")
 			if len(refreshToken) == 0 {
 				cmd.Help()
-				logrus.Fatalln(
-					formatter.Colorize(
-						"--refresh-token is required for REFRESH_TOKEN auth-type\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("--refresh-token is required for REFRESH_TOKEN auth-type")
 			}
 		} else {
 			cmd.Help()
-			logrus.Fatalln(formatter.Colorize(
-				"Invalid --auth-type. Allowed values: PASSWORD, REFRESH_TOKEN\n",
-				formatter.RedColor,
-			))
+			util.Fatal("Invalid --auth-type. Allowed values: PASSWORD, REFRESH_TOKEN")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {

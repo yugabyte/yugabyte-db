@@ -36,7 +36,7 @@ var listReleaseCmd = &cobra.Command{
 
 		deploymentType, err := cmd.Flags().GetString("deployment-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(deploymentType) {
 			releasesListRequest = releasesListRequest.DeploymentType(
@@ -52,7 +52,7 @@ var listReleaseCmd = &cobra.Command{
 
 		releaseType, err := cmd.Flags().GetString("type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(releaseType) {
 			for _, v := range rList {
@@ -72,9 +72,9 @@ var listReleaseCmd = &cobra.Command{
 		}
 		if len(sortedReleases) < 1 {
 			if util.IsOutputType(formatter.TableFormatKey) {
-				logrus.Infoln("No YugabyteDB versions found\n")
+				logrus.Info("No YugabyteDB versions found\n")
 			} else {
-				logrus.Infoln("[]\n")
+				logrus.Info("[]\n")
 			}
 			return
 		}

@@ -8,7 +8,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 )
 
 // SupportBundleV2Cmd is the root command for support bundle v2 CLI operations.
@@ -34,10 +34,10 @@ func validateSupportBundleV2ManifestFile(cmd *cobra.Command, args []string) {
 
 	manifestFile, err := resolveManifestFile(cmd)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if err := cmd.Flags().Set(manifestFileFlag, manifestFile); err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	logrus.Infof("Using support bundle v2 manifest %s\n", manifestFile)
 }

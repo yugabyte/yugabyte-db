@@ -28,7 +28,7 @@ var LoginCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		force, err := cmd.Flags().GetBool("force")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		var email, password string
 		var data []byte
@@ -38,54 +38,41 @@ var LoginCmd = &cobra.Command{
 			fmt.Print("Enter email or username: ")
 			_, err = fmt.Scanln(&email)
 			if err != nil {
-				logrus.Fatalln(
-					formatter.Colorize("Could not read email: "+err.Error()+"\n",
-						formatter.RedColor))
+				util.Fatal("Could not read email: " + err.Error())
 			}
 
 			// Prompt for the password
 			fmt.Print("Enter password: ")
 			data, err = term.ReadPassword(int(os.Stdin.Fd()))
 			if err != nil {
-				logrus.Fatalln(
-					formatter.Colorize("Could not read password: "+err.Error()+"\n",
-						formatter.RedColor))
+				util.Fatal("Could not read password: " + err.Error())
 			}
 			password = string(data)
 
 		} else {
 			email, err = cmd.Flags().GetString("email")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			password, err = cmd.Flags().GetString("password")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 
 		if util.IsEmptyString(email) {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Email cannot be empty.\n",
-					formatter.RedColor))
+			util.Fatal("Email cannot be empty.")
 		}
 
 		if util.IsEmptyString(password) {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Password cannot be empty.\n",
-					formatter.RedColor))
+			util.Fatal("Password cannot be empty.")
 		}
 
-		logrus.Infoln("\n")
+		logrus.Info("\n")
 
 		authAPI, err := ybaAuthClient.NewAuthAPIClientInitialize(url, "")
 		if err != nil {
-			logrus.Fatal(
-				formatter.Colorize(
-					err.Error()+"\n",
-					formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		req := ybaclient.CustomerLoginFormData{
@@ -101,7 +88,7 @@ var LoginCmd = &cobra.Command{
 
 		showToken, err := cmd.Flags().GetBool("show-api-token")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		InitializeAuthenticatedSession(url, r.GetApiToken(), showToken)
 	},

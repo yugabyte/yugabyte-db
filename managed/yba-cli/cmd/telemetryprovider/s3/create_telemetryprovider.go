@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/telemetryprovider/telemetryproviderutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -39,64 +38,59 @@ var createS3TelemetryProviderCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetName(name)
 
 		accessKeyID, err := cmd.Flags().GetString("access-key-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		secretAccessKey, err := cmd.Flags().GetString("secret-access-key")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(accessKeyID) == 0 && len(secretAccessKey) == 0 {
 			awsCreds, err := util.AwsCredentialsFromEnv()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			accessKeyID = awsCreds.AccessKeyID
 			secretAccessKey = awsCreds.SecretAccessKey
 		}
 		if len(accessKeyID) == 0 || len(secretAccessKey) == 0 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"AWS Access Key ID and Secret Access Key are required\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("AWS Access Key ID and Secret Access Key are required")
 		}
 		config.SetAccessKey(accessKeyID)
 		config.SetSecretKey(secretAccessKey)
 
 		bucket, err := cmd.Flags().GetString("bucket")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(bucket) {
-			logrus.Fatalf(formatter.Colorize("S3 bucket is required\n", formatter.RedColor))
+			util.Fatal("S3 bucket is required")
 		}
 		config.SetBucket(bucket)
 
 		region, err := cmd.Flags().GetString("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(region) {
 			region, err = util.AWSRegionFromEnv()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		if util.IsEmptyString(region) {
-			logrus.Fatalf(formatter.Colorize("AWS region is required\n", formatter.RedColor))
+			util.Fatal("AWS region is required")
 		}
 		config.SetRegion(region)
 
 		directoryPrefix, err := cmd.Flags().GetString("directory-prefix")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(directoryPrefix) {
 			config.SetDirectoryPrefix(directoryPrefix)
@@ -104,7 +98,7 @@ var createS3TelemetryProviderCmd = &cobra.Command{
 
 		filePrefix, err := cmd.Flags().GetString("file-prefix")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(filePrefix) {
 			config.SetFilePrefix(filePrefix)
@@ -112,7 +106,7 @@ var createS3TelemetryProviderCmd = &cobra.Command{
 
 		partition, err := cmd.Flags().GetString("partition")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(partition) {
 			switch strings.ToLower(partition) {
@@ -121,14 +115,14 @@ var createS3TelemetryProviderCmd = &cobra.Command{
 			case util.MinuteS3Partition:
 				config.SetPartition(util.MinuteS3Partition)
 			default:
-				logrus.Fatalf(formatter.Colorize("Invalid partition specified. "+
-					"Allowed values: hour, minute\n", formatter.RedColor))
+				util.Fatal("Invalid partition specified. " +
+					"Allowed values: hour, minute")
 			}
 		}
 
 		marshaler, err := cmd.Flags().GetString("marshaler")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(marshaler) {
 			switch strings.ToUpper(marshaler) {
@@ -137,14 +131,14 @@ var createS3TelemetryProviderCmd = &cobra.Command{
 			case util.SumoICMarshaler:
 				config.SetMarshaler(util.SumoICMarshaler)
 			default:
-				logrus.Fatalf(formatter.Colorize("Invalid marshaler specified. "+
-					"Allowed values: OTLP_JSON, SUMO_IC\n", formatter.RedColor))
+				util.Fatal("Invalid marshaler specified. " +
+					"Allowed values: OTLP_JSON, SUMO_IC")
 			}
 		}
 
 		roleArn, err := cmd.Flags().GetString("role-arn")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(roleArn) {
 			config.SetRoleArn(roleArn)
@@ -152,7 +146,7 @@ var createS3TelemetryProviderCmd = &cobra.Command{
 
 		endpoint, err := cmd.Flags().GetString("endpoint")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(endpoint) {
 			config.SetEndpoint(endpoint)
@@ -161,7 +155,7 @@ var createS3TelemetryProviderCmd = &cobra.Command{
 		if cmd.Flags().Changed("disable-ssl") {
 			disableSSL, err := cmd.Flags().GetBool("disable-ssl")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			config.SetDisableSSL(disableSSL)
 		}
@@ -169,7 +163,7 @@ var createS3TelemetryProviderCmd = &cobra.Command{
 		if cmd.Flags().Changed("force-path-style") {
 			forcePathStyle, err := cmd.Flags().GetBool("force-path-style")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			config.SetForcePathStyle(forcePathStyle)
 		}
@@ -178,7 +172,7 @@ var createS3TelemetryProviderCmd = &cobra.Command{
 			includeUniverseAndNode, err := cmd.Flags().
 				GetBool("include-universe-and-node-in-prefix")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			config.SetIncludeUniverseAndNodeInPrefix(includeUniverseAndNode)
 		}
@@ -187,7 +181,7 @@ var createS3TelemetryProviderCmd = &cobra.Command{
 
 		tags, err := cmd.Flags().GetStringToString("tags")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetTags(tags)
 

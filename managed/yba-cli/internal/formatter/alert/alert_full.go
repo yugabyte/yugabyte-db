@@ -52,13 +52,13 @@ func (fa *FullAlertContext) Write() error {
 	// Section 1
 	tmpl, err := fa.startSubsection(defaultAlertListing)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fa.Output.Write([]byte("\n"))
 	if err := fa.ContextFormat(tmpl, fpc.Alert); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertContext())
@@ -67,11 +67,11 @@ func (fa *FullAlertContext) Write() error {
 	// Section 2: Alert Listing subSection 1
 	tmpl, err = fa.startSubsection(alertListing1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.Alert); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertContext())
@@ -81,11 +81,11 @@ func (fa *FullAlertContext) Write() error {
 
 	tmpl, err = fa.startSubsection(alertListing3)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.Alert); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertContext())
@@ -93,11 +93,11 @@ func (fa *FullAlertContext) Write() error {
 
 	tmpl, err = fa.startSubsection(alertListing4)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.Alert); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertContext())
@@ -105,11 +105,11 @@ func (fa *FullAlertContext) Write() error {
 
 	tmpl, err = fa.startSubsection(alertListing5)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fa.ContextFormat(tmpl, fpc.Alert); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fa.PostFormat(tmpl, NewAlertContext())

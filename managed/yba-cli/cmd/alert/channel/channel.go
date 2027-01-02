@@ -5,14 +5,13 @@
 package channel
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/channelutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/email"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/pagerduty"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/slack"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/webhook"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 )
 
 // ChannelAlertCmd set of commands are used to perform operations on policies
@@ -38,7 +37,7 @@ var listChannelAlertCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		channelType, err := cmd.Flags().GetString("type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		channelutil.ListChannelUtil(cmd, "", channelType)
 	},

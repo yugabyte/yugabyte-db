@@ -62,13 +62,13 @@ func (fr *FullExtractMetadataContext) Write() error {
 	// Section 1
 	tmpl, err := fr.startSubsection(defaultFullExtractMetadataGeneral)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.Output.Write([]byte(formatter.Colorize("General", formatter.GreenColor)))
 	fr.Output.Write([]byte("\n"))
 	if err := fr.ContextFormat(tmpl, frc.ExtractMetadata); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewExtractMetadataContext())
@@ -77,12 +77,12 @@ func (fr *FullExtractMetadataContext) Write() error {
 	// Section 2: ExtractMetadata Details subSection 1
 	tmpl, err = fr.startSubsection(releaseDetails1)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.subSection("Extract Metadata Details")
 	if err := fr.ContextFormat(tmpl, frc.ExtractMetadata); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewExtractMetadataContext())
@@ -91,11 +91,11 @@ func (fr *FullExtractMetadataContext) Write() error {
 	// Section 2: ExtractMetadata Details subSection 2
 	tmpl, err = fr.startSubsection(releaseDetails2)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := fr.ContextFormat(tmpl, frc.ExtractMetadata); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	fr.PostFormat(tmpl, NewExtractMetadataContext())

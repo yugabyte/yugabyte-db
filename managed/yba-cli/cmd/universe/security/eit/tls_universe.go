@@ -29,76 +29,57 @@ var tlsEncryptionInTransitCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to change settings\n",
-					formatter.RedColor))
+			util.Fatal("No universe name found to change settings")
 		}
 
 		if cmd.Flags().Changed("upgrade-option") {
 			upgradeOption, err := cmd.Flags().GetString("upgrade-option")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if strings.Compare(upgradeOption, "Rolling") == 0 {
 				cmd.Help()
-				logrus.Fatalln(
-					formatter.Colorize(
-						"Only a \"Non-Rolling\" type of restart is allowed for TLS upgrade.\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Only a \"Non-Rolling\" type of restart is allowed for TLS upgrade.")
 			}
 		}
 
 		clientToNodeEncryption, err := cmd.Flags().GetString("client-to-node-encryption")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(clientToNodeEncryption) {
 			clientToNodeEncryption = strings.ToUpper(clientToNodeEncryption)
 			if strings.Compare(clientToNodeEncryption, util.EnableOpType) != 0 &&
 				strings.Compare(clientToNodeEncryption, util.DisableOpType) != 0 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Invalid client-to-node-encryption value\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Invalid client-to-node-encryption value")
 			}
 		}
 
 		nodeToNodeEncryption, err := cmd.Flags().GetString("node-to-node-encryption")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(nodeToNodeEncryption) {
 			nodeToNodeEncryption = strings.ToUpper(nodeToNodeEncryption)
 			if strings.Compare(nodeToNodeEncryption, util.EnableOpType) != 0 &&
 				strings.Compare(nodeToNodeEncryption, util.DisableOpType) != 0 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Invalid node-to-node-encryption value\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Invalid node-to-node-encryption value")
 			}
 		}
 
 		// Validations before EIT upgrade operation
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.SecurityOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 
 		}
@@ -107,14 +88,13 @@ var tlsEncryptionInTransitCmd = &cobra.Command{
 				util.UniverseType, universeName),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 		if err != nil {
-			logrus.Fatalf(
-				formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -123,10 +103,7 @@ var tlsEncryptionInTransitCmd = &cobra.Command{
 		clusters := universeDetails.GetClusters()
 
 		if len(clusters) == 0 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"No clusters found in universe "+universeName+"\n",
-					formatter.RedColor))
+			util.Fatal("No clusters found in universe " + universeName)
 		}
 
 		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
@@ -141,7 +118,7 @@ var tlsEncryptionInTransitCmd = &cobra.Command{
 
 		clientToNodeEncryption, err := cmd.Flags().GetString("client-to-node-encryption")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(clientToNodeEncryption) {
 			clientToNodeEncryption = strings.ToUpper(clientToNodeEncryption)
@@ -167,7 +144,7 @@ var tlsEncryptionInTransitCmd = &cobra.Command{
 
 		nodeToNodeEncryption, err := cmd.Flags().GetString("node-to-node-encryption")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(nodeToNodeEncryption) {
 			nodeToNodeEncryption = strings.ToUpper(nodeToNodeEncryption)
@@ -191,7 +168,7 @@ var tlsEncryptionInTransitCmd = &cobra.Command{
 
 		rootAndClientRootCASame, err := cmd.Flags().GetBool("root-and-client-root-ca-same")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetRootAndClientRootCASame(rootAndClientRootCASame)
 

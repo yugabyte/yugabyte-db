@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -31,11 +30,11 @@ var updateRoleCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(name) {
 			cmd.Help()
-			logrus.Fatalln(formatter.Colorize("No role name found to create\n", formatter.RedColor))
+			util.Fatal("No role name found to create")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -45,7 +44,7 @@ var updateRoleCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rList, response, err := authAPI.ListRoles().Execute()
@@ -63,11 +62,7 @@ var updateRoleCmd = &cobra.Command{
 			r = rList
 		}
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No roles with name: %s found to update\n", name),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No roles with name: %s found to update", name))
 		}
 		updateRole := r[0]
 
@@ -76,11 +71,11 @@ var updateRoleCmd = &cobra.Command{
 
 		addPermission, err := cmd.Flags().GetStringArray("add-permission")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		removePermission, err := cmd.Flags().GetStringArray("remove-permission")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rolePermissions = removePermissions(removePermission, rolePermissions)

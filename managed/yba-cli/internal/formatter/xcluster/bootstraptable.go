@@ -69,7 +69,7 @@ func FullCopyTableWrite(
 		for _, table := range tables {
 			err := format(&FullCopyTable{b: table})
 			if err != nil {
-				logrus.Debugf("Error rendering table: %v", err)
+				logrus.Debugf("Error rendering table: %v\n", err)
 				return err
 			}
 		}

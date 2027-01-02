@@ -63,20 +63,20 @@ func (r *RegionContext) Write(index int) error {
 	// Section 1
 	tmpl, err := r.startSubsection(defaultRegion)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	r.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Region %d: Details", index+1), formatter.BlueColor)))
 	r.Output.Write([]byte("\n"))
 	if err := r.ContextFormat(tmpl, rc.Region); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	r.PostFormat(tmpl, NewRegionContext())
 
 	// Zones Subsection
-	logrus.Debugf("Number of Zones: %d", len(r.r.GetAzList()))
+	logrus.Debugf("Number of Zones: %d\n", len(r.r.GetAzList()))
 	r.subSection("Zones")
 	for i, v := range r.r.GetAzList() {
 		zoneContext := *NewZoneContext()

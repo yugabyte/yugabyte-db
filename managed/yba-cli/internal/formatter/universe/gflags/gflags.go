@@ -87,7 +87,7 @@ func NewGFlagsUniverseContext() *Context {
 func (c *Context) SpecificGFlags() string {
 	jsonBytes, err := json.MarshalIndent(c.g, "", "  ")
 	if err != nil {
-		logrus.Error("Error converting JSON to string:", err)
+		logrus.Errorf("Error converting JSON to string: %v\n", err)
 		return ""
 	}
 	return string(jsonBytes)

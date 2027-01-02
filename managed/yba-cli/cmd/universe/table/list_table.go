@@ -5,6 +5,7 @@
 package table
 
 import (
+	"fmt"
 	"os"
 	"strings"
 
@@ -27,13 +28,11 @@ var listTableCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(universeName) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to list tables"+
-					"\n", formatter.RedColor))
+			util.Fatal("No universe name found to list tables")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -43,7 +42,7 @@ var listTableCmd = &cobra.Command{
 
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeListRequest = universeListRequest.Name(universeName)
 
@@ -53,24 +52,24 @@ var listTableCmd = &cobra.Command{
 		}
 
 		if len(universeList) < 1 {
-			logrus.Fatalf("No universes with name: %s found\n", universeName)
+			util.Fatal(fmt.Sprintf("No universes with name: %s found", universeName))
 		}
 		selectedUniverse := universeList[0]
 		universeUUID := selectedUniverse.GetUniverseUUID()
 
 		includeParentTableInfo, err := cmd.Flags().GetBool("include-parent-table-info")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		includeColocatedParentTables, err := cmd.Flags().GetBool("include-colocated-parent-tables")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		xclusterSupportedOnly, err := cmd.Flags().GetBool("xcluster-supported-only")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		r, response, err := authAPI.
@@ -83,7 +82,7 @@ var listTableCmd = &cobra.Command{
 
 		tableName, err := cmd.Flags().GetString("table-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tables := make([]ybaclient.TableInfoResp, 0)

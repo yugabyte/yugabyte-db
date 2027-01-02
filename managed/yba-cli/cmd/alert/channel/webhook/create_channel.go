@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/channelutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -30,50 +29,42 @@ var createWebhookChannelAlertCmd = &cobra.Command{
 
 		webhookURL, err := cmd.Flags().GetString("webhook-url")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(webhookURL) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No webhook URL specified to create alert channel\n",
-					formatter.RedColor))
+			util.Fatal("No webhook URL specified to create alert channel")
 		}
 
 		authType, err := cmd.Flags().GetString("auth-type")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if strings.EqualFold(authType, util.BasicHttpAuthType) {
 			username, err := cmd.Flags().GetString("username")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			password, err := cmd.Flags().GetString("password")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(username) || util.IsEmptyString(password) {
-				logrus.Fatal(
-					formatter.Colorize(
-						"No username or password specified to create alert channel with basic authentication\n",
-						formatter.RedColor,
-					))
+				util.Fatal("No username or password specified to create alert channel " +
+					"with basic authentication")
 			}
 		} else if strings.EqualFold(authType, util.TokenHttpAuthType) {
 			tokenHeader, err := cmd.Flags().GetString("token-header")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			tokenValue, err := cmd.Flags().GetString("token-value")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(tokenValue) || util.IsEmptyString(tokenHeader) {
-				logrus.Fatal(
-					formatter.Colorize(
-						"No token header or value specified to create alert channel with token authentication\n",
-						formatter.RedColor))
+				util.Fatal("No token header or value specified to create alert channel " +
+					"with token authentication")
 			}
 		}
 
@@ -84,46 +75,46 @@ var createWebhookChannelAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		webhookURL, err := cmd.Flags().GetString("webhook-url")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		authType, err := cmd.Flags().GetString("auth-type")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var username, password, tokenHeader, tokenValue string
 		if strings.EqualFold(authType, util.BasicHttpAuthType) {
 			username, err = cmd.Flags().GetString("username")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			password, err = cmd.Flags().GetString("password")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		} else if strings.EqualFold(authType, util.TokenHttpAuthType) {
 
 			tokenHeader, err = cmd.Flags().GetString("token-header")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			tokenValue, err = cmd.Flags().GetString("token-value")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 
 		sendResolved, err := cmd.Flags().GetBool("send-resolved-notifications")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		reqBody := util.AlertChannelFormData{

@@ -27,7 +27,7 @@ func ListProviderUtil(cmd *cobra.Command, commandCall, providerCode string) {
 	// filter by name and/or by provider code
 	providerName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if providerName != "" {
 		providerListRequest = providerListRequest.Name(providerName)

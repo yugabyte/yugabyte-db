@@ -69,7 +69,7 @@ func Write(ctx formatter.Context, permissions []ybaclient.PermissionInfo) error 
 		for _, permission := range permissions {
 			err := format(&Context{p: permission})
 			if err != nil {
-				logrus.Debugf("Error rendering permission: %v", err)
+				logrus.Debugf("Error rendering permission: %v\n", err)
 				return err
 			}
 		}

@@ -66,14 +66,14 @@ func (rg *ResourceGroupContext) Write(index int) error {
 	// Section 1
 	tmpl, err := rg.startSubsection(defaultResourceGroup)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	rg.Output.Write([]byte(formatter.Colorize(
 		fmt.Sprintf("Resource Group %d: Details", index+1), formatter.BlueColor)))
 	rg.Output.Write([]byte("\n"))
 	if err := rg.ContextFormat(tmpl, rc.ResourceGroup); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	rg.PostFormat(tmpl, NewResourceGroupContext())
@@ -83,11 +83,11 @@ func (rg *ResourceGroupContext) Write(index int) error {
 	// Section 2: image bundle details
 	tmpl, err = rg.startSubsection(resourceGroupDetails)
 	if err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	if err := rg.ContextFormat(tmpl, rc.ResourceGroup); err != nil {
-		logrus.Errorf("%s", err.Error())
+		logrus.Errorf("%s\n", err.Error())
 		return err
 	}
 	rg.PostFormat(tmpl, NewResourceGroupContext())

@@ -300,22 +300,20 @@ func (a *AuthAPIClient) WaitForExtractMetadataCI(resourceUUID, message, operatio
 			if strings.Compare(operation, "url") == 0 {
 				r, response, err = a.GetExtractMetadata(resourceUUID).Execute()
 				if err != nil {
-					errMessage := util.ErrorFromHTTPResponse(
+					util.FatalHTTPError(
 						response,
 						err,
 						"Release",
 						"URL Extract Metadata")
-					logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 				}
 			} else {
 				r, response, err = a.GetUploadRelease(resourceUUID).Execute()
 				if err != nil {
-					errMessage := util.ErrorFromHTTPResponse(
+					util.FatalHTTPError(
 						response,
 						err,
 						"Release",
 						"File Extract Metadata")
-					logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 				}
 			}
 			currentStatus = r.GetStatus()
@@ -386,22 +384,20 @@ func (a *AuthAPIClient) WaitForExtractMetadataProgressBar(resourceUUID, message,
 			if strings.Compare(operation, "url") == 0 {
 				r, response, err = a.GetExtractMetadata(resourceUUID).Execute()
 				if err != nil {
-					errMessage := util.ErrorFromHTTPResponse(
+					util.FatalHTTPError(
 						response,
 						err,
 						"Release",
 						"URL Extract Metadata")
-					logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 				}
 			} else {
 				r, response, err = a.GetUploadRelease(resourceUUID).Execute()
 				if err != nil {
-					errMessage := util.ErrorFromHTTPResponse(
+					util.FatalHTTPError(
 						response,
 						err,
 						"Release",
 						"File Extract Metadata")
-					logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 				}
 			}
 
