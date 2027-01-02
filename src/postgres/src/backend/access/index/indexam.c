@@ -124,6 +124,9 @@ static inline void validate_relation_as_index(Relation r);
  * that:
  *   - indexrelid and indrelid both point to the base relation
  *   - index key: ybctid column
+ *
+ * The dummy fields are set on the shared relcache entry, so any field added here
+ * must also be preserved by RelationRebuildRelation().
  */
 Relation
 yb_dummy_baserel_index_open(Oid relationId, LOCKMODE lockmode)

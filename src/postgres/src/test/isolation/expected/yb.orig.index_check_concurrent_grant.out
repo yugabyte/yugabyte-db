@@ -1,0 +1,23 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s2_block s1_index_check s2_grant s2_unblock
+step s2_block: SELECT pg_advisory_lock(33467);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step s1_index_check: SELECT count(*) FROM yb_index_check('t_f_idx'::regclass); <waiting ...>
+step s2_grant: GRANT SELECT ON t TO PUBLIC;
+step s2_unblock: SELECT pg_advisory_unlock(33467);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step s1_index_check: <... completed>
+count
+-----
+    0
+(1 row)
+
