@@ -155,6 +155,10 @@ class YBTransaction : public std::enable_shared_from_this<YBTransaction> {
   // Returns transaction ID.
   const TransactionId& id() const;
 
+  // Returns transaction ID; unlike id(), safe to call while the transaction is being created on
+  // another thread, which assigns the ID.
+  TransactionId IdThreadSafe() const;
+
   const ConsistentReadPoint& read_point() const;
   ConsistentReadPoint& read_point();
 
