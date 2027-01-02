@@ -1025,7 +1025,8 @@
             "HEALTH_CHECK_NOT_RUNNING",
             "YBA_SCHEDULER_NOT_RUNNING",
             "TSERVER_FOLLOWER_LAG",
-            "YBA_OTEL_COLLECTOR_DOWN"
+            "YBA_OTEL_COLLECTOR_DOWN",
+            "NODE_MEMORY_AVAILABLE_LOW"
           ],
           "type" : "string"
         },
@@ -1238,7 +1239,8 @@
             "HEALTH_CHECK_NOT_RUNNING",
             "YBA_SCHEDULER_NOT_RUNNING",
             "TSERVER_FOLLOWER_LAG",
-            "YBA_OTEL_COLLECTOR_DOWN"
+            "YBA_OTEL_COLLECTOR_DOWN",
+            "NODE_MEMORY_AVAILABLE_LOW"
           ],
           "type" : "string"
         },
@@ -1547,7 +1549,8 @@
             "HEALTH_CHECK_NOT_RUNNING",
             "YBA_SCHEDULER_NOT_RUNNING",
             "TSERVER_FOLLOWER_LAG",
-            "YBA_OTEL_COLLECTOR_DOWN"
+            "YBA_OTEL_COLLECTOR_DOWN",
+            "NODE_MEMORY_AVAILABLE_LOW"
           ],
           "type" : "string"
         },
