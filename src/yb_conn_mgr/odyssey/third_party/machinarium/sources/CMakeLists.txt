@@ -48,32 +48,19 @@ set(machine_src
     # odyssey_stress). The Postgres symbols this file needs come from
     # yb_pg_tls_link_support.h, which in turn reads mm_io_t/mm_tls_t internals,
     # so the two archives would be mutually undefined.
-    ${YB_SRC_ROOT}/src/postgres/src/backend/libpq/be-secure-openssl.c)
+    "${YB_OD_PG_TLS_BACKEND_SOURCE}")
 
 add_library(machine_library_static STATIC ${machine_src})
 set_target_properties(machine_library_static PROPERTIES OUTPUT_NAME ${machine_library})
-# Clang only. Under -Wextra/-pedantic two diagnostics fire while compiling this
-# file: extra ';' from yb/yql/pggate's ybc_pg_typedefs.h, which postgres.h pulls
-# in, and a GNU statement expression in this file itself. -Werror would make
-# both fatal, so downgrade them for this one file. GCC needs nothing: it rejects
-# these Clang option names, and the -Wno-pedantic that
-# src/yb_conn_mgr/odyssey/CMakeLists.txt adds for it turns the same
-# diagnostics off.
-if(IS_CLANG)
-    set(_be_secure_openssl_flags
-        "-Wno-error=extra-semi -Wno-error=gnu-statement-expression-from-macro-expansion")
-endif()
 # Scope the Postgres include path to this one file rather than to the whole
 # target: It's required to include postgres.h, libpq/libpq.h and generated
 # pg_config*.h.
-# This file also needs ${YB_SRC_ROOT}/src (for yb/yql/pggate's ybc_util.h).
-# It is not listed here: which is supplied by YB's global include directories.
 set_source_files_properties(
-    ${YB_SRC_ROOT}/src/postgres/src/backend/libpq/be-secure-openssl.c
+    "${YB_OD_PG_TLS_BACKEND_SOURCE}"
     PROPERTIES
-        COMPILE_DEFINITIONS "YB_CONN_MGR=1"
-        COMPILE_FLAGS "${_be_secure_openssl_flags}"
-        INCLUDE_DIRECTORIES "${YB_BUILD_ROOT}/postgres_build/src/include")
+        COMPILE_DEFINITIONS "${YB_OD_PG_TLS_BACKEND_DEFINITIONS}"
+        COMPILE_FLAGS "${YB_OD_PG_TLS_BACKEND_COMPILE_FLAGS}"
+        INCLUDE_DIRECTORIES "${YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS}")
 # be-secure-openssl.c reads generated headers from postgres_build/src/include
 # (pg_config*.h, catalog/pg_*_d.h, utils/errcodes.h, storage/lwlocknames.h) that
 # only exist once the postgres target has run.
