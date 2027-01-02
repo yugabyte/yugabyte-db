@@ -1,8 +1,6 @@
-cmake_minimum_required(VERSION 2.8)
+cmake_minimum_required(VERSION 3.10)
 
 project(kiwi C)
-
-add_extra_yb_flags_in_odyssey()
 
 set(CLANGCOMPILERSTANDART gnu11)
 

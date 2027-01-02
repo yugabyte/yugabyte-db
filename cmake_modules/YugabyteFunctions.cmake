@@ -932,66 +932,23 @@ endfunction()
 
 # -------------------------------------------------------------------------------------------------
 
+# Adds Odyssey to this build. The variables set here are documented in
+# src/yb_conn_mgr/odyssey/CMakeLists.txt.
 macro(yb_setup_odyssey)
-  # Flags common to C and C++.
-  # TODO: Add -Werror=strict-prototypes
-  set(OD_EXTRA_COMPILER_FLAGS
-      -Werror=enum-conversion
-      -Wformat-nonliteral
-      -Wno-missing-field-initializers
-      -Wno-unused-but-set-variable
-      -Wno-unused-function
-      -Wno-unused-parameter
-      -Wno-unused-variable
-      # This is needed to e.g. have access to pthread_setname_np when including pthread.h.
-      -D_GNU_SOURCE
-     )
-  set(OD_EXTRA_C_FLAGS
-      -Wno-strict-prototypes
-     )
-
-  if(IS_CLANG)
-    list(APPEND OD_EXTRA_COMPILER_FLAGS
-         -Wno-language-extension-token
-         -Wno-shorten-64-to-32
-         -Wno-static-in-inline
-         -Wno-pointer-bool-conversion
-         -Wno-newline-eof
-        )
-  else()
-    # https://gist.githubusercontent.com/mbautin/323dd6fe9c6685377288397d4adf826c/raw
-    list(APPEND OD_EXTRA_C_FLAGS
-         -Wno-incompatible-pointer-types
-        )
-  endif()
-  if(IS_GCC)
-    list(APPEND OD_EXTRA_COMPILER_FLAGS -Wno-pedantic)
-    if("${COMPILER_VERSION}" MATCHES "^1[2-9][.].*$")
-      # To work around:
-      # https://gist.github.com/mbautin/c4d4193ff1c2c310ff6ed4d8a01bd385
-      list(APPEND OD_EXTRA_COMPILER_FLAGS -Wno-address)
-    endif()
-  endif()
-
-  set(MACHINARIUM_INCLUDE_DIRS
-      "${YB_SRC_ROOT}/src/yb_conn_mgr/odyssey/third_party/machinarium/sources")
-  set(MACHINARIUM_LIBRARIES "machine_library_static")
-
-  set(KIWI_INCLUDE_DIRS "${YB_SRC_ROOT}/src/yb_conn_mgr/odyssey/third_party/kiwi")
-  set(KIWI_LIBRARIES "kw_library_static")
-
-  set(YB_OD_INCLUDE_DIRS "${YB_SRC_ROOT}/src/yb_conn_mgr/protocol")
-
   set(POSTGRESQL_INCLUDE_DIR "${YB_BUILD_ROOT}/postgres_build/src/include")
   set(POSTGRESQL_LIBPGPORT "${PG_PORT_STATIC_LIB}")
   set(POSTGRESQL_LIBRARY "${PG_COMMON_STATIC_LIB}")
   set(PQ_LIBRARY "${LIBPQ_SHARED_LIB}")
-  set(od_binary "odyssey")
   set(OD_EXTRA_LIBRARIES ${OPENSSL_CRYPTO_LIBRARY} ${OPENSSL_SSL_LIBRARY})
-  set(od_extra_dependencies "postgres")
+  # Besides the libraries above, be-secure-openssl.c reads generated headers from
+  # postgres_build/src/include (pg_config*.h, catalog/pg_*_d.h, utils/errcodes.h,
+  # storage/lwlocknames.h) that only exist once the postgres target has run.
+  set(OD_EXTRA_DEPENDENCIES "postgres")
   set(YB_OD_PLATFORM_SOURCES
       "${YB_SRC_ROOT}/src/yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_host_platform.cc")
   set(YB_OD_PLATFORM_LIBRARIES "yb_util")
+
+  set(OD_BUILD_TESTS ON)
 
   set(OD_EXTRA_EXE_LINKER_FLAGS "-L${YB_BUILD_ROOT}/lib")
 
@@ -1001,18 +958,7 @@ macro(yb_setup_odyssey)
   # explicitly.
   string(APPEND OD_EXTRA_EXE_LINKER_FLAGS " ${YB_THIRDPARTY_MAYBE_INSTRUMENTED_RPATH_ARG}")
 
-  add_subdirectory(src/yb_conn_mgr/odyssey/third_party/machinarium)
-  add_subdirectory(src/yb_conn_mgr/odyssey/third_party/kiwi)
   add_subdirectory(src/yb_conn_mgr/odyssey)
-endmacro()
-
-# This macro is invoked in each Odyssey CMake file.
-macro(add_extra_yb_flags_in_odyssey)
-  add_compile_options(${OD_EXTRA_COMPILER_FLAGS})
-  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${OD_EXTRA_EXE_LINKER_FLAGS}")
-  foreach(od_extra_c_flag IN LISTS OD_EXTRA_C_FLAGS)
-    string(APPEND CMAKE_C_FLAGS " ${od_extra_c_flag}")
-  endforeach()
 endmacro()
 
 macro(add_cxx_no_sanitize_flag flag)

@@ -87,8 +87,8 @@ include_directories("${PROJECT_BINARY_DIR}/sources")
 add_executable(${od_binary} ${od_src})
 add_dependencies(${od_binary} build_libs)
 
-if(NOT "${od_extra_dependencies}" STREQUAL "")
-    add_dependencies(${od_binary} ${od_extra_dependencies})
+if(NOT "${OD_EXTRA_DEPENDENCIES}" STREQUAL "")
+    add_dependencies(${od_binary} ${OD_EXTRA_DEPENDENCIES})
 endif()
 
 if(THREADS_HAVE_PTHREAD_ARG)
