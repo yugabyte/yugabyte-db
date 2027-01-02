@@ -615,6 +615,22 @@ public class AttachDetachSpec {
       ConfigHelper configHelper,
       YsqlQueryExecutor ysqlQueryExecutor,
       RuntimeConfGetter confGetter) {
+    boolean multicloudEnabled = Util.isMulticloudEnabled(confGetter, this.provider.getCloudCode());
+    // The spec carries only this.provider, so a cluster on any other provider can't be attached.
+    UUID specProviderUUID = this.provider.getUuid();
+    for (UniverseDefinitionTaskParams.Cluster cluster :
+        this.universe.getUniverseDetails().clusters) {
+      for (UUID providerUUID : cluster.userIntent.getAllProviderUUIDs()) {
+        if (!specProviderUUID.equals(providerUUID)) {
+          throw new PlatformServiceException(
+              BAD_REQUEST,
+              String.format(
+                  "Cannot attach universe %s: cluster %s uses provider %s, but the spec carries"
+                      + " only provider %s",
+                  this.universe.getUniverseUUID(), cluster.uuid, providerUUID, specProviderUUID));
+        }
+      }
+    }
 
     // Check if provider exists, if not, save all entities related to provider (Region,
     // AvailabilityZone, AccessKey).
@@ -784,6 +800,13 @@ public class AttachDetachSpec {
     universeDetails.updateInProgress = false;
     universeDetails.updateSucceeded = true;
     universeDetails.universeDetached = false;
+
+    // Universe might not be converted to multicloud.
+    // Multicloud setting is not supposed to be reverted, so if universe is already
+    // multicloud - keeping it as is.
+    if (multicloudEnabled) {
+      Util.convertOldSchemaToProviderSpecifications(confGetter, universeDetails);
+    }
     this.universe.setUniverseDetails(universeDetails);
     this.universe.save();
 
