@@ -25,9 +25,10 @@ project(odyssey C)
 #
 # PostgreSQL's TLS backend, which builds the client-facing SSL_CTX. Required. It
 # takes a be-secure-openssl.c that supports YB_CONN_MGR, which only YugabyteDB's
-# has.
+# has. The be-secure-common.c in the same directory is compiled too, with the same
+# settings.
 #   YB_OD_PG_TLS_BACKEND_SOURCE        path of be-secure-openssl.c
-#   YB_OD_PG_TLS_BACKEND_DEFINITIONS   compile definitions, for this file only
+#   YB_OD_PG_TLS_BACKEND_DEFINITIONS   compile definitions, for these files only
 #   YB_OD_PG_TLS_BACKEND_COMPILE_FLAGS compiler flags (a string), likewise
 #   YB_OD_PG_TLS_BACKEND_INCLUDE_DIRS  include directories, likewise
 #
@@ -298,6 +299,12 @@ if("${MACHINARIUM_LIBRARIES}" STREQUAL "")
     include(BuildMachinarium)
     build_machinarium()
 endif()
+# YB: The be-secure-common.c in machinarium calls into libpgcommon, which calls into
+# libpgport. Set here because these libraries may not have been looked up yet when
+# machinarium is added. Not target_link_libraries(), which before CMake 3.13 takes
+# only targets of the same directory.
+set_property(TARGET machine_library_static APPEND PROPERTY
+             INTERFACE_LINK_LIBRARIES ${POSTGRESQL_LIBRARY} ${POSTGRESQL_LIBPGPORT})
 set(od_libraries ${od_libraries} ${MACHINARIUM_LIBRARIES} ${od_ssl} "dl")
 include_directories(${MACHINARIUM_INCLUDE_DIRS})
 

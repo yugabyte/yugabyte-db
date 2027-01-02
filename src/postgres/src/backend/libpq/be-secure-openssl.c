@@ -53,6 +53,9 @@
 
 /* YB includes */
 #include "common/base64.h"
+#ifdef YB_CONN_MGR
+#include "yb_pg_tls_ereport.h"
+#endif
 #ifndef YB_CONN_MGR
 #include "yb_ysql_conn_mgr_helper.h"
 #else
@@ -92,82 +95,6 @@ static uint32 host_cache_pointer(const char *key);
  * into conn mgr with help of YB_CONN_MGR macro.
  */
 #ifdef YB_CONN_MGR
-#undef ereport
-#undef errmsg
-#undef errmsg_internal
-#undef errcode
-#undef errdetail
-#undef errhint
-#undef errcode_for_file_access
-
-/* Must match YB_MAX_ERROR_MSG_LENGTH in machinarium io.h (cannot include that header). */
-#define YB_MAX_ERROR_MSG_LENGTH 1024
-
-extern void yb_pg_tls_report_error(const char *fmt,...) pg_attribute_printf(1, 2);
-
-static __thread char yb_pg_tls_last_msg[YB_MAX_ERROR_MSG_LENGTH];
-
-/* YB: Separate declaration, because pg_attribute_printf cannot appear on a definition */
-static int	yb_pg_tls_capture_msg(const char *fmt,...) pg_attribute_printf(1, 2);
-
-static int
-yb_pg_tls_capture_msg(const char *fmt,...)
-{
-	va_list		ap;
-	int			save_errno = errno;
-	size_t		used = strlen(yb_pg_tls_last_msg);
-
-	if (used > 0)
-	{
-		if (used + 2 < sizeof(yb_pg_tls_last_msg))
-		{
-			yb_pg_tls_last_msg[used++] = ':';
-			yb_pg_tls_last_msg[used++] = ' ';
-			yb_pg_tls_last_msg[used] = '\0';
-		}
-		else
-			return -1;
-	}
-
-	/*
-	 * Defensive: restore errno so %m (via pg_vsnprintf) still reflects the
-	 * value at entry, matching errmsg().  The bookkeeping above should not
-	 * change errno.
-	 */
-	errno = save_errno;
-	va_start(ap, fmt);
-	vsnprintf(yb_pg_tls_last_msg + used, sizeof(yb_pg_tls_last_msg) - used, fmt, ap);
-	va_end(ap);
-	return 0;
-}
-
-static int
-yb_pg_tls_ignore_errcode(int sqlerrcode)
-{
-	(void) sqlerrcode;
-	return 0;
-}
-
-#define errmsg				yb_pg_tls_capture_msg
-#define errmsg_internal		yb_pg_tls_capture_msg
-#define errdetail			yb_pg_tls_capture_msg
-#define errhint				yb_pg_tls_capture_msg
-#define errcode(sqlerrcode)	yb_pg_tls_ignore_errcode(sqlerrcode)
-#define errcode_for_file_access() yb_pg_tls_ignore_errcode(0)
-
-#define ereport(elevel, ...) \
-	do { \
-		int			_yb_elevel = (elevel); \
-		int			_yb_errno = errno; \
-\
-		yb_pg_tls_last_msg[0] = '\0'; \
-		errno = _yb_errno; \
-		(void) (__VA_ARGS__); \
-		if (_yb_elevel >= LOG) \
-			yb_pg_tls_report_error("%s", \
-				yb_pg_tls_last_msg[0] ? yb_pg_tls_last_msg : "SSL error"); \
-	} while (0)
-
 /*
  * ConnMgr links this object into libmachinarium.a without the Postgres
  * backend, so Assert() must not call ExceptionalCondition (undefined at
@@ -261,19 +188,17 @@ static int	yb_be_tls_set_peer_cert_info(Port *port);
 /*
  * YB: This function was originally written to create SSL context for postgres TLS connection.
  * It is now called by conn mgr during the initial handshake.
- * Conn mgr links to only be-secure-openssl.c to re-use context creation implementation.
- * The functions which are out of this file check_ssl_key_file_permissions(),
- * run_ssl_passphrase_command() and ssl_protocol_version_to_openssl() are manually copied
- * into conn mgr.
+ * Conn mgr compiles this file to re-use context creation implementation.
+ * check_ssl_key_file_permissions() and run_ssl_passphrase_command() come from
+ * be-secure-common.c, which conn mgr compiles through yb_pg_tls_backend_common.c.
  */
 #ifdef YB_CONN_MGR
 /*
  * YB: Conn mgr build of be_tls_init().  This function was originally written to create SSL context for postgres TLS connection.
  * It is now called by conn mgr during the initial handshake.
- * Conn mgr links to only be-secure-openssl.c to re-use context creation implementation.
- * The functions which are out of this file check_ssl_key_file_permissions(),
- * run_ssl_passphrase_command() and ssl_protocol_version_to_openssl() are manually copied
- * into conn mgr.
+ * Conn mgr compiles this file to re-use context creation implementation.
+ * check_ssl_key_file_permissions() and run_ssl_passphrase_command() come from
+ * be-secure-common.c, which conn mgr compiles through yb_pg_tls_backend_common.c.
  */
 int
 be_tls_init(bool isServerStart)

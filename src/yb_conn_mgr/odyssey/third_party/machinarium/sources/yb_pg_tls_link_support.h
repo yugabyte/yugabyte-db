@@ -3,7 +3,9 @@
  *
  * be-secure-openssl.c is compiled into libmachinarium under YB_CONN_MGR and
  * expects Postgres symbols (GUC storage, AllocateFile, GetConfigOption, …).
- * Conn mgr cannot link the full backend, so those definitions live here.
+ * Conn mgr cannot link the full backend, so those definitions live here.  The
+ * two functions it needs from be-secure-common.c are compiled from that file by
+ * yb_pg_tls_backend_common.c.
  *
  * NOTE: this header contains external-linkage definitions, not just
  * declarations, so it must be included from exactly one translation unit
@@ -63,6 +65,8 @@ static char ssl_empty_string[] = "";
 
 void yb_pg_tls_report_error(const char *fmt, ...)
 	__attribute__((format(printf, 1, 2)));
+void yb_pg_tls_report_final_error(const char *fmt, ...)
+	__attribute__((format(printf, 1, 2)));
 
 static char *mm_tls_pg_str(char *s)
 {
@@ -117,147 +121,55 @@ int FreeFile(FILE *file)
 }
 
 /*
- * Copy of PostgreSQL be-secure-common.c: run_ssl_passphrase_command().
- * Conn mgr cannot link the entire postgres codebase.
- */
-int run_ssl_passphrase_command(const char *prompt, bool is_server_start,
-			       char *buf, int size)
-{
-	char command[4096];
-	const char *src;
-	size_t n = 0;
-	FILE *fh;
-	size_t len;
-
-	(void)is_server_start;
-	if (size <= 0)
-		return 0;
-	buf[0] = '\0';
-	if (ssl_passphrase_command == NULL || ssl_passphrase_command[0] == '\0')
-		return 0;
-	if (prompt == NULL)
-		prompt = "";
-
-	for (src = ssl_passphrase_command; *src; src++) {
-		if (src[0] == '%' && src[1] == 'p') {
-			size_t plen = strlen(prompt);
-			if (n + plen + 1 > sizeof(command))
-				goto too_long;
-			memcpy(command + n, prompt, plen);
-			n += plen;
-			src++;
-		} else if (src[0] == '%' && src[1] == '%') {
-			if (n + 2 > sizeof(command))
-				goto too_long;
-			command[n++] = '%';
-			src++;
-		} else {
-			if (n + 2 > sizeof(command))
-				goto too_long;
-			command[n++] = *src;
-		}
-	}
-	command[n] = '\0';
-
-	fh = popen(command, "r");
-	if (fh == NULL) {
-		yb_pg_tls_report_error(
-			"could not execute ssl_passphrase_command");
-		return 0;
-	}
-	if (!fgets(buf, size, fh)) {
-		int read_error = ferror(fh);
-
-		memset(buf, 0, (size_t)size);
-		pclose(fh);
-		if (read_error)
-			yb_pg_tls_report_error(
-				"could not read from ssl_passphrase_command");
-		return 0;
-	}
-	if (pclose(fh) != 0) {
-		memset(buf, 0, (size_t)size);
-		yb_pg_tls_report_error("ssl_passphrase_command failed");
-		return 0;
-	}
-
-	len = strlen(buf);
-	while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
-		buf[--len] = '\0';
-	return (int)len;
-
-too_long:
-	yb_pg_tls_report_error("ssl_passphrase_command is too long");
-	return 0;
-}
-
-/*
- * Copy of PostgreSQL be-secure-common.c: check_ssl_key_file_permissions().
- * Conn mgr cannot link the entire postgres codebase.
- */
-bool check_ssl_key_file_permissions(const char *ssl_key_file,
-				    bool isServerStart)
-{
-	struct stat buf;
-
-	(void)isServerStart;
-	if (stat(ssl_key_file, &buf) != 0) {
-		yb_pg_tls_report_error(
-			"could not access private key file \"%s\": %s",
-			ssl_key_file, strerror(errno));
-		return false;
-	}
-	if (!S_ISREG(buf.st_mode)) {
-		yb_pg_tls_report_error(
-			"private key file \"%s\" is not a regular file",
-			ssl_key_file);
-		return false;
-	}
-#if !defined(WIN32) && !defined(__CYGWIN__)
-	if (buf.st_uid != geteuid() && buf.st_uid != 0) {
-		yb_pg_tls_report_error(
-			"private key file \"%s\" must be owned by the database user or root",
-			ssl_key_file);
-		return false;
-	}
-	if ((buf.st_uid == geteuid() && buf.st_mode & (S_IRWXG | S_IRWXO)) ||
-	    (buf.st_uid == 0 && buf.st_mode & (S_IWGRP | S_IXGRP | S_IRWXO))) {
-		yb_pg_tls_report_error(
-			"private key file \"%s\" has group or world access; "
-			"file must have permissions u=rw (0600) or less if owned by the "
-			"database user, or permissions u=rw,g=r (0640) or less if owned by root",
-			ssl_key_file);
-		return false;
-	}
-#endif
-	return true;
-}
-
-/*
  * be-secure-openssl.c cannot include machinarium types.  Bind the current
  * mm_io_t around be_tls_init() so ereport() can fill io->tls_error_msg.
  */
 static __thread mm_io_t *yb_pg_tls_io;
 
+/*
+ * In Postgres an ERROR or FATAL ends be_tls_init().  Here ereport() returns and
+ * be_tls_init() may report again as a consequence, so the first such message is
+ * the one to keep.  Set once it has been reported for the current mm_io_t.
+ */
+static __thread bool yb_pg_tls_error_is_final;
+
 void yb_pg_tls_set_current_io(mm_io_t *io)
 {
 	yb_pg_tls_io = io;
+	yb_pg_tls_error_is_final = false;
+}
+
+__attribute__((format(printf, 1, 0)))
+static void yb_pg_tls_vreport_error(const char *fmt, va_list args)
+{
+	if (yb_pg_tls_io == NULL || yb_pg_tls_error_is_final)
+		return;
+
+	mm_vsnprintf(yb_pg_tls_io->tls_error_msg,
+		     sizeof(yb_pg_tls_io->tls_error_msg), (char *)fmt, args);
+	yb_pg_tls_io->tls_error = 1;
+	mm_errno_set(EINVAL);
+	errno = EINVAL;
 }
 
 void yb_pg_tls_report_error(const char *fmt, ...)
 {
 	va_list args;
 
-	if (yb_pg_tls_io == NULL)
-		return;
+	va_start(args, fmt);
+	yb_pg_tls_vreport_error(fmt, args);
+	va_end(args);
+}
+
+/* Like yb_pg_tls_report_error(), but later reports do not replace the message. */
+void yb_pg_tls_report_final_error(const char *fmt, ...)
+{
+	va_list args;
 
 	va_start(args, fmt);
-	mm_vsnprintf(yb_pg_tls_io->tls_error_msg,
-		     sizeof(yb_pg_tls_io->tls_error_msg), (char *)fmt, args);
+	yb_pg_tls_vreport_error(fmt, args);
 	va_end(args);
-	yb_pg_tls_io->tls_error = 1;
-	mm_errno_set(EINVAL);
-	errno = EINVAL;
+	yb_pg_tls_error_is_final = true;
 }
 
 /*
