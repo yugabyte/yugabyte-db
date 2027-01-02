@@ -737,6 +737,10 @@ void YBCTCMallocDrainCpuCaches() {
   TCMallocDrainCpuCaches();
 }
 
+void YBCTCMallocTrimThreadCacheIfAbove(int64_t threshold_bytes) {
+  TCMallocTrimThreadCacheIfAbove(threshold_bytes);
+}
+
 YbcStatus YBCGetHeapSnapshot(
     YbcHeapSnapshotSample** snapshot, int64_t* num_samples, bool peak_heap) {
   // Always sort by estimated bytes on Google TCMalloc (sampled bytes if gperftools).

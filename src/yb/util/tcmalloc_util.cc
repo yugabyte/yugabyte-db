@@ -208,6 +208,21 @@ void TCMallocDrainCpuCaches() {
 #endif
 }
 
+void TCMallocTrimThreadCacheIfAbove(int64_t threshold_bytes) {
+#if YB_GOOGLE_TCMALLOC
+  if (tcmalloc::MallocExtension::PerCpuCachesActive()) {
+    return;
+  }
+  // A thread raises its own cache limit until the process-wide budget is used up, so a burst of
+  // frees can leave it holding most of the budget. TCMalloc trims it only on later frees.
+  if (static_cast<int64_t>(GetTCMallocProperty("tcmalloc.thread_cache_free")) <=
+      threshold_bytes) {
+    return;
+  }
+  tcmalloc::MallocExtension::MarkThreadIdle();
+#endif
+}
+
 #if YB_GOOGLE_TCMALLOC
 // Sets the given property to the given value in Google tcmalloc using a Set... function and
 // immediately calls the corresponding Get... function to verify the effective new value of the

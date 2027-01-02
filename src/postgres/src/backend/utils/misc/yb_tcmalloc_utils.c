@@ -387,14 +387,91 @@ assign_tcmalloc_sample_period(int newval, void *extra)
  * caches to the central free lists, which can free whole spans for the
  * release to return.  It visits every size class on every CPU that the
  * backend ran on, which costs tens of microseconds per statement.
+ *
+ * With per-thread caches, the backend's thread cache can grow to most of the
+ * process's thread cache budget (ysql_tcmalloc_max_total_thread_cache_bytes),
+ * and TCMalloc shrinks it only on later frees, so an idle backend keeps it.  Above TCMalloc's nominal per-thread
+ * cap, return the whole cache, like the drain, before the release.  Below it,
+ * keep the cache warm: emptying it after every statement would restart
+ * TCMalloc's slow-start growth on the next one.
  */
+#define YB_TCMALLOC_IDLE_THREAD_CACHE_TRIM_BYTES (4 * 1024 * 1024)
+
 void
 YbReleaseTCMallocMemoryAfterStatement(void)
 {
 	if (yb_tcmalloc_drain_cpu_caches_after_statement)
 		YBCTCMallocDrainCpuCaches();
+	YBCTCMallocTrimThreadCacheIfAbove(YB_TCMALLOC_IDLE_THREAD_CACHE_TRIM_BYTES);
 	if (yb_tcmalloc_release_after_statement)
 		YBCTCMallocReleaseMemoryToSystemWithLookbacks(PG_INT64_MAX,
 													  yb_tcmalloc_skip_subrelease_short_interval,
 													  yb_tcmalloc_skip_subrelease_long_interval);
 }
+
+#ifdef YB_GOOGLE_TCMALLOC
+/*
+ * TCMalloc internal: sets TCMalloc's per_cpu_caches parameter.  The public
+ * setter refuses to disable per-CPU caches unless TCMalloc is built for
+ * per-thread mode; this variant skips that check.  Weak because this file is
+ * also linked into the tserver and master.  In non-LTO builds they load it as
+ * libyb_pgbackend.so and do not export TCMalloc's symbols, so it stays NULL.
+ * In LTO builds the backend objects are linked straight into the yb-master
+ * executable together with TCMalloc, so it resolves there.
+ */
+extern void TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement(bool v);
+#pragma weak TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement
+
+/* Behind MallocExtension::SetMaxTotalThreadCacheBytes; weak for the same reason. */
+extern void TCMalloc_Internal_SetMaxTotalThreadCacheBytes(int64_t v);
+#pragma weak TCMalloc_Internal_SetMaxTotalThreadCacheBytes
+
+static void YbSetTCMallocCacheMode(void) __attribute__((constructor(101)));
+
+/*
+ * Keeps TCMalloc from using per-CPU caches in the postmaster and the backends
+ * it forks.  A backend allocates almost entirely on one thread, so per-CPU
+ * caches only leave it a separate cache on each CPU the scheduler moves it
+ * to; per-thread caches keep one.
+ *
+ * pg_wrapper sets YB_PG_TCMALLOC_DISABLE_PER_CPU_CACHES=1 when it starts the
+ * postmaster (gflag ysql_tcmalloc_per_cpu_caches).  This constructor also runs
+ * in the tserver and master, and in LTO builds the weak symbol resolves there
+ * (see above), so the env var check is what keeps it from turning off their
+ * per-CPU caches.
+ *
+ * TCMalloc activates per-CPU caches in a static constructor of its own, and
+ * cannot deactivate them later, so the parameter must be set before that
+ * constructor runs.  TCMalloc is linked statically into the postgres
+ * executable and registers no prioritized constructors, so this one, with a
+ * priority, runs first.
+ *
+ * It also sets the total thread cache budget from
+ * YB_PG_TCMALLOC_MAX_TOTAL_THREAD_CACHE_BYTES (gflag
+ * ysql_tcmalloc_max_total_thread_cache_bytes).  A thread raises its own cache
+ * limit until that process-wide budget is used up, and a backend has one
+ * allocating thread, so the budget is in effect the backend's cache size.
+ * Forked backends inherit it.
+ */
+static void
+YbSetTCMallocCacheMode(void)
+{
+	const char *max_thread_cache_bytes;
+
+	if (!YBCIsEnvVarTrue("YB_PG_TCMALLOC_DISABLE_PER_CPU_CACHES"))
+		return;
+
+	if (TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement != NULL)
+		TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement(false);
+
+	max_thread_cache_bytes = getenv("YB_PG_TCMALLOC_MAX_TOTAL_THREAD_CACHE_BYTES");
+	if (max_thread_cache_bytes != NULL &&
+		TCMalloc_Internal_SetMaxTotalThreadCacheBytes != NULL)
+	{
+		int64_t		bytes = strtoll(max_thread_cache_bytes, NULL, 10);
+
+		if (bytes > 0)
+			TCMalloc_Internal_SetMaxTotalThreadCacheBytes(bytes);
+	}
+}
+#endif

@@ -162,6 +162,7 @@ void YBCTCMallocReleaseFreeMemory(int64_t bytes);
 void YBCTCMallocReleaseMemoryToSystemWithLookbacks(
     int64_t bytes, int64_t short_interval_ms, int64_t long_interval_ms);
 void YBCTCMallocDrainCpuCaches();
+void YBCTCMallocTrimThreadCacheIfAbove(int64_t threshold_bytes);
 YbcStatus YBCGetHeapSnapshot(YbcHeapSnapshotSample** snapshot,
                              int64_t* num_samples,
                              bool peak_heap);
