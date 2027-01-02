@@ -20,6 +20,7 @@ import time
 import glob
 import subprocess
 import random
+import shutil
 import sys
 import tempfile
 import atexit
@@ -46,6 +47,14 @@ import dataclasses
 # build and baseline build.
 ARCHIVE_FOR_WORKERS_NAME = 'archive_for_tests_on_spark.tar.gz.spark-no-extract'
 BASELINE_ARCHIVE_FOR_WORKERS_NAME = 'archive_for_tests_on_spark_baseline.tar.gz.spark-no-extract'
+
+# How the worker archive is compressed: gzip, unless this variable says zstd and the host that
+# makes the archive has the zstd program. zstd decompresses several times faster than gzip on one
+# core, and decompression is most of what a worker's extraction takes. The archive keeps its name
+# either way: a worker tells the two apart by the archive's first bytes
+# (run_tests_on_spark.UNTAR_SCRIPT_TEMPLATE), and needs the zstd program to read a zstd one.
+ARCHIVE_COMPRESSION_ENV_VAR = 'YB_SPARK_ARCHIVE_COMPRESSION'
+ZSTD_COMPRESS_CMD = ['zstd', '-q', '-f', '-T0', '-3']
 
 CLOCK_SYNC_WAIT_LOGGING_INTERVAL_SEC = 10
 
@@ -316,6 +325,41 @@ def validate_mvn_local_repo(mvn_local_repo: str) -> None:
         logging.info(f"All Maven plugin patterns were found in local repo {mvn_local_repo}")
 
 
+def use_zstd_for_archive() -> bool:
+    """Whether a worker archive made on this host is to be compressed with zstd."""
+    requested = os.environ.get(ARCHIVE_COMPRESSION_ENV_VAR, '').strip().lower()
+    if requested in ('', 'gzip'):
+        return False
+    if requested != 'zstd':
+        logging.warning("%s=%s is neither gzip nor zstd, using gzip",
+                        ARCHIVE_COMPRESSION_ENV_VAR, requested)
+        return False
+    if shutil.which('zstd') is None:
+        logging.warning("%s asks for zstd, which this host does not have, using gzip",
+                        ARCHIVE_COMPRESSION_ENV_VAR)
+        return False
+    return True
+
+
+def create_zstd_archive(paths: List[str], dest_path: str, cwd: str) -> None:
+    """Writes a zstd-compressed tarball of paths, which are relative to cwd, to dest_path."""
+    tar_args = ['tar', '-c', '-f', '-'] + paths
+    zstd_args = ZSTD_COMPRESS_CMD + ['-', '-o', dest_path]
+    logging.info("Running the tar command: %s | %s", tar_args, zstd_args)
+    tar = subprocess.Popen(tar_args, cwd=cwd, stdout=subprocess.PIPE)
+    assert tar.stdout is not None
+    try:
+        zstd_exit_code = subprocess.call(zstd_args, stdin=tar.stdout)
+    finally:
+        tar.stdout.close()
+        tar_exit_code = tar.wait()
+    # zstd first: when it stops early, tar fails too, on its closed output.
+    if zstd_exit_code != 0:
+        raise subprocess.CalledProcessError(zstd_exit_code, zstd_args)
+    if tar_exit_code != 0:
+        raise subprocess.CalledProcessError(tar_exit_code, tar_args)
+
+
 # Packs the worker archive for the tree described by conf, including mvn_local_repo as that
 # tree's Maven repository. Java tests run `mvn --offline` on the worker, so the repo has to be
 # included into the archive. Raises an error if mvn_local_repo is outside of build subdirectory.
@@ -354,13 +398,7 @@ def create_archive_for_workers(conf: TestConfig, mvn_local_repo: str) -> None:
 
         # TODO: save the list of files added to the archive to a separate file for debuggability.
         # TODO: use zip instead of tar/gz.
-        tar_args = [
-            'tar',
-        ] + (['-I', 'pigz'] if has_pigz() else ['-z']) + [
-            '-c',
-            '-f',
-            tmp_dest_path
-        ] + [
+        archived_paths = [
             path_rel_to_src_dir
             for path_rel_to_src_dir in paths_in_src_dir
             if os.path.exists(os.path.join(yb_src_root, path_rel_to_src_dir))
@@ -374,12 +412,20 @@ def create_archive_for_workers(conf: TestConfig, mvn_local_repo: str) -> None:
             if os.path.exists(test_program_path)
         ]
 
-        logging.info("Running the tar command: %s", tar_args)
-        subprocess.check_call(tar_args, cwd=yb_src_root)
+        if use_zstd_for_archive():
+            create_zstd_archive(archived_paths, tmp_dest_path, cwd=yb_src_root)
+        else:
+            tar_args = [
+                'tar',
+            ] + (['-I', 'pigz'] if has_pigz() else ['-z']) + [
+                '-c',
+                '-f',
+                tmp_dest_path
+            ] + archived_paths
+            logging.info("Running the tar command: %s", tar_args)
+            subprocess.check_call(tar_args, cwd=yb_src_root)
         if not os.path.exists(tmp_dest_path):
-            raise IOError(
-                    "Archive '%s' did not get created after command %s" % (
-                        tmp_dest_path, tar_args))
+            raise IOError("Archive '%s' did not get created" % tmp_dest_path)
         os.rename(tmp_dest_path, dest_path)
         logging.info("Size of the archive: %.1f MiB", os.path.getsize(dest_path) / (1024.0 * 1024))
     finally:
