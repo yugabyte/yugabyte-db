@@ -174,6 +174,15 @@ func IsEmptyString(s string) bool {
 	return strings.TrimSpace(s) == ""
 }
 
+// BlankToEmpty returns "" for an empty or whitespace-only string and s otherwise, so a request
+// field tagged omitempty leaves out a flag that wasn't given.
+func BlankToEmpty(s string) string {
+	if IsEmptyString(s) {
+		return ""
+	}
+	return s
+}
+
 // CheckAndDereference checks if a pointer is nil and returns the dereferenced value
 // or logs a fatal error with the provided message
 func CheckAndDereference[T any](ptr *T, errorMsg string) T {

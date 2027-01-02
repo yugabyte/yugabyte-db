@@ -50,9 +50,50 @@ func (a *AuthAPIClient) GetNewRelease(
 	return a.APIClient.NewReleaseManagementAPI.GetNewRelease(a.ctx, a.CustomerUUID, rUUID)
 }
 
-// CreateNewRelease API to create new release
-func (a *AuthAPIClient) CreateNewRelease() ybaclient.NewReleaseManagementAPICreateNewReleaseRequest {
-	return a.APIClient.NewReleaseManagementAPI.CreateNewRelease(a.ctx, a.CustomerUUID)
+// CreateNewReleaseRest creates a release with a body that leaves out unset fields; see
+// util.CreateReleaseRequest for why ybaclient.CreateRelease can't be used. It waits up to
+// --timeout rather than the REST client's 30 s: when the version's flag files aren't on YBA yet,
+// the server downloads and reads the DB tarball within the request, and failing early would leave
+// the server creating the release and a retry failing with "already exists".
+func (a *AuthAPIClient) CreateNewReleaseRest(
+	reqBody util.CreateReleaseRequest,
+) (ybaclient.YBPCreateSuccess, error) {
+	errorTag := fmt.Errorf("Release, Operation: Create")
+
+	reqBytes, err := json.Marshal(reqBody)
+	if err != nil {
+		return ybaclient.YBPCreateSuccess{}, fmt.Errorf("%w: %s", errorTag, err.Error())
+	}
+
+	body, err := a.RestAPICall(
+		RestAPIParameters{
+			reqBytes:        reqBytes,
+			urlRoute:        "ybdb_release",
+			method:          http.MethodPost,
+			operationString: "create YugabyteDB version",
+			timeout:         viper.GetDuration("timeout"),
+		},
+	)
+	if err != nil {
+		return ybaclient.YBPCreateSuccess{}, fmt.Errorf("%w: %s", errorTag, err.Error())
+	}
+
+	responseBody := ybaclient.YBPCreateSuccess{}
+	if err = json.Unmarshal(body, &responseBody); err != nil {
+		return ybaclient.YBPCreateSuccess{},
+			fmt.Errorf("%w: Failed unmarshalling create YugabyteDB version response body %s",
+				errorTag,
+				err.Error())
+	}
+
+	if !util.IsEmptyString(responseBody.GetResourceUUID()) {
+		return responseBody, nil
+	}
+
+	return ybaclient.YBPCreateSuccess{},
+		fmt.Errorf("%w: Error creating YugabyteDB version: %s",
+			errorTag,
+			errorMessageFromBody(body))
 }
 
 // DeleteNewRelease API to delete new release
@@ -62,20 +103,17 @@ func (a *AuthAPIClient) DeleteNewRelease(
 	return a.APIClient.NewReleaseManagementAPI.DeleteNewRelease(a.ctx, a.CustomerUUID, rUUID)
 }
 
-// UpdateNewRelease API to update new release
-func (a *AuthAPIClient) UpdateNewRelease(
-	rUUID string,
-) ybaclient.NewReleaseManagementAPIUpdateNewReleaseRequest {
-	return a.APIClient.NewReleaseManagementAPI.UpdateNewRelease(a.ctx, a.CustomerUUID, rUUID)
-}
-
 // UpdateNewReleaseRest updates a release with a body that leaves out empty artifact fields; see
-// util.UpdateReleaseRequest for why UpdateNewRelease can't be used to keep artifacts.
+// util.UpdateReleaseRequest for why ybaclient.UpdateRelease can't be used to keep artifacts.
 func (a *AuthAPIClient) UpdateNewReleaseRest(
 	rUUID string,
 	reqBody util.UpdateReleaseRequest,
 ) (ybaclient.YBPSuccess, error) {
 	errorTag := fmt.Errorf("Release, Operation: Update")
+
+	if err := a.checkReleaseArtifactsMatch(reqBody.Artifacts); err != nil {
+		return ybaclient.YBPSuccess{}, fmt.Errorf("%w: %w", errorTag, err)
+	}
 
 	reqBytes, err := json.Marshal(reqBody)
 	if err != nil {
@@ -247,6 +285,35 @@ func (a *AuthAPIClient) UploadReleaseRest(
 	return ybaclient.YBPCreateSuccess{},
 		fmt.Errorf("%w: Error fetching YugabyteDB version: %s", errorTag, errorMessage)
 
+}
+
+// checkReleaseArtifactsMatch returns an error if the server would delete one of the artifacts
+// because it can't match it to the stored one. YBA versions that match by file ID or URL can't
+// match an artifact that has neither, which is how one stored in S3 or GCS is listed.
+func (a *AuthAPIClient) checkReleaseArtifactsMatch(artifacts []util.UpdateReleaseArtifact) error {
+	for _, artifact := range artifacts {
+		if !util.IsEmptyString(artifact.PackageFileID) || !util.IsEmptyString(artifact.PackageURL) {
+			continue
+		}
+		allowed, version, err := a.CheckValidYBAVersion(YBAMinimumVersion{
+			Stable:  util.YBAReleaseArtifactMatchMinStableVersion,
+			Preview: util.YBAReleaseArtifactMatchMinPreviewVersion,
+		})
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return fmt.Errorf(
+				"YugabyteDB Anywhere version %s would delete the %s %s artifact of this version, "+
+					"because it has no file ID or URL (it is stored in S3 or GCS). Upgrade "+
+					"YugabyteDB Anywhere to at least Stable: %s, Preview: %s to change this version",
+				version, artifact.Platform, artifact.Architecture,
+				util.YBAReleaseArtifactMatchMinStableVersion,
+				util.YBAReleaseArtifactMatchMinPreviewVersion)
+		}
+		return nil
+	}
+	return nil
 }
 
 // NewReleaseYBAVersionCheck checks if the new release management API can be used

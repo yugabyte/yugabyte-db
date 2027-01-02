@@ -28,7 +28,7 @@ yba yb-db-version create --version <version> --type PREVIEW --platform LINUX
       --file-id string    [Optional] File ID of the release tgz file to be used. This is the metadata UUID from the "yba yb-db-version artifact-create upload" command. Provide either file-id or url.
       --url string        [Optional] URL to extract release metadata from a remote tarball. Provide either file-id or url.
       --sha256 string     [Optional] SHA256 of the release tgz file. Required if file-id is provided.
-      --date-msecs int    [Optional] Date in milliseconds since the epoch when the release was created.
+      --date-msecs int    [Optional] Date in milliseconds since the epoch when the release was created. Leave it out to create the version without a release date.
       --notes string      [Optional] Release notes.
       --tag string        [Optional] Release tag.
   -h, --help              help for create

@@ -158,7 +158,7 @@ func (c *Context) YbType() string {
 
 // ReleaseDate of YugabyteDB release
 func (c *Context) ReleaseDate() string {
-	return util.PrintTime(util.FromEpochMilli(c.r.GetReleaseDateMsecs()))
+	return util.PrintReleaseDate(c.r.GetReleaseDateMsecs())
 }
 
 // ReleaseNotes of YugabyteDB release
