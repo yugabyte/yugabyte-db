@@ -1644,10 +1644,6 @@ Result<bool> PgDocReadOp::PopulateParallelSelectOps() {
   SCHECK(read_op_->read_request().partition_column_values().empty(),
          IllegalState,
          "Request with non empty partition_column_values can't be parallelized");
-  // Create batch operators, one per partition, to execute in parallel.
-  // TODO(tsplit): what if table partition is changed during PgDocReadOp lifecycle before or after
-  // the following line?
-  ClonePgsqlOps(table_->GetPartitionListSize());
   // Set "parallelism_level_" to control how many operators can be sent at one time.
   //
   // TODO(neil) The calculation for this control variable should be applied to ALL operators, but
@@ -1666,21 +1662,35 @@ Result<bool> PgDocReadOp::PopulateParallelSelectOps() {
     parallelism_level_ = parallelism_level;
   }
 
-  // Get table partitions
-  const auto& partition_keys = table_->GetPartitionList();
-  SCHECK_EQ(partition_keys.size(), pgsql_ops_.size(), IllegalState,
-            "Number of partitions and number of partition keys are not the same");
-
-  // Create operations, one per partition, and apply partition boundaries to ther requests.
-  // Activate operation if partition boundaries intersect with boundaries that may be already set.
-  // If boundaries do not intersect the operation won't produce any result.
-  for (size_t partition = 0; partition < partition_keys.size(); ++partition) {
-    if (VERIFY_RESULT(SetLowerUpperBound(&GetReadReq(partition), partition))) {
-      pgsql_ops_[partition]->set_active(true);
+  // Clone an operator only for a partition whose boundaries intersect the request's. A PG parallel
+  // worker's request covers one parallel range, usually within one or two of the table's tablets.
+  // TODO(tsplit): what if table partition is changed during PgDocReadOp lifecycle?
+  DCHECK(pgsql_ops_.empty());
+  const auto num_partitions = table_->GetPartitionListSize();
+  std::vector<PgsqlOpPtr> partition_ops(num_partitions);
+  for (size_t partition = 0; partition < num_partitions; ++partition) {
+    auto scan_range = PgReadRange(table_);
+    scan_range.SetPartitionBounds(partition);
+    scan_range.SetRequestBounds(read_op_->read_request());
+    if (scan_range.IsEmpty()) {
+      continue;
     }
+    auto& read_op = CloneOnePgsqlOp();
+    if (scan_range.ApplyBounds(read_op.read_request())) {
+      read_op.set_active(true);
+      partition_ops[partition] = std::move(pgsql_ops_.back());
+    }
+    pgsql_ops_.pop_back();
   }
 
-  MoveInactiveOpsOutside();
+  // Order the operators as when one was cloned per partition and MoveInactiveOpsOutside() then
+  // moved the active ones to the front. That partition is not stable, so repeat it over the
+  // per-partition slots to keep the order in which rows are returned.
+  const auto used_ops = std::ranges::subrange(
+      partition_ops.begin(),
+      std::ranges::partition(partition_ops, [](const auto& op) { return op != nullptr; }).begin());
+  std::ranges::move(used_ops, std::back_inserter(pgsql_ops_));
+  AddOpsToResultStream();
 
   return true;
 }
