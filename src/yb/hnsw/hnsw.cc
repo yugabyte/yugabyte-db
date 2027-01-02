@@ -50,7 +50,7 @@ DEFINE_RUNTIME_bool(yb_hnsw_reorder_vectors, true,
     "Whether to number vectors of a new YbHnsw index in BFS order of its layers, so vectors "
     "visited together by a search are stored in the same blocks.");
 
-DEFINE_RUNTIME_PREVIEW_bool(yb_hnsw_rabitq, false,
+DEFINE_RUNTIME_PREVIEW_bool(yb_hnsw_rabitq, true,
     "Whether to quantize the vectors of new YbHnsw vector index chunks with 1-bit RaBitQ codes. "
     "A search of such a chunk walks the graph by estimated distances and computes exact distances "
     "only for candidates that could be among the results. Chunks keep the full vectors. Older "
@@ -61,6 +61,9 @@ DEFINE_RUNTIME_double(yb_hnsw_rabitq_rerank_epsilon, 1.9,
     "computes the exact distance of every candidate whose estimated distance, minus this many "
     "error units, is less than the distance of its current last result. Higher values trade "
     "speed for recall.");
+
+DEFINE_test_flag(double, yb_hnsw_rabitq_ef_multiplier, 2.0,
+    "Multiplier of ef in searches of quantized YbHnsw vector index chunks.");
 
 DEFINE_RUNTIME_AUTO_bool(yb_hnsw_separate_coordinates, kExternal, false, true,
     "Keep the coordinates of new YbHnsw vector index chunks in their own blocks instead of the "
@@ -1163,7 +1166,9 @@ void YbHnsw::SearchInBaseLayer(
   // So could use the following as initial capacity for visited.
   visited.reserve(header_.config.connectivity_base + 1u);
 
-  const auto num_candidates = std::max<size_t>(options.ef, options.max_num_results);
+  const auto ef = query.rabitq
+      ? static_cast<size_t>(options.ef * FLAGS_TEST_yb_hnsw_rabitq_ef_multiplier) : options.ef;
+  const auto num_candidates = std::max<size_t>(ef, options.max_num_results);
   // Rerank picks the results from all candidates of quantized vectors.
   const auto top_limit = query.rabitq ? num_candidates : options.max_num_results;
   const auto extra_top_limit = num_candidates - top_limit;
