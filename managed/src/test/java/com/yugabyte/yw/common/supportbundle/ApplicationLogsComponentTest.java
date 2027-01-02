@@ -403,6 +403,40 @@ public class ApplicationLogsComponentTest extends FakeDBApplication {
   }
 
   @Test
+  public void testDownloadComponentBetweenDatesWithFileNamePrefix() throws Exception {
+    // With a prefix set through logging_config, only the prefixed live log and archives are YBA's
+    // current logs.
+    when(mockGlobalRuntimeConfig.getString("yb.logging.fileNamePrefix")).thenReturn("yb-platform-");
+    resetSourceLogs(
+        "yb-platform-application-log-2022-03-05.0.gz",
+        "yb-platform-application-log-2022-03-06.0.gz",
+        "yb-platform-application-log-2022-03-06.1.gz",
+        "yb-platform-application.log",
+        "application-log-2022-03-06.0.gz",
+        "application.log");
+    Date startDate = dateFormat.parse("2022-03-06");
+    Date endDate = mockSupportBundleUtil.getTodaysDate();
+
+    ApplicationLogsComponent applicationLogsComponent =
+        new ApplicationLogsComponent(mockBaseTaskDependencies, mockSupportBundleUtil);
+    applicationLogsComponent.downloadComponentBetweenDates(
+        null, customer, universe, Paths.get(fakeBundlePath), startDate, endDate, null);
+
+    List<String> expectedFilesList =
+        Arrays.asList(
+            "yb-platform-application-log-2022-03-05.0.gz",
+            "yb-platform-application-log-2022-03-06.0.gz",
+            "yb-platform-application-log-2022-03-06.1.gz",
+            "yb-platform-application.log");
+
+    File[] files = new File(fakeBundlePath + "/application_logs/").listFiles();
+    assertEquals(expectedFilesList.size(), files.length);
+    for (File file : files) {
+      assertTrue(file.getName(), expectedFilesList.contains(file.getName()));
+    }
+  }
+
+  @Test
   public void testDownloadComponentBetweenDatesOutOfBounds() throws Exception {
     // Define start and end dates to filter
     Date startDate = dateFormat.parse("2022-03-01");
