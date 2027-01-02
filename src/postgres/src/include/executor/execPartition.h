@@ -143,5 +143,9 @@ extern Bitmapset *ExecFindMatchingSubPlans(PartitionPruneState *prunestate,
 
 /* YB */
 extern Oid	YbPartitionTupleRoutingRootRelid(PartitionTupleRouting *proute);
+extern PartitionTupleRouting *YbExecSetupFKPartitionTupleRouting(EState *estate,
+																 Relation pk_root_rel);
+extern bool YbPartitionTupleRoutingIsAttached(PartitionTupleRouting *proute,
+											  Oid partoid);
 
 #endif							/* EXECPARTITION_H */
