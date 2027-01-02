@@ -1078,8 +1078,13 @@ templates:
 
   NODE_OOM_KILLS:
     name: DB node OOM
+    universeType: VM
     description: Number of OOM kills during last 10 minutes is above threshold
-    queryTemplate: count by (universe_uuid) (yb_node_oom_kills_10min{universe_uuid="__universeUuid__"}
+    # yb_node_oom_kills_10min is missing where the yugabyte user can't read the system journal.
+    # increase() extrapolates 1 kill to slightly more than 1, hence the round().
+    queryTemplate: count by (universe_uuid) ((yb_node_oom_kills_10min{universe_uuid="__universeUuid__"}
+      or on (universe_uuid, node_name)
+      round(increase(node_vmstat_oom_kill{universe_uuid="__universeUuid__"}[10m])))
       {{ query_condition }} {{ query_threshold }}) > 0
     createForNewCustomer: true
     defaultThresholdMap:
@@ -1097,7 +1102,9 @@ templates:
     labels:
       affected_node_names: >-
         {{ range $index, $element := query "count by (universe_uuid, node_name)
-        (yb_node_oom_kills_10min{universe_uuid='{{ $labels.universe_uuid }}'}
+        ((yb_node_oom_kills_10min{universe_uuid='{{ $labels.universe_uuid }}'}
+        or on (universe_uuid, node_name)
+        round(increase(node_vmstat_oom_kill{universe_uuid='{{ $labels.universe_uuid }}'}[10m])))
         {{ query_condition }} {{ query_threshold }}) > 0" }}{{if $index}},{{end}}{{ $element.Labels.node_name }}{{ end }}
     annotations:
       summary: >-
