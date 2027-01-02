@@ -922,7 +922,12 @@ std::vector<LockState> ObjectLockManagerImpl::FetchExistingStatesForBgTxn(const 
   TrackedTxnLockEntryPtr bg_txn_entry;
   {
     std::lock_guard lock(global_mutex_);
-    bg_txn_entry = GetTransactionEntryUnlocked(data.background_transaction_id);
+    // Its locks may still be in shared memory only.
+    ConsumePendingSharedLockRequestsUnlocked(data.background_transaction_id);
+    auto it = txn_locks_.find(data.background_transaction_id);
+    if (it != txn_locks_.end()) {
+      bg_txn_entry = it->second;
+    }
   }
   if (!bg_txn_entry) {
     return existing_states;

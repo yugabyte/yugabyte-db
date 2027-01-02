@@ -3319,6 +3319,11 @@ class PgClientSession::Impl {
       const auto& pg_session_data = VERIFY_RESULT_REF(BeginPgSessionLevelTxnIfNecessary(
           deadline, /* arena= */ nullptr));
       DCHECK(&pg_session_data == primary_session_data) << "Expected session of kind kPgSession.";
+      if (session_subtxn_rolled_back_) {
+        // A lock tagged to the rolled back subtxn would not be honored.
+        primary_session_data->transaction->IncrementAndGetSubTransactionId();
+        session_subtxn_rolled_back_ = false;
+      }
     } else {
       RETURN_NOT_OK(SetupSession(req.options(), deadline, /* arena= */ nullptr));
     }
@@ -3438,6 +3443,10 @@ class PgClientSession::Impl {
       auto background_txn_meta_res = background_txn->GetMetadata(deadline).get();
       RETURN_NOT_OK(background_txn_meta_res);
       opt_bg_txn_meta = std::move(*background_txn_meta_res);
+    } else if (data->req.is_session_lock() && transaction_provider_.HasNextTxnForPlain()) {
+      // The plain transaction holds object locks but has not written yet. Without it, this request
+      // would wait behind a DDL that waits for those locks, and both would hang.
+      opt_bg_txn_meta = VERIFY_RESULT(NextObjectLockingTxnMeta(locality, deadline));
     }
     RSTATUS_DCHECK(
         primary_session_data->transaction || primary_session_kind == PgClientSessionKind::kPlain,
@@ -3473,6 +3482,8 @@ class PgClientSession::Impl {
     if (IsTableLockTypeGlobal(lock_type)) {
       if (primary_session_kind == PgClientSessionKind::kPlain) {
         plain_session_has_exclusive_object_locks_.store(true);
+      } else if (primary_session_kind == PgClientSessionKind::kPgSession) {
+        session_has_global_object_locks_ = true;
       }
       ts_lock_manager()->TrackDeadlineForGlobalAcquire(
           txn_meta_res->transaction_id, active_subtxn_id, deadline);
@@ -3539,8 +3550,8 @@ class PgClientSession::Impl {
   Status ReleaseSessionObjectLock(
       const PgReleaseSessionObjectLockRequestPB& req, PgReleaseSessionObjectLockResponsePB* resp,
       rpc::RpcContext* context) {
-    // If we fail to release the lock for any reason, return InvalidArgument as status so as to
-    // force the backend to FATAL, thus freeing all object locks associated with it.
+    // An error returned here raises an ERROR in the backend. It does not close the connection, so
+    // it does not free the locks.
     TEST_PAUSE_IF_FLAG(TEST_pause_session_lock_before_release);
     VLOG_WITH_FUNC(1) << req.ShortDebugString();
     const auto kind = PgClientSessionKind::kPgSession;
@@ -3561,30 +3572,40 @@ class PgClientSession::Impl {
         "Expected the session txn's active subtxn to hold the session object locks");
     if (req.release_all()) {
       // All session object locks as part of a phased DDLs are tagged to the same subtxn id.
-      // When releasing all of them, abort the subtxn and bump up the active subtxn id.
-      subtxn_with_session_object_locks_.reset();
+      // When releasing all of them, abort the subtxn.
       RETURN_NOT_OK(session_data->transaction->RollbackToSubTransaction(
           subtxn_id, context->GetClientDeadline()));
-      const auto new_subtxn_id = session_data->transaction->IncrementAndGetSubTransactionId();
-      RSTATUS_DCHECK(
-          subtxn_id == new_subtxn_id - 1, IllegalState,
-          "Expected all session object locks to be associated with the same subtxn");
+      // Wait for the release. A session lock taken again before the release is applied counts as
+      // redundant with the old one, and the release would then drop both (batched COPY takes the
+      // same session locks for each batch).
+      auto release_res = DoReleaseObjectLocks(
+          txn_meta_res->transaction_id, subtxn_id, context->GetClientDeadline(),
+          session_has_global_object_locks_, GlobalObjectLocksReleaseMode::kSync);
+      if (!release_res.ok()) {
+        LOG_AND_RETURN(WARNING, STATUS(InvalidArgument, release_res.status().message()));
+      }
+      // Not earlier: after a failure, the backend's abort sends the release again.
+      subtxn_with_session_object_locks_.reset();
+      // Whoever uses the session level txn next bumps the subtxn. A second bump here would leave
+      // gaps between the aborted subtxns, and each release sends all their ranges.
+      session_subtxn_rolled_back_ = true;
+      session_has_global_object_locks_ = false;
+      TEST_PAUSE_IF_FLAG(TEST_pause_session_lock_after_release);
+      return Status::OK();
     }
     RSTATUS_DCHECK(
-        req.release_all() || req.has_lock_oid(), InvalidArgument,
+        req.has_lock_oid(), InvalidArgument,
         "Expected to see valid lock id in session lock release request or release_all option set");
     auto release_req = std::make_shared<master::ReleaseObjectLocksGlobalRequestPB>(
         ReleaseRequestFor<master::ReleaseObjectLocksGlobalRequestPB>(
             instance_uuid(), txn_meta_res->transaction_id, subtxn_id, lease_epoch_,
             context_.clock.get()));
-    if (!req.release_all()) {
-      auto* lock = release_req->add_object_locks();
-      lock->set_database_oid(req.lock_oid().database_oid());
-      lock->set_relation_oid(req.lock_oid().relation_oid());
-      lock->set_object_oid(req.lock_oid().object_oid());
-      lock->set_object_sub_oid(req.lock_oid().object_sub_oid());
-      lock->set_lock_type(TableLockType::NONE);
-    }
+    auto* lock = release_req->add_object_locks();
+    lock->set_database_oid(req.lock_oid().database_oid());
+    lock->set_relation_oid(req.lock_oid().relation_oid());
+    lock->set_object_oid(req.lock_oid().object_oid());
+    lock->set_object_sub_oid(req.lock_oid().object_sub_oid());
+    lock->set_lock_type(TableLockType::NONE);
     ReleaseWithRetriesGlobal(
         client_, ts_lock_manager(), txn_meta_res->transaction_id,
         subtxn_id, release_req);
@@ -5516,6 +5537,10 @@ class PgClientSession::Impl {
   PgResponseCache::FillTokenPtr prefetch_fill_token_;
 
   std::optional<SubTransactionId> subtxn_with_session_object_locks_;
+  // Whether the active subtxn of the session level txn was rolled back by a release-all.
+  bool session_subtxn_rolled_back_ = false;
+  // Whether any session object lock taken since the last release-all went through the master.
+  bool session_has_global_object_locks_ = false;
 
   std::atomic<uint64_t> history_retention_pin_read_time_{0};
   // Points into PgSessionSharedHeader when session shared memory is active; null otherwise.
