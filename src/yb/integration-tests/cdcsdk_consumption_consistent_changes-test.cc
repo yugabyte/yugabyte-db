@@ -4848,6 +4848,53 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestMovingRestartTimeForwardWhenN
   ASSERT_EQ(restart_time_5, restart_time_4);
 }
 
+// When a slot has nothing to stream, its restart time in the cdc_state table still keeps moving
+// ahead. This test checks that last_pub_refresh_time in the same entry stays at the time of the
+// latest publication refresh, and does not go back to the time of an older one.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSavedPubRefreshTimeOfIdleSlotNeverMovesBack) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) =
+      false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_list_refresh_interval_secs) =
+      10 * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_update_restart_time_interval_secs) = 0;
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  ASSERT_OK(InitVirtualWAL(stream_id, {table.table_id()}));
+
+  // InitVirtualWAL has already chosen the time of the first publication refresh. The second refresh
+  // will be an hour after the first, so only one refresh happens in this test.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_list_refresh_interval_secs) = 3600;
+
+  HybridTime refresh_time;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id));
+        if (!resp.needs_publication_table_list_refresh()) {
+          return false;
+        }
+        refresh_time = HybridTime(resp.publication_refresh_time());
+        return true;
+      },
+      MonoDelta::FromSeconds(60 * kTimeMultiplier), "Waiting for the publication refresh"));
+  ASSERT_OK(UpdatePublicationTableList(stream_id, {table.table_id()}));
+
+  // The next record is a safepoint that is later than the refresh. Reading it moves the restart
+  // time past the refresh, so this call also writes the refresh time to the cdc_state table.
+  ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
+  auto slot_entry = ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id));
+  ASSERT_EQ(slot_entry->last_pub_refresh_time, refresh_time);
+  const auto restart_time = slot_entry->record_id_commit_time;
+
+  // This call reads a newer safepoint, which moves the restart time ahead again.
+  ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
+  slot_entry = ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id));
+  ASSERT_GT(slot_entry->record_id_commit_time, restart_time);
+  ASSERT_EQ(slot_entry->last_pub_refresh_time, refresh_time);
+}
+
 // This test verifies that we do not ship records with commit time < vwal_safe_time.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALSafeTimeWithDynamicTableAddition) {
   // The test expects the publication refresh from one specific GetConsistentChanges call. A leader

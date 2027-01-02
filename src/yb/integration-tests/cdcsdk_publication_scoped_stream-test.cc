@@ -1077,6 +1077,158 @@ TEST_F(CDCSDKYsqlTest, TestCleanupOfPublicationDroppedTables) {
   ASSERT_EQ(replica_identities.at(table2.table_id()), PgReplicaIdentity::FULL);
 }
 
+// This test drops a table from the publication and waits until the table is removed from the slot,
+// while the slot has nothing to stream. After a restart, the slot uses the tables that were in the
+// publication at last_pub_refresh_time. If that time went back to before the drop, the restart
+// would ask for the removed table and fail.
+TEST_F(CDCSDKYsqlTest, TestRestartOfIdleSlotAfterCleanupOfPublicationDroppedTable) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_dropped_tables_cleanup_interval_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) =
+      false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_list_refresh_interval_secs) =
+      10 * kTimeMultiplier;
+  // The slot's entry in the cdc_state table is updated every 3 seconds. Dropped tables are removed
+  // from the slot every second, so that the cleanup of the dropped table can happen before the next
+  // update of the entry.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_update_restart_time_interval_secs) = 3;
+  ASSERT_OK(SetUpWithParams(
+      1 /* replication_factor */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1, test2"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+
+  ASSERT_OK(InitVirtualWAL(stream_id, {table1.table_id(), table2.table_id()}));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test2"));
+  const auto drop_time =
+      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2));
+  ASSERT_TRUE(drop_time.is_valid());
+
+  const auto get_changes = [&]() -> Status {
+    auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id));
+    if (!resp.needs_publication_table_list_refresh()) {
+      return Status::OK();
+    }
+    std::vector<TableId> tables{table1.table_id()};
+    if (HybridTime(resp.publication_refresh_time()) < drop_time) {
+      tables.push_back(table2.table_id());
+    }
+    return UpdatePublicationTableList(stream_id, tables);
+  };
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        RETURN_NOT_OK(get_changes());
+        return !VERIFY_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2))
+                    .is_valid();
+      },
+      MonoDelta::FromSeconds(60 * kTimeMultiplier),
+      "Waiting for test2 to be removed from the slot"));
+
+  // Wait until the slot's entry in the cdc_state table is updated again after test2 is removed.
+  const auto restart_time =
+      ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id))->record_id_commit_time;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        RETURN_NOT_OK(get_changes());
+        return VERIFY_RESULT(ReadSlotEntryFromStateTable(stream_id))->record_id_commit_time >
+               restart_time;
+      },
+      MonoDelta::FromSeconds(60 * kTimeMultiplier), "Waiting for the restart time to move ahead"));
+
+  ASSERT_OK(DestroyVirtualWAL());
+  const auto saved_refresh_time =
+      ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id))->last_pub_refresh_time;
+  ASSERT_GT(saved_refresh_time, drop_time);
+  ASSERT_OK(conn.Execute("INSERT INTO test1 VALUES (1, 1)"));
+  auto change_resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table1.table_id()}, 1 /* expected_dml_records */, true /* init_virtual_wal */));
+  ASSERT_EQ(change_resp.records.size(), 3);
+}
+
+// This test adds a table to the publication while the slot has nothing to stream, and restarts the
+// slot after the next publication refresh. It checks that a row inserted into the added table right
+// after the restart is streamed. If the restart used the list of tables from before that refresh,
+// the added table would only be read from the following refresh. By then the virtual WAL has moved
+// past the row, so the row would be lost.
+TEST_F(CDCSDKYsqlTest, TestRowsOfTableAddedToPublicationAreStreamedAfterRestart) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) =
+      false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_list_refresh_interval_secs) =
+      10 * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_update_restart_time_interval_secs) = 0;
+  ASSERT_OK(SetUpWithParams(
+      1 /* replication_factor */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+
+  ASSERT_OK(InitVirtualWAL(stream_id, {table1.table_id()}));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
+  const auto add_time = ASSERT_RESULT(GetTimeTableLastAddedToPublication(table2, "pub1"));
+  ASSERT_TRUE(add_time.is_valid());
+
+  const auto tables_in_publication = [&](HybridTime time) {
+    std::vector<TableId> tables{table1.table_id()};
+    if (time > add_time) {
+      tables.push_back(table2.table_id());
+    }
+    return tables;
+  };
+  const auto get_changes = [&]() -> Result<GetConsistentChangesResponsePB> {
+    auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id));
+    if (resp.needs_publication_table_list_refresh()) {
+      RETURN_NOT_OK(UpdatePublicationTableList(
+          stream_id, tables_in_publication(HybridTime(resp.publication_refresh_time()))));
+    }
+    return resp;
+  };
+
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        RETURN_NOT_OK(get_changes());
+        return VERIFY_RESULT(ReadSlotEntryFromStateTable(stream_id))->last_pub_refresh_time >
+               add_time;
+      },
+      MonoDelta::FromSeconds(60 * kTimeMultiplier),
+      "Waiting for a refresh time later than the ADD TABLE to be written"));
+  // This call updates the slot's entry in the cdc_state table again. It must not write an older
+  // refresh time.
+  ASSERT_RESULT(get_changes());
+
+  // Restart with the tables that are in the publication at last_pub_refresh_time, as the walsender
+  // does.
+  ASSERT_OK(DestroyVirtualWAL());
+  const auto slot_entry = ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id));
+  ASSERT_OK(InitVirtualWAL(stream_id, tables_in_publication(slot_entry->last_pub_refresh_time)));
+
+  ASSERT_OK(conn.Execute("INSERT INTO test2 VALUES (1, 1)"));
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(get_changes());
+        for (const auto& record : resp.cdc_sdk_proto_records()) {
+          if (record.row_message().op() == RowMessage_Op_INSERT &&
+              record.row_message().table() == "test2") {
+            return true;
+          }
+        }
+        return false;
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "Waiting for the row of test2"));
+}
+
 // When a table is dropped from a publication, a bound slot stops reading it but keeps it, in case
 // the table is added back. This test checks that:
 // - while the slot is still read, the table doesn't expire after cdc_intent_retention_ms or after
