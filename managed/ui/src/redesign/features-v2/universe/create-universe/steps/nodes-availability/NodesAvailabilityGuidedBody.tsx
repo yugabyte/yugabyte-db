@@ -66,6 +66,7 @@ export function NodesAvailabilityGuidedBody({
     <NodesAvailabilityMapSection
       regions={regions as Region[]}
       icon={icon}
+      providers={providers}
       mapHeight={isGeoPartition ? 362 : undefined}
     />
   );

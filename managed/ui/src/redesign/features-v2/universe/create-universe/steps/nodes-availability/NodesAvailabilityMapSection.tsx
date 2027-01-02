@@ -8,6 +8,8 @@ import {
   type useGetMapIcons
 } from '@yugabyte-ui-library/core';
 import { Region } from '../../../../../helpers/dtos';
+import { regionMapProvider } from '../../helpers/mapProvider';
+import { ProviderMapLegend } from '../../helpers/ProviderMapLegend';
 
 type MapIcon = ReturnType<typeof useGetMapIcons>;
 
@@ -16,15 +18,19 @@ const { Box } = mui;
 export function NodesAvailabilityMapSection({
   regions,
   icon,
+  providers = [],
   mapHeight = 216,
   sx
 }: {
   regions: Region[];
   icon: MapIcon;
+  /** Two or more switch the pins and legend to per-provider colours. */
+  providers?: { uuid?: string; code?: string }[];
   /** Default 216 matches create-universe guided layout. */
   mapHeight?: number;
   sx?: mui.SxProps<mui.Theme>;
 }) {
+  const multiProvider = providers.length >= 2;
   const map = (
     <YBMaps
       mapHeight={mapHeight}
@@ -46,15 +52,20 @@ export function NodesAvailabilityMapSection({
         regions?.map((region: Region) => {
           return (
             <YBMapMarker
-              key={region.code}
+              key={`${(region as any).providerUuid ?? ''}-${region.code}`}
               position={[region.latitude, region.longitude]}
               type={MarkerType.REGION_SELECTED}
+              provider={
+multiProvider ? regionMapProvider(region, providers) : undefined
+              }
               tooltip={<>{region.name}</>}
             />
           );
         }) as any
       }
-      {regions?.length > 0 ? (
+      {regions?.length > 0 && multiProvider ? (
+        <ProviderMapLegend providers={providers} />
+      ) : regions?.length > 0 ? (
         <MapLegend
           mapLegendItems={[
             <MapLegendItem key="region-legend" icon={<>{icon.normal}</>} label={'Region'} />

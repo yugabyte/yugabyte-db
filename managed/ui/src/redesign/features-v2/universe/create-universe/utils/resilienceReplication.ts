@@ -43,6 +43,16 @@ export function getEffectiveReplicationFactorForResilience(
   );
 }
 
+/** Dedicated master count (0 without dedicated nodes); shared by the validation schema, the banner and the node totals. */
+export function getDedicatedMasterCount(
+  settings: ResilienceAndRegionsProps | undefined,
+  nodesAvailability?: Pick<NodeAvailabilityProps, 'useDedicatedNodes' | typeof REPLICATION_FACTOR>
+): number {
+  return settings && nodesAvailability?.useDedicatedNodes
+    ? getEffectiveReplicationFactorForResilience(settings, nodesAvailability)
+    : 0;
+}
+
 export const canSelectMultipleRegions = (resilienceType?: ResilienceType) => {
   return resilienceType !== ResilienceType.SINGLE_NODE;
 };

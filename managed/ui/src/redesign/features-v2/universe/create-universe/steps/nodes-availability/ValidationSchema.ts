@@ -8,6 +8,7 @@ import { getValidationMetrics, validateCommonRules } from './validation/common';
 import { validateExpertRules } from './validation/expert';
 import { validateGuidedRules } from './validation/guided';
 import { OnPremValidationContext } from './validation/onPrem';
+import { getDedicatedMasterCount } from '../../utils/resilienceReplication';
 import { AVAILABILITY_ZONES_BY_PROVIDER } from '../../fields/FieldNames';
 import { flattenAvailabilityZonesByProvider } from '../../helpers/nodesByProvider';
 
@@ -30,6 +31,10 @@ export const NodesAvailabilitySchema = (
       const { useDedicatedNodes } = parent;
       const availabilityZones = resolveAvailabilityZones(parent);
       const metrics = getValidationMetrics(availabilityZones, resilienceAndRegionsProps);
+      const onPremCtx = onPremContext && {
+        ...onPremContext,
+        masterCount: getDedicatedMasterCount(resilienceAndRegionsProps, parent)
+      };
       const fieldErrors: Yup.ValidationError[] = [];
 
       fieldErrors.push(
@@ -37,7 +42,7 @@ export const NodesAvailabilitySchema = (
           availabilityZones,
           path,
           createError,
-          onPremContext,
+          onPremContext: onPremCtx,
           resilienceAndRegionsProps
         })
       );
@@ -48,9 +53,10 @@ export const NodesAvailabilitySchema = (
             availabilityZones,
             path,
             createError,
-            onPremContext,
+            onPremContext: onPremCtx,
             resilienceAndRegionsProps,
             metrics,
+            multiProvider: !!Object.keys(parent[AVAILABILITY_ZONES_BY_PROVIDER] ?? {}).length,
             replicationFactor:
               parent.replicationFactor ??
               resilienceAndRegionsProps?.resilienceFactor ??
@@ -63,7 +69,7 @@ export const NodesAvailabilitySchema = (
             availabilityZones,
             path,
             createError,
-            onPremContext,
+            onPremContext: onPremCtx,
             resilienceAndRegionsProps,
             metrics,
             useDedicatedNodes

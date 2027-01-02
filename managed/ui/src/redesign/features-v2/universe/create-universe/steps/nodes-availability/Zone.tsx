@@ -155,12 +155,23 @@ export const Zone: FC<ZoneProps> = ({
   const selectedAzCountInRegion = providerUuid
     ? availabilityZonesByProvider?.[providerUuid]?.[region.code]?.length ?? 0
     : singularAvailabilityZones?.[region.code]?.length ?? 0;
-  const selectedAzNames = useMemo(
+  // Same region code + AZ name from two providers is rejected: the backend picks masters by
+  // (region code, AZ name) only, so it can't tell those AZs apart.
+  const selectedAzNamesInRegionCode = useMemo(
+    () =>
+      new Set(
+        values(availabilityZonesByProvider ?? {})
+          .flatMap((byRegion) => byRegion?.[region.code] ?? [])
+          .map((selectedZone) => selectedZone.name)
+      ),
+    [availabilityZonesByProvider, region.code]
+  );
+  const selectedAzUuids = useMemo(
     () =>
       new Set(
         values(availabilityZones ?? {})
           .flat()
-          .map((selectedZone) => selectedZone.name)
+          .map((selectedZone) => selectedZone.uuid)
           .filter(Boolean)
       ),
     [availabilityZones]
@@ -323,7 +334,11 @@ export const Zone: FC<ZoneProps> = ({
               <MenuItem
                 key={zoneOption.uuid}
                 value={zoneOption.name}
-                disabled={selectedAzNames.has(zoneOption.name) && zoneOption.name !== field.value?.name}
+                disabled={
+                  zoneOption.uuid !== field.value?.uuid &&
+                  (selectedAzUuids.has(zoneOption.uuid) ||
+                    (!!providerUuid && selectedAzNamesInRegionCode.has(zoneOption.name)))
+                }
               >
                 {zoneOption.name}
               </MenuItem>

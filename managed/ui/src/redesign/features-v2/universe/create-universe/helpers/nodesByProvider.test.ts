@@ -8,7 +8,9 @@ import {
   getNodeCountFromByProvider,
   getMasterCountsByProvider,
   getNodeCountsByProvider,
-  unflattenAvailabilityZonesByProvider
+  partitionProviderScopedZones,
+  unflattenAvailabilityZonesByProvider,
+  withProviderScopedRegionCodes
 } from './nodesByProvider';
 
 function provider(uuid: string): ProviderType {
@@ -53,5 +55,18 @@ describe('nodesByProvider helpers', () => {
     expect(getMasterCountsByProvider(byProvider, providers, 1)).toEqual({ a: 1 });
     expect(getMasterCountsByProvider(byProvider, providers, 5)).toEqual({ a: 2, b: 3 });
     expect(getMasterCountsByProvider({}, providers, 3)).toEqual({});
+  });
+
+  it('keeps zones apart when two providers share a region code', () => {
+    const regions = [
+      { code: 'us-west-2', uuid: 'r1', providerUuid: 'a', zones: [{ name: 'a1', uuid: 'a1' }] },
+      { code: 'us-west-2', uuid: 'r2', providerUuid: 'b', zones: [{ name: 'b1', uuid: 'b1' }] }
+    ] as any[];
+    const scoped = withProviderScopedRegionCodes({ regions }).regions as any[];
+    expect(scoped.map((r) => r.code)).toEqual(['a:us-west-2', 'b:us-west-2']);
+    const zones = { 'a:us-west-2': [{ name: 'a1', uuid: 'a1', nodeCount: 1, preffered: -1 }] };
+    const out = partitionProviderScopedZones(zones, regions, [provider('a'), provider('b')]);
+    expect(out.a['us-west-2'][0].name).toBe('a1');
+    expect(out.b['us-west-2']).toEqual([]);
   });
 });

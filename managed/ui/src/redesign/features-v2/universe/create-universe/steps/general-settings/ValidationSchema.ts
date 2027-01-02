@@ -2,7 +2,10 @@ import * as Yup from 'yup';
 import { TFunction } from 'i18next';
 import { GeneralSettingsProps } from './dtos';
 import { api } from '../../../../../helpers/api';
-import { MAX_PROVIDER_CONFIGURATIONS } from '../../helpers/providerConfigurations';
+import {
+  MAX_PROVIDER_CONFIGURATIONS,
+  isSpanWithMissingProviderConfig
+} from '../../helpers/providerConfigurations';
 import { CloudType } from '../../../../../features/universe/universe-form/utils/dto';
 import {
   LOWERCASE_ONLY_NAME_CLOUDS,
@@ -50,16 +53,35 @@ export const GeneralSettingsValidationSchema = (t: TFunction) => {
           }
         }
       ),
+    // No .of(): with abortEarly:false (yupResolver) yup 0.30 skips an empty array's own tests when
+    // an inner type is set, so [] would pass.
     providerConfigurations: Yup.array()
-      .of(Yup.object().required())
-      .min(1, t('errMsg.providerConfigurationRequired'))
+      .test(
+        'atLeastOneProvider',
+        t('errMsg.providerConfigurationRequired'),
+        (value: any) => Array.isArray(value) && value.length > 0 && value.every(Boolean)
+      )
       .max(MAX_PROVIDER_CONFIGURATIONS, t('errMsg.providerLimitReachedBody'))
-      .required(t('errMsg.providerConfigurationRequired')) as any,
+      .required(t('errMsg.providerConfigurationRequired'))
+      .test(
+        'configPerSelectedCloud',
+        t('errMsg.providerConfigurationRequired'),
+        function (this: Yup.TestContext, value: any) {
+          return !isSpanWithMissingProviderConfig({
+            cloud: this.parent?.cloud,
+            providerConfigurations: value
+          });
+        }
+      ) as any,
     cloud: Yup.lazy((value) =>
       Array.isArray(value)
         ? (Yup.array()
-            .of(Yup.string().required())
-            .min(1, t('errMsg.cloudProviderRequired'))
+            // No .of(): see providerConfigurations (yup 0.30 skips empty-array tests with it).
+            .test(
+              'atLeastOneCloud',
+              t('errMsg.cloudProviderRequired'),
+              (v: any) => Array.isArray(v) && v.length > 0 && v.every(Boolean)
+            )
             .max(MAX_PROVIDER_CONFIGURATIONS, t('errMsg.providerLimitReachedBody'))
             .required(t('errMsg.cloudProviderRequired')) as any)
         : Yup.string().required(t('errMsg.cloudProviderRequired'))

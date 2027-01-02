@@ -6,6 +6,8 @@ import {
   crossedProviderCountBoundary,
   getPrimaryProvider,
   isMultiProvider,
+  isSpanWithMissingProviderConfig,
+  isSpanWithoutMultipleProviders,
   MAX_PROVIDER_CONFIGURATIONS,
   normalizeProviderConfigurations,
   primaryCloudCode,
@@ -71,5 +73,30 @@ describe('cloudCodes / primaryCloudCode / providersOrderedByClouds', () => {
     expect(
       providersOrderedByClouds([CloudType.gcp, CloudType.aws], [aws, gcp]).map((p) => p.uuid)
     ).toEqual(['gcp-1', 'aws-1']);
+  });
+});
+
+describe('span helpers', () => {
+  it('flags span with fewer than two providers', () => {
+    const one = { cloud: ['aws'], providerConfigurations: [provider('a')] };
+    const two = { cloud: ['aws', 'gcp'], providerConfigurations: [provider('a'), provider('b')] };
+    expect(isSpanWithoutMultipleProviders(one)).toBe(true);
+    expect(isSpanWithoutMultipleProviders(two)).toBe(false);
+    expect(isSpanWithoutMultipleProviders({ cloud: 'aws', providerConfigurations: [] })).toBe(false);
+  });
+
+  it('flags a span cloud without a provider config', () => {
+    expect(
+      isSpanWithMissingProviderConfig({
+        cloud: ['aws', 'gcp'],
+        providerConfigurations: [provider('a')]
+      })
+    ).toBe(true);
+    expect(
+      isSpanWithMissingProviderConfig({
+        cloud: ['aws', 'gcp'],
+        providerConfigurations: [provider('a'), provider('b', CloudType.gcp)]
+      })
+    ).toBe(false);
   });
 });

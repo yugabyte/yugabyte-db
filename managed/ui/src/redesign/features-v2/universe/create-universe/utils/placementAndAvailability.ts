@@ -14,10 +14,22 @@ import {
   RESILIENCE_FORM_MODE,
   RESILIENCE_TYPE
 } from '../fields/FieldNames';
-import { getFaultToleranceNeeded, getEffectiveReplicationFactorForResilience } from './resilienceReplication';
+import { getFaultToleranceNeeded, getEffectiveReplicationFactorForResilience, getDedicatedMasterCount } from './resilienceReplication';
 import { PlacementRegion } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { AZ_NOT_PREFERRED } from '../helpers/constants';
-import { getEffectiveAvailabilityZones } from '../helpers/nodesByProvider';
+import { getEffectiveAvailabilityZones, parseScopedRegionKey } from '../helpers/nodesByProvider';
+
+/** Resolves an AZ-map key: `${providerUuid}:${code}` (multi-provider) or a bare region code. */
+export const findRegionForAzKey = <R extends { code: string; providerUuid?: string }>(
+  regions: R[],
+  key: string
+): R | undefined => {
+  const { providerUuid, regionCode } = parseScopedRegionKey(key);
+  const scoped = providerUuid
+    ? regions.find((r) => r.providerUuid === providerUuid && r.code === regionCode)
+    : undefined;
+  return scoped ?? regions.find((r) => r.code === key);
+};
 
 export const getNodeCount = (availabilityZones: NodeAvailabilityProps['availabilityZones']) => {
   if (keys(availabilityZones).length === 0) {
@@ -56,10 +68,7 @@ export const getDedicatedTserverMasterCounts = (
     resilienceAndRegionsSettings.resilienceType === ResilienceType.SINGLE_NODE
       ? 1
       : getNodeCount(availabilityZones);
-  const master = getEffectiveReplicationFactorForResilience(
-    resilienceAndRegionsSettings,
-    nodesAvailabilitySettings
-  );
+  const master = getDedicatedMasterCount(resilienceAndRegionsSettings, nodesAvailabilitySettings);
 
   return { tserver, master, total: tserver + master };
 };
@@ -287,11 +296,14 @@ export function maxExpertRfOption(enablePrimaryRf9: boolean, currentRf?: number)
 
 function expertMultiRegionRfAndAzCount(
   regionCount: number,
-  enablePrimaryRf9: boolean
+  enablePrimaryRf9: boolean,
+  multiProvider = false
 ): { rf: number; azCount: number } | null {
   const rf = getExpertDefaultRfs(enablePrimaryRf9).find((v) => v >= regionCount);
   if (rf === undefined) return null;
-  const azCount = regionCount === 2 ? rf : regionCount;
+  // Multi-provider rejects node-level placement, so span RF AZs (where regions have zones)
+  // instead of one AZ per region.
+  const azCount = regionCount === 2 || multiProvider ? rf : regionCount;
   return { rf, azCount };
 }
 
@@ -441,7 +453,8 @@ export function reduceExpertNodeCountsToAtMostRf(
  */
 export function getExpertNodesStepDefaultPlacement(
   resilience: ResilienceAndRegionsProps,
-  enablePrimaryRf9 = false
+  enablePrimaryRf9 = false,
+  multiProvider = false
 ): ExpertNodesStepDefaultPlacement | null {
   if (resilience[RESILIENCE_FORM_MODE] !== ResilienceFormMode.EXPERT_MODE) {
     return null;
@@ -499,7 +512,7 @@ export function getExpertNodesStepDefaultPlacement(
     };
   }
 
-  const spec = expertMultiRegionRfAndAzCount(regions.length, enablePrimaryRf9);
+  const spec = expertMultiRegionRfAndAzCount(regions.length, enablePrimaryRf9, multiProvider);
   if (!spec) {
     return null;
   }
@@ -533,10 +546,15 @@ export function toExpertResilienceForDefaults(
  */
 export function getExpertAvailabilityZonesOrEmpty(
   resilience: ResilienceAndRegionsProps,
-  enablePrimaryRf9 = false
+  enablePrimaryRf9 = false,
+  multiProvider = false
 ): ExpertNodesStepDefaultPlacement {
   const expertResilience = toExpertResilienceForDefaults(resilience);
-  const placement = getExpertNodesStepDefaultPlacement(expertResilience, enablePrimaryRf9);
+  const placement = getExpertNodesStepDefaultPlacement(
+    expertResilience,
+    enablePrimaryRf9,
+    multiProvider
+  );
   if (placement) {
     return placement;
   }
@@ -712,7 +730,7 @@ export const getPlacementRegions = (
 
   const flatSlots: AzReplicationSlot[] = [];
   keys(azsWithNodes).forEach((regionCode) => {
-    const region = find(resilienceAndRegionsSettings.regions, { code: regionCode });
+    const region = findRegionForAzKey(resilienceAndRegionsSettings.regions, regionCode);
     if (!region) {
       throw new Error(`Region with code ${regionCode} not found in resilience and regions settings`);
     }
@@ -747,7 +765,7 @@ export const getPlacementRegions = (
 
   let flatIndex = 0;
   const regionList: PlacementRegion[] = keys(azsWithNodes).map((regionuuid) => {
-    const region = find(resilienceAndRegionsSettings.regions, { code: regionuuid });
+    const region = findRegionForAzKey(resilienceAndRegionsSettings.regions, regionuuid);
     if (!region) {
       throw new Error(
         `Region with code ${regionuuid} not found in resilience and regions settings`

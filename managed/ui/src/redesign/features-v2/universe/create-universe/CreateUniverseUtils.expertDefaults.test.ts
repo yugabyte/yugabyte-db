@@ -874,3 +874,32 @@ describe('mapCreateUniversePayload multi-provider', () => {
     expect(awsSpec?.networking_spec).toEqual(cluster?.networking_spec);
   });
 });
+
+describe('multi-provider expert defaults are not node-level', () => {
+  const regionsOf = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      ...makeRegion(`r${i}`, 2),
+      providerUuid: i % 2 ? 'b' : 'a'
+    }));
+
+  it.each([
+    [4, 5],
+    [6, 7]
+  ])('%i regions place %i AZs, so inference is not NODE_LEVEL', (regionCount, rf) => {
+    const regions = regionsOf(regionCount);
+    const out = getExpertNodesStepDefaultPlacement(
+      expertBase(regions) as any,
+      false,
+      true
+    )!;
+    expect(out.replicationFactor).toBe(rf);
+    const azs = Object.values(out.availabilityZones).flat().length;
+    expect(azs).toBe(rf);
+    expect(
+      inferResilience(expertBase(regions) as any, {
+        availabilityZones: out.availabilityZones,
+        replicationFactor: rf
+      } as any)
+    ).not.toBe(FaultToleranceType.NODE_LEVEL);
+  });
+});
