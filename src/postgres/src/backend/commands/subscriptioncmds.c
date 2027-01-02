@@ -319,6 +319,17 @@ parse_subscription_options(ParseState *pstate, List *stmt_options,
 
 			opts->specified_opts |= SUBOPT_TWOPHASE_COMMIT;
 			opts->twophase = defGetBoolean(defel);
+
+			/*
+			 * YB: two_phase needs PREPARE TRANSACTION, which YB doesn't
+			 * support.  Without two_phase, a prepared transaction is
+			 * replicated as an ordinary one when it commits.
+			 */
+			if (IsYugaByteEnabled() && opts->twophase)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("\"two_phase\" is not supported in YugabyteDB"),
+						 errhint("Prepared transactions on the publisher are replicated without it, when they commit.")));
 		}
 		else if (IsSet(supported_opts, SUBOPT_DISABLE_ON_ERR) &&
 				 strcmp(defel->defname, "disable_on_error") == 0)
@@ -2374,8 +2385,11 @@ AlterSubscription(ParseState *pstate, AlterSubscriptionStmt *stmt,
 				/*
 				 * If the user sets subskiplsn, we do a sanity check to make
 				 * sure that the specified LSN is a probable value.
+				 *
+				 * YB: skip this check.  Each node has its own origin progress,
+				 * and the apply worker may have last run on another node.
 				 */
-				if (XLogRecPtrIsValid(opts.lsn))
+				if (XLogRecPtrIsValid(opts.lsn) && !IsYugaByteEnabled())
 				{
 					ReplOriginId originid;
 					char		originname[NAMEDATALEN];

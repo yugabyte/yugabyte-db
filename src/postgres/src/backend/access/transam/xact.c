@@ -2828,6 +2828,21 @@ CommitTransaction(void)
 		 * durably commit.
 		 */
 		latestXid = RecordTransactionCommit();
+
+		/*
+		 * YB: RecordTransactionCommit() returns before advancing the origin,
+		 * unless the transaction uses a temporary table.  Advance it here,
+		 * after DocDB has committed.  Advancing it twice does no harm.
+		 *
+		 * The progress is kept only in memory.  A worker resets it at start
+		 * (yb_reset_origin_progress) and continues from the slot's confirmed
+		 * position.
+		 */
+		if (IsYugaByteEnabled() &&
+			replorigin_xact_state.origin != InvalidReplOriginId &&
+			replorigin_xact_state.origin != DoNotReplicateId)
+			replorigin_session_advance(replorigin_xact_state.origin_lsn,
+									   InvalidXLogRecPtr);
 	}
 	else
 	{

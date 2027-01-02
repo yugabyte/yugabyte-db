@@ -678,6 +678,18 @@ CheckPointReplicationOrigin(void)
 	if (max_active_replication_origins == 0)
 		return;
 
+	/*
+	 * YB: don't save the progress to disk.  Each node has its own progress,
+	 * and dropping an origin clears it only on the node that runs the drop.
+	 * Origin IDs are reused, so another node could load the progress of a
+	 * dropped origin for a new one.
+	 *
+	 * This includes progress set with pg_replication_origin_advance().  A
+	 * restart loses that too, unless WAL replay after a crash restores it.
+	 */
+	if (YBIsEnabledInPostgresEnvVar())
+		return;
+
 	INIT_CRC32C(crc);
 
 	/* make sure no old temp file is remaining */
@@ -809,6 +821,13 @@ StartupReplicationOrigin(void)
 	Assert(!already_started);
 	already_started = true;
 #endif
+
+	/*
+	 * YB: don't load the progress, see CheckPointReplicationOrigin().  Leave a
+	 * file written by an older version in place, for a rollback to that version.
+	 */
+	if (YBIsEnabledInPostgresEnvVar())
+		return;
 
 	if (max_active_replication_origins == 0)
 		return;

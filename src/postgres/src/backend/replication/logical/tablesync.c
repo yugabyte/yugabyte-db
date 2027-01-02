@@ -1378,6 +1378,10 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 		 * time this tablesync was launched.
 		 */
 		originid = replorigin_by_name(originname, false);
+
+		if (IsYugaByteEnabled())
+			yb_reset_origin_progress(originid);
+
 		replorigin_session_setup(originid, 0);
 		replorigin_xact_state.origin = originid;
 		*origin_startpos = replorigin_session_get_progress(false);
@@ -1578,6 +1582,10 @@ start_table_sync(XLogRecPtr *origin_startpos, char **slotname)
 	}
 	PG_CATCH();
 	{
+		/* YB: a kill is not a sync error (see start_apply) */
+		if (IsYugaByteEnabled() && ProcDiePending)
+			CHECK_FOR_INTERRUPTS();
+
 		if (MySubscription->disableonerr)
 			DisableSubscriptionAndExit();
 		else

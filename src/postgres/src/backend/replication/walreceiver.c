@@ -149,6 +149,16 @@ static void XLogWalRcvSendHSFeedback(bool immed);
 static void ProcessWalSndrMessage(XLogRecPtr walEnd, TimestampTz sendTime);
 static void WalRcvComputeNextWakeup(WalRcvWakeupReason reason, TimestampTz now);
 
+/* YB declarations */
+
+/*
+ * True if this process's last logical connection was to a YugabyteDB
+ * publisher.  Set by libpqwalreceiver on connect.  A logical replication
+ * worker has only one connection, so there it always describes the worker's
+ * publisher.
+ */
+bool		yb_walrcv_publisher_is_yb = false;
+
 
 /* Main entry point for walreceiver process */
 void

@@ -758,6 +758,16 @@ begin_replication_step(void)
 
 	PushActiveSnapshot(GetTransactionSnapshot());
 
+	/*
+	 * YB: Pick the read time on this node, so that it is after this worker's
+	 * previous commit.  A tablet can pick an earlier one, and then a write to a
+	 * row changed by that commit fails.  Do this after taking the snapshot,
+	 * because that resets the read point under READ COMMITTED.  SERIALIZABLE has
+	 * no read time.
+	 */
+	if (IsYugaByteEnabled() && !IsolationIsSerializable())
+		HandleYBStatus(YBCPgEnsureReadPoint());
+
 	MemoryContextSwitchTo(ApplyMessageContext);
 }
 
@@ -2860,6 +2870,9 @@ apply_handle_update(StringInfo s)
 	MemoryContext oldctx;
 	bool		run_as_owner;
 
+	/* YB declarations */
+	AttrNumber	yb_minattr;
+
 	/*
 	 * Quick return if we are skipping data modification changes or handling
 	 * streamed transactions.
@@ -2914,6 +2927,13 @@ apply_handle_update(StringInfo s)
 	 * on the subscriber, since we are not touching those.
 	 */
 	target_perminfo = list_nth(estate->es_rteperminfos, 0);
+
+	/*
+	 * YB: the column bitmaps of YB relations use a different offset than PG's,
+	 * so get it from the relation.
+	 */
+	yb_minattr = YBGetFirstLowInvalidAttributeNumber(rel->localrel);
+
 	for (int i = 0; i < remoteslot->tts_tupleDescriptor->natts; i++)
 	{
 		CompactAttribute *att = TupleDescCompactAttr(remoteslot->tts_tupleDescriptor, i);
@@ -2932,7 +2952,7 @@ apply_handle_update(StringInfo s)
 			if (newtup.colstatus[remoteattnum] != LOGICALREP_COLUMN_UNCHANGED)
 				target_perminfo->updatedCols =
 					bms_add_member(target_perminfo->updatedCols,
-								   i + 1 - FirstLowInvalidHeapAttributeNumber);
+								   i + 1 - yb_minattr);
 		}
 	}
 
@@ -3826,6 +3846,13 @@ apply_handle_truncate(StringInfo s)
 	}
 
 	/*
+	 * YB: Run TRUNCATE as a DDL inside the apply transaction, so that it commits
+	 * or aborts together with the transaction's other changes.
+	 */
+	if (IsYugaByteEnabled())
+		YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
+
+	/*
 	 * Even if we used CASCADE on the upstream primary we explicitly default
 	 * to replaying changes without further cascading. This might be later
 	 * changeable with a user specified option.
@@ -3842,6 +3869,10 @@ apply_handle_truncate(StringInfo s)
 						restart_seqs,
 						!MySubscription->runasowner,
 						false /* yb_is_top_level */ );
+
+	if (IsYugaByteEnabled())
+		YBMergeDdlTxnState();
+
 	foreach(lc, remote_rels)
 	{
 		LogicalRepRelMapEntry *rel = lfirst(lc);
@@ -4412,11 +4443,24 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 	get_flush_position(&writepos, &flushpos, &have_pending_txes);
 
 	/*
-	 * No outstanding transactions to flush, we can report the latest received
-	 * position. This is important for synchronous replication.
+	 * YB: With a YugabyteDB publisher, report only what has committed here.
+	 * Every record of a transaction carries the LSN of its commit, so
+	 * reporting the received position mid-transaction would confirm the whole
+	 * transaction.  If this worker then died, the publisher would not resend
+	 * it.
+	 *
+	 * TODO: Remove this once the publisher resends a transaction whose commit
+	 * LSN equals the confirmed position, as PG does.
 	 */
-	if (!have_pending_txes)
-		flushpos = writepos = recvpos;
+	if (!yb_walrcv_publisher_is_yb)
+	{
+		/*
+		 * No outstanding transactions to flush, we can report the latest received
+		 * position. This is important for synchronous replication.
+		 */
+		if (!have_pending_txes)
+			flushpos = writepos = recvpos;
+	}							/* YB */
 
 	if (writepos < last_writepos)
 		writepos = last_writepos;
@@ -5738,6 +5782,14 @@ start_apply(XLogRecPtr origin_startpos)
 		 */
 		replorigin_xact_clear(true);
 
+		/*
+		 * YB: a SIGTERM cuts off this process's RPCs, which can fail a COMMIT
+		 * with an ERROR before interrupts are next checked.  Exit with the
+		 * FATAL the signal calls for, not counting an apply error.
+		 */
+		if (IsYugaByteEnabled() && ProcDiePending)
+			CHECK_FOR_INTERRUPTS();
+
 		if (MySubscription->disableonerr)
 			DisableSubscriptionAndExit();
 		else
@@ -5795,6 +5847,10 @@ run_apply_worker(void)
 	originid = replorigin_by_name(originname, true);
 	if (!OidIsValid(originid))
 		originid = replorigin_create(originname);
+
+	if (IsYugaByteEnabled())
+		yb_reset_origin_progress(originid);
+
 	replorigin_session_setup(originid, 0);
 	replorigin_xact_state.origin = originid;
 	origin_startpos = replorigin_session_get_progress(false);
@@ -5909,6 +5965,11 @@ InitializeLogRepWorker(void)
 	 * code (e.g. pg_index.indexprs).
 	 */
 	SetConfigOption("search_path", "", PGC_SUSET, PGC_S_OVERRIDE);
+
+	/* YB: a remote transaction must be applied as one transaction */
+	if (IsYugaByteEnabled())
+		SetConfigOption("yb_disable_transactional_writes", "off", PGC_SUSET,
+						PGC_S_OVERRIDE);
 
 	ApplyContext = AllocSetContextCreate(TopMemoryContext,
 										 "ApplyContext",
@@ -6076,6 +6137,13 @@ SetupApplyOrSyncWorker(int worker_slot)
 	logicalrep_worker_attach(worker_slot);
 
 	Assert(am_tablesync_worker() || am_sequencesync_worker() || am_leader_apply_worker());
+
+	/*
+	 * YB: keep the error context in DocDB errors, such as a duplicate key.  It
+	 * shows which change failed and has the LSN for ALTER SUBSCRIPTION ...
+	 * SKIP.
+	 */
+	yb_keep_docdb_error_context = true;
 
 	/* Setup signal handling */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
@@ -6614,10 +6682,10 @@ yb_acquire_subscription_lock(void)
 	 * invalidation messages applied by AcceptInvalidationMessages, which
 	 * needs cluster-wide object locking and invalidation messages.  Without
 	 * them a cross-node DISABLE or DROP would go unnoticed.  The worker's
-	 * catalog writes need transactional DDL.  CREATE SUBSCRIPTION checks the
-	 * same, but the settings can change after it.  The launcher starts the
-	 * worker again every wal_retrieve_retry_interval, so it starts once they
-	 * are on.
+	 * catalog writes and TRUNCATE need transactional DDL.  CREATE SUBSCRIPTION
+	 * checks the same, but the settings can change after it.  The launcher
+	 * starts the worker again every wal_retrieve_retry_interval, so it starts
+	 * once they are on.
 	 */
 	StartTransactionCommand();
 	supported = YbSubscriptionsSupported();
@@ -6683,4 +6751,17 @@ yb_acquire_subscription_lock(void)
 	LWLockAcquire(LogicalRepWorkerLock, LW_EXCLUSIVE);
 	MyLogicalRepWorker->yb_owns_subscription = true;
 	LWLockRelease(LogicalRepWorkerLock);
+}
+
+/*
+ * Reset an origin's progress on this node before a worker uses it.  The
+ * progress is only in memory, and it can belong to a dropped origin with the
+ * same ID, because a drop clears it only on the node that runs the drop.
+ * After the reset, the worker starts from the slot's confirmed position.
+ */
+void
+yb_reset_origin_progress(ReplOriginId originid)
+{
+	replorigin_advance(originid, InvalidXLogRecPtr, InvalidXLogRecPtr,
+					   true /* go backward */ , false /* WAL log */ );
 }

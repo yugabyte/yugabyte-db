@@ -24,6 +24,9 @@
 #include "storage/lmgr.h"
 #include "utils/lsyscache.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 static const char *const ConflictTypeNames[] = {
 	[CT_INSERT_EXISTS] = "insert_exists",
 	[CT_UPDATE_ORIGIN_DIFFERS] = "update_origin_differs",
@@ -66,6 +69,18 @@ GetTupleTransactionInfo(TupleTableSlot *localslot, TransactionId *xmin,
 {
 	Datum		xminDatum;
 	bool		isnull;
+
+	/*
+	 * YB: a DocDB row has no xmin, so there's no commit timestamp to report.
+	 * TODO: read the origin and commit time from the row's DocDB write.
+	 */
+	if (IsYugaByteEnabled())
+	{
+		*xmin = InvalidTransactionId;
+		*localorigin = InvalidReplOriginId;
+		*localts = 0;
+		return false;
+	}
 
 	xminDatum = slot_getsysattr(localslot, MinTransactionIdAttributeNumber,
 								&isnull);

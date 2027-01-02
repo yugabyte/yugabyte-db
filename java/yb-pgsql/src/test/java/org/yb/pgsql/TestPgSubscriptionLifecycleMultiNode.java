@@ -78,6 +78,16 @@ public class TestPgSubscriptionLifecycleMultiNode
   // Five subscriptions must launch, take their locks, and connect; launches
   // are paced by wal_retrieve_retry_interval and probe cycles.
   private static final long SLOT_PRESSURE_TIMEOUT_MS = 240000;
+  // testSkipLsnClearReachesOtherNodes: the time from a worker's start until the
+  // launcher may start the next one, if it fails.  The test must run SKIP
+  // within it, and then waits for the rest of it.
+  private static final long SKIP_RESTART_INTERVAL_MS = BuildTypeUtil.adjustTimeout(90000);
+  private static final long SKIP_TIMEOUT_MS = 240000;
+  // The apply worker reports a failed transaction's finish LSN only in its
+  // error CONTEXT.
+  private static final String FINISH_LSN =
+      "for replication target relation \"public\\.t\" in transaction \\d+, "
+      + "finished at ([0-9A-Fa-f]+/[0-9A-Fa-f]+)";
 
   private Connection pubConn;
   private Connection subConn;
@@ -872,6 +882,105 @@ public class TestPgSubscriptionLifecycleMultiNode
       assertEquals("disabling the subscription on error must not undo an "
                    + "ALTER that committed while the worker waited for it",
                    "local", rs.getString(1));
+    }
+  }
+
+  /**
+   * After skipping a transaction, the apply worker clears subskiplsn and bumps the catalog version.
+   * Without the bump, a session on another node that has the old row cached would write the old
+   * subskiplsn back with its next ALTER SUBSCRIPTION.
+   *
+   * No other version bump may happen between the session caching the row and running ALTER, because
+   * that would refresh the row too.  So the session runs SKIP while the worker waits to restart,
+   * and then caches the row with a statement that reads it and fails.  Only then does the worker
+   * restart and clear subskiplsn.
+   */
+  @Test
+  public void testSkipLsnClearReachesOtherNodes() throws Exception {
+    // The failed worker restarts on its own node: the other launchers probe
+    // once, find the subscription owned, and leave it.
+    restartWithPgConf("yb_subscription_takeover_probe_interval_ms=3600000",
+                      "wal_retrieve_retry_interval=" + SKIP_RESTART_INTERVAL_MS + "ms");
+    List<String> finishLsns = watchLogsFor(FINISH_LSN);
+    createSingleTableSubscription(false /* copyData */);
+    TestUtils.waitFor(() -> nodesStreamingForSubscription() == 1,
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    int owner = findApplyWorkerNode();
+    int other = otherNode(owner);
+    for (int node = 0; node < NUM_NODES; node++) {
+      if (node != owner) {
+        wakeLauncherOnNode(node);
+      }
+    }
+    Thread.sleep(LOCK_LOSER_SETTLE_MS);
+    assertEquals(1, nodesRunningApplyWorker());
+
+    // The publisher's transaction fails on the subscriber's row 1.  Row 2
+    // shows whether the whole transaction was skipped.
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute("INSERT INTO t VALUES (1, 'local')");
+    }
+    pubConn.setAutoCommit(false);
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("INSERT INTO t VALUES (1, 'from-pub')");
+      pub.execute("INSERT INTO t VALUES (2, 'collateral')");
+    }
+    pubConn.commit();
+    pubConn.setAutoCommit(true);
+    TestUtils.waitFor(() -> !finishLsns.isEmpty(), CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    String lsn = finishLsns.get(0);
+    LOG.info("Skipping {} from node {}; the worker runs on node {}", lsn, other,
+             owner);
+
+    try (Connection cached = nodeConn(other, SUB_DB);
+         Statement cachedStmt = cached.createStatement()) {
+      cachedStmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " SKIP (lsn = '"
+                         + lsn + "')");
+      try {
+        cachedStmt.execute("DROP SUBSCRIPTION " + SUB_NAME);
+        fail("DROP SUBSCRIPTION of an enabled subscription must fail");
+      } catch (SQLException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("while it is enabled"));
+      }
+      assertEquals("the worker must clear subskiplsn only after the row is "
+                   + "cached", lsn, subskiplsn(cached));
+
+      TestUtils.waitFor(() -> "0/0".equals(subskiplsn(subConn)),
+                        SKIP_TIMEOUT_MS, POLL_INTERVAL_MS);
+      assertEquals("the worker must have stayed on its node", owner,
+                   findApplyWorkerNode());
+
+      cachedStmt.execute("ALTER SUBSCRIPTION " + SUB_NAME
+                         + " SET (synchronous_commit = 'local')");
+    }
+    assertEquals("an ALTER on another node must not write back the cleared "
+                 + "subskiplsn", "0/0", subskiplsn(subConn));
+
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("INSERT INTO t VALUES (3, 'after-skip')");
+    }
+    TestUtils.waitFor(() -> "1=local 3=after-skip".equals(subscriberRows()),
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+  }
+
+  /** The subscriber's rows of t as "id=val ...". */
+  private String subscriberRows() throws Exception {
+    try (Statement sub = subConn.createStatement();
+         ResultSet rs = sub.executeQuery(
+             "SELECT string_agg(id || '=' || val, ' ' ORDER BY id) FROM t")) {
+      return rs.next() ? rs.getString(1) : null;
+    }
+  }
+
+  /** subskiplsn of SUB_NAME as conn reads it from pg_subscription. */
+  private static String subskiplsn(Connection conn) throws Exception {
+    try (Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT CASE WHEN subskiplsn = '0/0'::pg_lsn THEN '0/0' "
+             + "ELSE subskiplsn::text END FROM pg_subscription "
+             + "WHERE subname = '" + SUB_NAME + "'")) {
+      assertTrue(rs.next());
+      return rs.getString(1);
     }
   }
 
