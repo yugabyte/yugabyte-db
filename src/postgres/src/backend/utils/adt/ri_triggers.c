@@ -594,6 +594,7 @@ YBCBuildYBTupleIdDescriptor(const RI_ConstraintInfo *riinfo,
 		YBCCreateYBTupleIdDescriptor(referenced_dboid,
 									 referenced_rel_relfilenode_oid,
 									 riinfo->nkeys + (using_index ? 1 : 0));
+	result->is_private_to_txn = YbIsRelationPrivateToTxn(referenced_rel);
 	YbcPgAttrValueDescriptor *next_attr = result->attrs;
 
 	YbcPgTableDesc ybc_referenced_table_desc = NULL;

@@ -252,12 +252,13 @@ lnext:
 		Assert(IsYBBackedRelation(erm->relation) == yb_mode);
 		if (yb_mode)
 		{
-			if (!YbGetSkipIntentsOptimizationInfoWrite(erm->relation).skip_intents)
+			if (!YbIsRelationPrivateToTxn(erm->relation) &&
+				!YbGetSkipIntentsOptimizationInfoWrite(erm->relation).skip_intents)
 				test = YBCLockTuple(erm->relation, datum, erm->markType, erm->waitPolicy, estate,
 									handle);
 			else
 			{
-				elog(DEBUG1, "Skipping lock acquisition for relation %u since intents are skipped", erm->relation->rd_id);
+				elog(DEBUG1, "Skipping lock acquisition for relation %u since no other session can lock it", erm->relation->rd_id);
 				test = TM_Ok;
 			}
 		}

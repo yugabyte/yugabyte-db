@@ -431,6 +431,8 @@ typedef YbcTablePropertiesData *YbcTableProperties;
 typedef struct {
   YbcPgOid database_oid;
   YbcPgOid table_relfilenode_oid;
+  // Set for foreign key checks only. See YbIsRelationPrivateToTxn.
+  bool is_private_to_txn;
   size_t nattrs;
   YbcPgAttrValueDescriptor *attrs;
 } YbcPgYBTupleIdDescriptor;

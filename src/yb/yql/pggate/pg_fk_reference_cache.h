@@ -19,6 +19,7 @@
 #include "yb/common/pg_types.h"
 
 #include "yb/util/result.h"
+#include "yb/util/strongly_typed_bool.h"
 
 #include "yb/yql/pggate/pg_session_fwd.h"
 #include "yb/yql/pggate/pg_tools.h"
@@ -28,11 +29,13 @@ namespace yb::pggate {
 struct LightweightTableYbctid;
 struct BufferingSettings;
 
+YB_STRONGLY_TYPED_BOOL(IsDeferred);
+
 class PgFKReferenceCache {
  public:
-  struct IntentOptions {
+  struct TableInfo {
     YbcPgTableLocalityInfo locality_info;
-    bool is_deferred;
+    bool is_private_to_txn;
   };
 
   PgFKReferenceCache(
@@ -43,9 +46,10 @@ class PgFKReferenceCache {
   void DeleteReference(const LightweightTableYbctid& key);
   void AddReference(const LightweightTableYbctid& key);
   Result<bool> IsReferenceExists(
-      PgOid database_id, const LightweightTableYbctid& key, YbcPgTableLocalityInfo locality_info);
+      PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info);
   Status AddIntent(
-      PgOid database_id, const LightweightTableYbctid& key, const IntentOptions& options);
+      PgOid database_id, const LightweightTableYbctid& key, const TableInfo& table_info,
+      IsDeferred is_deferred);
   void OnDeferredTriggersProcessingStarted();
 
  private:

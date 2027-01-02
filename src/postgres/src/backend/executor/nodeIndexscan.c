@@ -172,7 +172,9 @@ IndexNext(IndexScanState *node)
 
 		/* Add row marks. */
 		plan = castNode(IndexScan, node->ss.ps.plan);
-		if (IsolationIsSerializable() || plan->yb_lock_mechanism == YB_LOCK_CLAUSE_ON_PK)
+		if (IsolationIsSerializable() ||
+			(plan->yb_lock_mechanism == YB_LOCK_CLAUSE_ON_PK &&
+			 !YbIsRelationPrivateToTxn(node->ss.ss_currentRelation)))
 		{
 			/*
 			 * In case of SERIALIZABLE isolation level we have to take prefix range locks to disallow
