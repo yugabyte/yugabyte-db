@@ -15,6 +15,9 @@
 
 #include "yb/qlexpr/ql_scanspec.h"
 
+#include <algorithm>
+#include <ranges>
+
 #include "yb/common/pgsql_protocol.messages.h"
 #include "yb/common/ql_value.h"
 #include "yb/common/schema.h"
@@ -176,6 +179,90 @@ auto GetColumnValue(const Col& col) {
   return ResultType();
 }
 
+namespace {
+
+SortingType GetSortingTypeByColumnId(const Schema& schema, ColumnId column_id) {
+  const auto idx = column_id.ToUint64() == kYbHashCodeColId
+      ? kYbHashCodeColId : schema.find_column_by_id(column_id);
+  DCHECK_NE(idx, Schema::kColumnNotFound);
+  return GetSortingType(schema, idx);
+}
+
+// Compare() cannot take NULL.  The sorting type of the column decides whether NULL is below or
+// above the other values.
+template <class Value>
+int CompareNullAware(const Value& lhs, const Value& rhs, SortingType sorting_type) {
+  const auto lhs_null = IsNull(lhs);
+  const auto rhs_null = IsNull(rhs);
+  if (!lhs_null && !rhs_null) {
+    return Compare(lhs, rhs);
+  }
+  if (lhs_null == rhs_null) {
+    return 0;
+  }
+  return rhs_null == IsNullGreatestValue(sorting_type) ? -1 : 1;
+}
+
+template <class SeqValuePB>
+bool DoEndsWithNull(const SeqValuePB& in_list) {
+  const auto& elems = in_list.elems();
+  DCHECK(std::ranges::none_of(
+      elems | std::views::reverse | std::views::drop(1),
+      [](const auto& elem) { return IsNull(elem); }))
+      << "The executor must send NULL as the last element of a scalar IN list";
+  return !elems.empty() && IsNull(*elems.rbegin());
+}
+
+template <class SeqValuePB>
+auto DoGetTuplesSortedByOrdering(
+    const SeqValuePB& options, const Schema& schema, bool is_forward_scan,
+    const ColumnListVector& col_idxs) {
+  std::vector<decltype(&*options.elems().begin())> options_elems;
+  options_elems.reserve(options.elems().size());
+  for (const auto& value : options.elems()) {
+    options_elems.push_back(&value);
+  }
+  std::sort(
+      options_elems.begin(), options_elems.end(),
+      [&schema, is_forward_scan, &col_idxs](const auto& t1, const auto& t2) {
+        DCHECK(t1->has_tuple_value());
+        DCHECK(t2->has_tuple_value());
+        const auto& tuple1 = t1->tuple_value();
+        const auto& tuple2 = t2->tuple_value();
+        DCHECK(tuple1.elems().size() == tuple2.elems().size());
+        for (auto [col_idx, lhs, rhs] :
+             std::views::zip(col_idxs, tuple1.elems(), tuple2.elems())) {
+          const auto sorting_type = GetSortingType(schema, col_idx);
+          const auto cmp = CompareNullAware(lhs, rhs, sorting_type);
+          if (cmp == 0) {
+            continue;
+          }
+          auto is_reverse_order =
+               is_forward_scan ^ (sorting_type == SortingType::kAscending ||
+                                  sorting_type == SortingType::kAscendingNullsLast ||
+                                  sorting_type == SortingType::kNotSpecified);
+          return (cmp < 0) != is_reverse_order;
+        }
+        return false;
+      });
+  return options_elems;
+}
+
+} // namespace
+
+bool IsNullGreatestValue(SortingType sorting_type) {
+  return (dockv::NullKeyEntryType(sorting_type) == dockv::KeyEntryType::kNullHigh) ==
+         (dockv::SortOrderFromColumnSchemaSortingType(sorting_type) == SortOrder::kAscending);
+}
+
+bool EndsWithNull(const QLSeqValuePB& in_list) {
+  return DoEndsWithNull(in_list);
+}
+
+bool EndsWithNull(const LWQLSeqValuePB& in_list) {
+  return DoEndsWithNull(in_list);
+}
+
 template <class Cond>
 void QLScanRange::Init(const Schema& schema, const Cond& condition) {
   // Initialize the lower/upper bounds of each range column to null to mean it is unbounded.
@@ -330,59 +417,54 @@ void QLScanRange::Init(const Schema& schema, const Cond& condition) {
           if (in_size > 0) {
             if (column_value.column_ids.empty()) {
               auto& range = ranges_[column_value.column_id];
-              QLLowerBound lower_bound(*column_value.value->list_value().elems().begin(), true);
-              range.min_bound = lower_bound;
-              auto last = column_value.value->list_value().elems().end();
-              --last;
-              QLUpperBound upper_bound(*last, true);
-              range.max_bound = upper_bound;
+              const auto& elems = column_value.value->list_value().elems();
+              auto min_it = elems.begin();
+              auto max_it = --elems.end();
+              // Where NULL is the lowest value, it is the min and the value before it is the max.
+              if (in_size > 1 && IsNull(*max_it) &&
+                  !IsNullGreatestValue(
+                      GetSortingTypeByColumnId(schema, column_value.column_id))) {
+                min_it = max_it;
+                --max_it;
+              }
+              range.min_bound = QLLowerBound(*min_it, true);
+              range.max_bound = QLUpperBound(*max_it, true);
             } else {
-              std::vector<ColumnId> col_ids = column_value.column_ids;
+              const auto& col_ids = column_value.column_ids;
               const auto& options = column_value.value->list_value().elems();
-              size_t num_cols = col_ids.size();
-              auto options_itr = options.begin();
 
-              std::vector<decltype(&*options.begin())> lower;
-              std::vector<decltype(&*options.begin())> upper;
-              // We are just setting default values for the upper and lower
-              // bounds on the first iteration to populate the lower and upper
-              // vectors.
-              bool is_init_iteration = true;
-
-              while(options_itr != options.end()) {
-                DCHECK(options_itr->has_tuple_value());
-                DCHECK_EQ(num_cols, options_itr->tuple_value().elems().size());
-                auto tuple_itr = options_itr->tuple_value().elems().begin();
-                auto l_itr = lower.begin();
-                auto u_itr = upper.begin();
-                while(tuple_itr != options_itr->tuple_value().elems().end()) {
-                  if (PREDICT_FALSE(is_init_iteration)) {
-                    lower.push_back(&*tuple_itr);
-                    upper.push_back(&*tuple_itr);
-                    ++tuple_itr;
-                    continue;
-                  }
-
-                  if (**l_itr > *tuple_itr) {
-                    *l_itr = &*tuple_itr;
-                  }
-                  if (**u_itr < *tuple_itr) {
-                    *u_itr = &*tuple_itr;
-                  }
-                  ++tuple_itr;
-                  ++l_itr;
-                  ++u_itr;
-                }
-                is_init_iteration = false;
-                ++options_itr;
+              using ValuePtr = decltype(&*options.begin());
+              struct ColumnBounds {
+                SortingType sorting_type;
+                ValuePtr lower = nullptr;
+                ValuePtr upper = nullptr;
+              };
+              std::vector<ColumnBounds> bounds;
+              bounds.reserve(col_ids.size());
+              for (const auto& col_id : col_ids) {
+                bounds.push_back({.sorting_type = GetSortingTypeByColumnId(schema, col_id)});
               }
 
-              auto l_itr = lower.begin();
-              auto u_itr = upper.begin();
-              for (size_t i = 0; i < col_ids.size(); ++i, ++l_itr, ++u_itr) {
-                auto& range = ranges_[col_ids[i]];
-                range.min_bound = QLLowerBound(**l_itr, true);
-                range.max_bound = QLUpperBound(**u_itr, true);
+              for (const auto& option : options) {
+                DCHECK(option.has_tuple_value());
+                const auto& tuple_elems = option.tuple_value().elems();
+                DCHECK_EQ(bounds.size(), tuple_elems.size());
+                for (auto [bound, elem] : std::views::zip(bounds, tuple_elems)) {
+                  if (!bound.lower ||
+                      CompareNullAware(elem, *bound.lower, bound.sorting_type) < 0) {
+                    bound.lower = &elem;
+                  }
+                  if (!bound.upper ||
+                      CompareNullAware(*bound.upper, elem, bound.sorting_type) < 0) {
+                    bound.upper = &elem;
+                  }
+                }
+              }
+
+              for (auto [col_id, bound] : std::views::zip(col_ids, bounds)) {
+                auto& range = ranges_[col_id];
+                range.min_bound = QLLowerBound(*bound.lower, true);
+                range.max_bound = QLUpperBound(*bound.upper, true);
               }
             }
           }
@@ -640,65 +722,6 @@ Status QLScanSpec::Match(const QLTableRow& table_row, bool* match) const {
 }
 
 //-------------------------------------- QL scan spec ---------------------------------------
-
-namespace {
-
-template <class SeqValuePB>
-auto DoGetTuplesSortedByOrdering(
-    const SeqValuePB& options, const Schema& schema, bool is_forward_scan,
-    const ColumnListVector& col_idxs) {
-  std::vector<decltype(&*options.elems().begin())> options_elems;
-  options_elems.reserve(options.elems().size());
-  for (const auto& value : options.elems()) {
-    options_elems.push_back(&value);
-  }
-  std::sort(
-      options_elems.begin(), options_elems.end(),
-      [&schema, is_forward_scan, &col_idxs](const auto& t1, const auto& t2) {
-        DCHECK(t1->has_tuple_value());
-        DCHECK(t2->has_tuple_value());
-        const auto& tuple1 = t1->tuple_value();
-        const auto& tuple2 = t2->tuple_value();
-        DCHECK(tuple1.elems().size() == tuple2.elems().size());
-        auto li = tuple1.elems().begin();
-        auto ri = tuple2.elems().begin();
-        decltype(tuple1.elems().size()) i = 0;
-        int cmp = 0;
-        for (i = 0; i < tuple1.elems().size(); ++i, ++li, ++ri) {
-          if (IsNull(*li)) {
-            if (!IsNull(*ri)) {
-              cmp = 1;
-              break;
-            }
-          } else {
-            if (IsNull(*ri)) {
-              cmp = 0;
-              break;
-            }
-            int result = Compare(*li, *ri);
-            if (result != 0) {
-              cmp = (result < 0);
-              break;
-            }
-          }
-        }
-
-        if (i != tuple1.elems().size()) {
-          auto sorting_type =
-              col_idxs[i] == kYbHashCodeColId ? SortingType::kAscending
-                                              : schema.column(col_idxs[i]).sorting_type();
-          auto is_reverse_order =
-               is_forward_scan ^ (sorting_type == SortingType::kAscending ||
-                                  sorting_type == SortingType::kAscendingNullsLast ||
-                                  sorting_type == SortingType::kNotSpecified);
-          cmp ^= is_reverse_order;
-        }
-        return cmp;
-      });
-  return options_elems;
-}
-
-} // namespace
 
 std::string ScanBounds::ToString() const {
   return YB_STRUCT_TO_STRING((lower, dockv::DocKey::DebugSliceToString(lower.AsSlice())),

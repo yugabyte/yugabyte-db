@@ -760,6 +760,192 @@ SELECT * FROM ioc_defaults ORDER BY a;
 
 DROP INDEX ioc_defaults_bc_idx;
 TRUNCATE ioc_defaults;
+-- Range columns with a mix of NULL and non-NULL values.  The batch read must
+-- find the NULL keys for every NULL ordering of the column.
+-- Multicolumn index: the batch read is a row IN.
+CREATE TABLE ioc_nnd (k INT PRIMARY KEY, a INT, b INT, c INT);
+INSERT INTO ioc_nnd VALUES (1, NULL, 1), (2, 1, 5), (3, 1, NULL), (4, 7, 7), (5, NULL, NULL);
+\set do_nothing 'INSERT INTO ioc_nnd VALUES (11, NULL, 1), (12, 1, 5), (13, 1, NULL), (14, 0, NULL), (15, 7, 7), (16, NULL, 8), (17, NULL, NULL) ON CONFLICT (a, b) DO NOTHING'
+\set do_update 'INSERT INTO ioc_nnd VALUES (21, NULL, 1), (22, 1, 5), (23, 1, NULL), (24, 2, NULL), (25, 7, 7), (26, NULL, 9), (27, NULL, NULL) ON CONFLICT (a, b) DO UPDATE SET c = EXCLUDED.k'
+CREATE UNIQUE INDEX NONCONCURRENTLY ioc_nnd_idx ON ioc_nnd (a ASC, b ASC) NULLS NOT DISTINCT;
+BEGIN;
+:do_nothing;
+:do_update;
+SELECT * FROM ioc_nnd ORDER BY k;
+ k  | a | b | c  
+----+---+---+----
+  1 |   | 1 | 21
+  2 | 1 | 5 | 22
+  3 | 1 |   | 23
+  4 | 7 | 7 | 25
+  5 |   |   | 27
+ 14 | 0 |   |   
+ 16 |   | 8 |   
+ 24 | 2 |   |   
+ 26 |   | 9 |   
+(9 rows)
+
+ROLLBACK;
+DROP INDEX ioc_nnd_idx;
+CREATE UNIQUE INDEX NONCONCURRENTLY ioc_nnd_idx ON ioc_nnd (a DESC, b ASC) NULLS NOT DISTINCT;
+BEGIN;
+:do_nothing;
+:do_update;
+SELECT * FROM ioc_nnd ORDER BY k;
+ k  | a | b | c  
+----+---+---+----
+  1 |   | 1 | 21
+  2 | 1 | 5 | 22
+  3 | 1 |   | 23
+  4 | 7 | 7 | 25
+  5 |   |   | 27
+ 14 | 0 |   |   
+ 16 |   | 8 |   
+ 24 | 2 |   |   
+ 26 |   | 9 |   
+(9 rows)
+
+ROLLBACK;
+DROP INDEX ioc_nnd_idx;
+CREATE UNIQUE INDEX NONCONCURRENTLY ioc_nnd_idx ON ioc_nnd (a ASC NULLS FIRST, b DESC NULLS LAST) NULLS NOT DISTINCT;
+BEGIN;
+:do_nothing;
+:do_update;
+SELECT * FROM ioc_nnd ORDER BY k;
+ k  | a | b | c  
+----+---+---+----
+  1 |   | 1 | 21
+  2 | 1 | 5 | 22
+  3 | 1 |   | 23
+  4 | 7 | 7 | 25
+  5 |   |   | 27
+ 14 | 0 |   |   
+ 16 |   | 8 |   
+ 24 | 2 |   |   
+ 26 |   | 9 |   
+(9 rows)
+
+ROLLBACK;
+DROP INDEX ioc_nnd_idx;
+CREATE UNIQUE INDEX NONCONCURRENTLY ioc_nnd_idx ON ioc_nnd (a HASH, b ASC) NULLS NOT DISTINCT;
+BEGIN;
+:do_nothing;
+:do_update;
+SELECT * FROM ioc_nnd ORDER BY k;
+ k  | a | b | c  
+----+---+---+----
+  1 |   | 1 | 21
+  2 | 1 | 5 | 22
+  3 | 1 |   | 23
+  4 | 7 | 7 | 25
+  5 |   |   | 27
+ 14 | 0 |   |   
+ 16 |   | 8 |   
+ 24 | 2 |   |   
+ 26 |   | 9 |   
+(9 rows)
+
+ROLLBACK;
+DROP INDEX ioc_nnd_idx;
+CREATE UNIQUE INDEX NONCONCURRENTLY ioc_nnd_idx ON ioc_nnd (a HASH, b DESC NULLS LAST) NULLS NOT DISTINCT;
+BEGIN;
+:do_nothing;
+:do_update;
+SELECT * FROM ioc_nnd ORDER BY k;
+ k  | a | b | c  
+----+---+---+----
+  1 |   | 1 | 21
+  2 | 1 | 5 | 22
+  3 | 1 |   | 23
+  4 | 7 | 7 | 25
+  5 |   |   | 27
+ 14 | 0 |   |   
+ 16 |   | 8 |   
+ 24 | 2 |   |   
+ 26 |   | 9 |   
+(9 rows)
+
+ROLLBACK;
+DROP INDEX ioc_nnd_idx;
+DROP TABLE ioc_nnd;
+-- Single column index: the batch read is a scalar IN.
+CREATE TABLE ioc_nnd1 (k INT PRIMARY KEY, a INT, c INT);
+INSERT INTO ioc_nnd1 VALUES (1, NULL), (2, 5), (3, 9);
+\set do_nothing 'INSERT INTO ioc_nnd1 VALUES (11, NULL), (12, 5), (13, 3), (14, 9), (15, 12) ON CONFLICT (a) DO NOTHING'
+\set do_update 'INSERT INTO ioc_nnd1 VALUES (21, NULL), (22, 5), (23, 4), (24, 9), (25, 13) ON CONFLICT (a) DO UPDATE SET c = EXCLUDED.k'
+CREATE UNIQUE INDEX NONCONCURRENTLY ioc_nnd1_idx ON ioc_nnd1 (a ASC) NULLS NOT DISTINCT;
+BEGIN;
+:do_nothing;
+:do_update;
+SELECT * FROM ioc_nnd1 ORDER BY k;
+ k  | a  | c  
+----+----+----
+  1 |    | 21
+  2 |  5 | 22
+  3 |  9 | 24
+ 13 |  3 |   
+ 15 | 12 |   
+ 23 |  4 |   
+ 25 | 13 |   
+(7 rows)
+
+ROLLBACK;
+DROP INDEX ioc_nnd1_idx;
+CREATE UNIQUE INDEX NONCONCURRENTLY ioc_nnd1_idx ON ioc_nnd1 (a DESC) NULLS NOT DISTINCT;
+BEGIN;
+:do_nothing;
+:do_update;
+SELECT * FROM ioc_nnd1 ORDER BY k;
+ k  | a  | c  
+----+----+----
+  1 |    | 21
+  2 |  5 | 22
+  3 |  9 | 24
+ 13 |  3 |   
+ 15 | 12 |   
+ 23 |  4 |   
+ 25 | 13 |   
+(7 rows)
+
+ROLLBACK;
+DROP INDEX ioc_nnd1_idx;
+CREATE UNIQUE INDEX NONCONCURRENTLY ioc_nnd1_idx ON ioc_nnd1 (a ASC NULLS FIRST) NULLS NOT DISTINCT;
+BEGIN;
+:do_nothing;
+:do_update;
+SELECT * FROM ioc_nnd1 ORDER BY k;
+ k  | a  | c  
+----+----+----
+  1 |    | 21
+  2 |  5 | 22
+  3 |  9 | 24
+ 13 |  3 |   
+ 15 | 12 |   
+ 23 |  4 |   
+ 25 | 13 |   
+(7 rows)
+
+ROLLBACK;
+DROP INDEX ioc_nnd1_idx;
+CREATE UNIQUE INDEX NONCONCURRENTLY ioc_nnd1_idx ON ioc_nnd1 (a DESC NULLS LAST) NULLS NOT DISTINCT;
+BEGIN;
+:do_nothing;
+:do_update;
+SELECT * FROM ioc_nnd1 ORDER BY k;
+ k  | a  | c  
+----+----+----
+  1 |    | 21
+  2 |  5 | 22
+  3 |  9 | 24
+ 13 |  3 |   
+ 15 | 12 |   
+ 23 |  4 |   
+ 25 | 13 |   
+(7 rows)
+
+ROLLBACK;
+DROP INDEX ioc_nnd1_idx;
+DROP TABLE ioc_nnd1;
 --- Partitioned table
 CREATE TABLE pp (i serial, j int, UNIQUE (j)) PARTITION BY RANGE (j);
 CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (10);

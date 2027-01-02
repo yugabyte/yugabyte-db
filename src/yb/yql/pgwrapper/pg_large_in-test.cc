@@ -62,8 +62,7 @@ TEST_F(PgLargeInTest, LargeRowInList) {
   ASSERT_EQ(0, ASSERT_RESULT(conn.FetchRow<int64>("SELECT COUNT(*) FROM large_in_row")));
 }
 
-// NULL-only IN bind (nvalues == 0, bind_to_null == true) via INSERT ON CONFLICT conflict
-// lookup on a NULLS NOT DISTINCT unique index.
+// NULL-only IN bind via INSERT ON CONFLICT conflict lookup on a NULLS NOT DISTINCT unique index.
 TEST_F(PgLargeInTest, NullOnlyInViaInsertOnConflict) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE null_only_in (a int, b int)"));
@@ -71,8 +70,7 @@ TEST_F(PgLargeInTest, NullOnlyInViaInsertOnConflict) {
       "CREATE UNIQUE INDEX null_only_in_a_idx ON null_only_in (a) NULLS NOT DISTINCT"));
   ASSERT_OK(conn.Execute("INSERT INTO null_only_in VALUES (NULL, 1)"));
 
-  // Conflict-check array is all NULLs after cull: ybcBindColumnCondIn with nvalues=0 and
-  // bind_to_null=true.
+  // Conflict-check array is all NULLs after cull, so the IN list holds only NULL.
   ASSERT_OK(conn.Execute(
       "INSERT INTO null_only_in VALUES (NULL, 2), (NULL, 3) ON CONFLICT (a) DO NOTHING"));
   ASSERT_EQ(
