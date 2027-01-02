@@ -382,6 +382,18 @@ static void YbPopulateFkToPkCoercionCache(RI_ConstraintInfo *riinfo,
 										  TupleDesc pkdesc, TupleDesc fkdesc);
 static bool YbGetPkDatumFromFkDatum(Datum fk_datum, bool fk_isnull, Oid pk_collation,
 									const FmgrInfo *cast_finfo, Datum *pk_datum, bool *pk_isnull);
+static bool YbFKeyCheckLockingUniqueIndexEntry(const RI_ConstraintInfo *riinfo,
+											   Relation fk_rel, Relation pk_rel,
+											   TupleTableSlot *newslot, EState *estate);
+
+/*
+ * YB: query type codes of the plans that read the referenced row of the PK
+ * table without a row lock: its referenced key columns, or the whole row.
+ * They are not above RI_PLAN_LAST_ON_PK, so the plans are prepared as the
+ * owner of the PK table.
+ */
+#define YB_RI_PLAN_CHECK_LOOKUPPK_NO_LOCK	0
+#define YB_RI_PLAN_CHECK_LOOKUPPK_NO_LOCK_WHOLE_ROW	(-1)
 
 static bool
 YbFillPKFromFKSlot(const RI_ConstraintInfo *riinfo, TupleTableSlot *fkslot,
@@ -467,8 +479,9 @@ YbFindReferencedPartition(EState *estate, const RI_ConstraintInfo *riinfo,
 	 * enough information to perform routing because
 	 *  1. keys of PK's referenced index can be derived from FK slot.
 	 *  2. partition key of PK is a subset of all its unique indexes.
+	 * A NULL FK slot means the caller has populated the PK slot already.
 	 */
-	if (!YbFillPKFromFKSlot(riinfo, fkslot, pkslot))
+	if (fkslot && !YbFillPKFromFKSlot(riinfo, fkslot, pkslot))
 		return NULL;
 
 	/* Create ResultRelInfo for pk_rel. */
@@ -544,13 +557,18 @@ YbFindReferencedPartition(EState *estate, const RI_ConstraintInfo *riinfo,
  *	referencing relation. Returns NULL if the batched DocDB lookup cannot
  *	be used (e.g. no implicit/assignment coercion pathway exists, or
  *	partition routing failed).
+ *
+ *	If filled_pkslot is given, the referenced key values are taken from it
+ *	and fkslot is not used. It has the tuple descriptor of the referenced
+ *	(root) relation.
  * ----------
  */
 static YbcPgYBTupleIdDescriptor *
 YBCBuildYBTupleIdDescriptor(const RI_ConstraintInfo *riinfo,
-							TupleTableSlot *fkslot, EState *estate)
+							TupleTableSlot *fkslot, EState *estate,
+							TupleTableSlot *filled_pkslot)
 {
-	if (!riinfo->yb_cast_paths_valid)
+	if (!filled_pkslot && !riinfo->yb_cast_paths_valid)
 		return NULL;
 
 	Relation	pk_rel = RelationIdGetRelation(riinfo->pk_relid);
@@ -561,14 +579,16 @@ YBCBuildYBTupleIdDescriptor(const RI_ConstraintInfo *riinfo,
 
 	/* If PK is partitioned, set referenced_rel to the leaf relation/index. */
 	TupleConversionMap *leaf_root_conversion_map = NULL;
-	TupleTableSlot *pkslot = NULL;
+	TupleTableSlot *pkslot = filled_pkslot;
 
 	if (pk_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 	{
-		pkslot = MakeTupleTableSlot(RelationGetDescr(pk_rel), &TTSOpsVirtual, 0);
+		if (!pkslot)
+			pkslot = MakeTupleTableSlot(RelationGetDescr(pk_rel), &TTSOpsVirtual, 0);
 
 		if (!(referenced_rel = YbFindReferencedPartition(estate, riinfo,
-														 fkslot, pk_rel,
+														 filled_pkslot ? NULL : fkslot,
+														 pk_rel,
 														 pkslot, using_index,
 														 &leaf_root_conversion_map)))
 		{
@@ -576,7 +596,8 @@ YBCBuildYBTupleIdDescriptor(const RI_ConstraintInfo *riinfo,
 			 * Could not find partition. It is best to not use the batched
 			 * lookup optimization. Return NULL.
 			 */
-			ExecDropSingleTupleTableSlot(pkslot);
+			if (pkslot != filled_pkslot)
+				ExecDropSingleTupleTableSlot(pkslot);
 			RelationClose(pk_rel);
 			RelationClose(pk_idx_rel);
 			return NULL;
@@ -674,7 +695,7 @@ YBCBuildYBTupleIdDescriptor(const RI_ConstraintInfo *riinfo,
 	if (using_index)
 		YBCFillUniqueIndexNullAttribute(result);
 
-	if (pkslot)
+	if (pkslot && pkslot != filled_pkslot)
 		ExecDropSingleTupleTableSlot(pkslot);
 
 	RelationClose(pk_rel);
@@ -819,7 +840,8 @@ RI_FKey_check(TriggerData *trigdata)
 		Assert(trigdata->estate);
 		YbcPgYBTupleIdDescriptor *descr = YBCBuildYBTupleIdDescriptor(riinfo,
 																	  newslot,
-																	  trigdata->estate);
+																	  trigdata->estate,
+																	  NULL);
 
 		if (descr)
 		{
@@ -835,6 +857,13 @@ RI_FKey_check(TriggerData *trigdata)
 								   false /* is_restrict */ ,
 								   false /* partgone */ );
 			}
+			table_close(pk_rel, RowShareLock);
+			return PointerGetDatum(NULL);
+		}
+
+		if (YbFKeyCheckLockingUniqueIndexEntry(riinfo, fk_rel, pk_rel, newslot,
+											   trigdata->estate))
+		{
 			table_close(pk_rel, RowShareLock);
 			return PointerGetDatum(NULL);
 		}
@@ -4898,6 +4927,174 @@ AtEOXact_RI(bool isCommit)
 		ri_FreeDeadPlans();
 }
 
+/*
+ * YbFKeyCheckLockingUniqueIndexEntry -
+ *
+ * FK existence check for a foreign key that references a unique index other
+ * than the primary key, for rows the batched DocDB lookup cannot handle.
+ * Returns false, leaving the check to the caller, if it does not apply or the
+ * key of the index entry cannot be built.
+ *
+ * The lock that makes the check safe has to be on the unique index entry and
+ * not on the referenced table row: an update of the referenced column deletes
+ * the index entry, but on the table row it only takes intents that do not
+ * conflict with a key share lock. So the query here does not lock the row.
+ * It only fetches the referenced key values, which give the ybctid of the
+ * index entry, and that entry is then read with a key share lock the same way
+ * the batched lookup does it.
+ */
+static bool
+YbFKeyCheckLockingUniqueIndexEntry(const RI_ConstraintInfo *riinfo,
+								   Relation fk_rel, Relation pk_rel,
+								   TupleTableSlot *newslot, EState *estate)
+{
+	RI_QueryKey plan_key;
+	RI_QueryKey qkey;
+	SPIPlanPtr	qplan;
+	Relation	pk_idx_rel;
+	bool		is_primary;
+	TupleTableSlot *pkslot;
+	TupleDesc	pkdesc = RelationGetDescr(pk_rel);
+	YbcPgYBTupleIdDescriptor *descr = NULL;
+	bool		found = false;
+	bool		whole_row;
+	int			ncols = 0;
+
+	if (!yb_fkey_check_lock_unique_index_entry || riinfo->hasperiod)
+		return false;
+
+	pk_idx_rel = RelationIdGetRelation(riinfo->conindid);
+	is_primary = (pk_idx_rel->rd_index == NULL ||
+				  pk_idx_rel->rd_index->indisprimary);
+	RelationClose(pk_idx_rel);
+	if (is_primary)
+		return false;
+
+	/*
+	 * Finding the leaf partition of a partitioned table that is itself a
+	 * partition checks the row against the table's own partition constraint,
+	 * which is on columns of its ancestors' partition keys. Those need not be
+	 * among the referenced columns, so the whole row is fetched.
+	 */
+	whole_row = (pk_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE &&
+				 pk_rel->rd_rel->relispartition);
+
+	SPI_connect();
+
+	ri_BuildQueryKey(&plan_key, riinfo,
+					 whole_row ? YB_RI_PLAN_CHECK_LOOKUPPK_NO_LOCK_WHOLE_ROW :
+					 YB_RI_PLAN_CHECK_LOOKUPPK_NO_LOCK);
+
+	if ((qplan = ri_FetchPreparedPlan(&plan_key)) == NULL)
+	{
+		StringInfoData querybuf;
+		char		pkrelname[MAX_QUOTED_REL_NAME_LEN];
+		char		attname[MAX_QUOTED_NAME_LEN];
+		char		paramname[16];
+		const char *querysep;
+		Oid			queryoids[RI_MAX_NUMKEYS];
+		const char *pk_only;
+
+		/* ----------
+		 * The query string built is
+		 *	SELECT x.pkatt1 [, ...] FROM [ONLY] <pktable> x
+		 *		   WHERE pkatt1 = $1 [AND ...]
+		 * with x.* as the select list if the whole row is needed.
+		 * The type id's for the $ parameters are those of the
+		 * corresponding FK attributes.
+		 * ----------
+		 */
+		initStringInfo(&querybuf);
+		pk_only = pk_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ?
+			"" : "ONLY ";
+		quoteRelationName(pkrelname, pk_rel);
+		querysep = "SELECT";
+		for (int i = 0; i < riinfo->nkeys && !whole_row; i++)
+		{
+			quoteOneName(attname,
+						 RIAttName(pk_rel, riinfo->pk_attnums[i]));
+			appendStringInfo(&querybuf, "%s x.%s", querysep, attname);
+			querysep = ",";
+		}
+		if (whole_row)
+			appendStringInfoString(&querybuf, "SELECT x.*");
+		appendStringInfo(&querybuf, " FROM %s%s x", pk_only, pkrelname);
+		querysep = "WHERE";
+		for (int i = 0; i < riinfo->nkeys; i++)
+		{
+			Oid			pk_type = RIAttType(pk_rel, riinfo->pk_attnums[i]);
+			Oid			fk_type = RIAttType(fk_rel, riinfo->fk_attnums[i]);
+
+			quoteOneName(attname,
+						 RIAttName(pk_rel, riinfo->pk_attnums[i]));
+			sprintf(paramname, "$%d", i + 1);
+			ri_GenerateQual(&querybuf, querysep,
+							attname, pk_type,
+							riinfo->pf_eq_oprs[i],
+							paramname, fk_type);
+			querysep = "AND";
+			queryoids[i] = fk_type;
+		}
+
+		qplan = ri_PlanCheck(querybuf.data, riinfo->nkeys, queryoids,
+							 &plan_key, fk_rel, pk_rel);
+	}
+
+	/*
+	 * Run it as the regular lookup, so that the parameters are taken from the
+	 * FK row and a missing PK row is reported as a violation.
+	 */
+	ri_BuildQueryKey(&qkey, riinfo, RI_PLAN_CHECK_LOOKUPPK);
+	ri_PerformCheck(riinfo, &qkey, qplan,
+					fk_rel, pk_rel,
+					NULL, newslot,
+					false,
+					pk_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE,
+					SPI_OK_SELECT);
+	Assert(SPI_processed == 1);
+
+	/* The query returns the key columns, or the columns not dropped. */
+	pkslot = MakeTupleTableSlot(pkdesc, &TTSOpsVirtual, 0);
+	memset(pkslot->tts_isnull, true, pkdesc->natts * sizeof(bool));
+	for (int i = 0; i < (whole_row ? pkdesc->natts : riinfo->nkeys); i++)
+	{
+		int			pk_attnum = whole_row ? i + 1 : riinfo->pk_attnums[i];
+
+		if (TupleDescAttr(pkdesc, pk_attnum - 1)->attisdropped)
+			continue;
+		if (++ncols > SPI_tuptable->tupdesc->natts)
+			break;
+		pkslot->tts_values[pk_attnum - 1] =
+			SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc,
+						  ncols, &pkslot->tts_isnull[pk_attnum - 1]);
+	}
+	ExecStoreVirtualTuple(pkslot);
+
+	if (ncols == SPI_tuptable->tupdesc->natts)
+		descr = YBCBuildYBTupleIdDescriptor(riinfo, NULL, estate, pkslot);
+
+	if (descr)
+	{
+		HandleYBStatus(YBCLockForeignKeyReference(descr,
+												  YbBuildTableLocalityInfo(fk_rel),
+												  &found));
+		if (!found)
+			ri_ReportViolation(riinfo, pk_rel, fk_rel, newslot, NULL,
+							   RI_PLAN_CHECK_LOOKUPPK,
+							   false /* is_restrict */ ,
+							   false /* partgone */ );
+		pfree(descr);
+	}
+
+	ExecDropSingleTupleTableSlot(pkslot);
+
+	if (SPI_finish() != SPI_OK_FINISH)
+		elog(ERROR, "SPI_finish failed");
+
+	/* Without the key, the caller's query checks and locks the PK row. */
+	return descr != NULL;
+}
+
 void
 YbAddTriggerFKReferenceIntent(Trigger *trigger, Relation fk_rel,
 							  TupleTableSlot *new_slot, EState *estate,
@@ -4922,7 +5119,7 @@ YbAddTriggerFKReferenceIntent(Trigger *trigger, Relation fk_rel,
 		YBCBuildYBTupleIdDescriptor(ri_FetchConstraintInfo(trigger,
 														   fk_rel,
 														   false /* rel_is_pk */ ),
-									new_slot, estate);
+									new_slot, estate, NULL);
 	/*
 	 * Check that ybctid for row in source table can be built from referenced
 	 * table tuple (i.e. the batched DocDB lookup can be used).

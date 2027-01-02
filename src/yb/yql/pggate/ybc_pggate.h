@@ -918,6 +918,13 @@ void YBCPgAddIntoForeignKeyReferenceCache(YbcPgOid table_relfilenode_oid, uint64
 YbcStatus YBCPgForeignKeyReferenceCacheDelete(const YbcPgYBTupleIdDescriptor* descr);
 YbcStatus YBCForeignKeyReferenceExists(
     const YbcPgYBTupleIdDescriptor* descr, YbcPgTableLocalityInfo locality_info, bool* res);
+// Reads the row with a key share lock unless the cache already knows it exists. Only for the
+// foreign key check in ri_triggers.c, which uses it to lock the entry of the referenced unique
+// index. No access method interface fits: tableam locks a table row by its tid, the index AM
+// cannot lock an index entry, and the read has to go through the transaction's reference cache
+// that YBCForeignKeyReferenceExists uses, so that a key already read is not read again.
+YbcStatus YBCLockForeignKeyReference(
+    const YbcPgYBTupleIdDescriptor* descr, YbcPgTableLocalityInfo locality_info, bool* res);
 YbcStatus YBCAddForeignKeyReferenceIntent(
     const YbcPgYBTupleIdDescriptor* descr, YbcPgTableLocalityInfo locality_info,
     bool is_deferred_trigger);

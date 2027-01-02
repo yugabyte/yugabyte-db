@@ -76,24 +76,28 @@ class PgFKReferenceCache::Impl {
 
   Result<bool> IsReferenceExists(
       PgOid database_id, const LightweightTableYbctid& key, YbcPgTableLocalityInfo locality_info) {
+    // In case of processing non deferred intents absence means the key was checked by previous
+    // batched request and was not found. We don't need to call the reader in this case.
+    // In case of processing deferred intents absence of intent could be caused by
+    // subtransaction rollback. In this case we have to make a read attempt.
+    if (!IsDeferredTriggersProcessingStarted() && !references_.contains(key) &&
+        !intents_->contains(key)) {
+      return false;
+    }
+    return LockReference(database_id, key, locality_info);
+  }
+
+  Result<bool> LockReference(
+      PgOid database_id, const LightweightTableYbctid& key, YbcPgTableLocalityInfo locality_info) {
     if (references_.contains(key)) {
       return true;
     }
-
-    // Check existence of required FK intent.
-    auto requested_key_intent_it = intents_->find(key);
-    if (requested_key_intent_it == intents_->end()) {
-      if (!IsDeferredTriggersProcessingStarted()) {
-        // In case of processing non deferred intents absence means the key was checked by previous
-        // batched request and was not found. We don't need to call the reader in this case.
-        return false;
-      }
-      // In case of processing deferred intents absence of intent could be caused by
-      // subtransaction rollback. In this case we have to make a read attempt.
-      requested_key_intent_it = intents_->emplace(key.table_id, key.ybctid).first;
+    auto intent_it = intents_->find(key);
+    if (intent_it == intents_->end()) {
+      intent_it = intents_->emplace(key.table_id, key.ybctid).first;
       table_locality_map_.Add(key.table_id, locality_info);
     }
-    RETURN_NOT_OK(ReadBatch(database_id, requested_key_intent_it));
+    RETURN_NOT_OK(ReadBatch(database_id, intent_it));
     return references_.contains(key);
   }
 
@@ -213,6 +217,11 @@ void PgFKReferenceCache::AddReference(const LightweightTableYbctid& key) {
 Result<bool> PgFKReferenceCache::IsReferenceExists(
     PgOid database_id, const LightweightTableYbctid& key, YbcPgTableLocalityInfo locality_info) {
   return impl_->IsReferenceExists(database_id, key, locality_info);
+}
+
+Result<bool> PgFKReferenceCache::LockReference(
+    PgOid database_id, const LightweightTableYbctid& key, YbcPgTableLocalityInfo locality_info) {
+  return impl_->LockReference(database_id, key, locality_info);
 }
 
 Status PgFKReferenceCache::AddIntent(

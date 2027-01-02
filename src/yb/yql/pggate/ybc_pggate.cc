@@ -2253,6 +2253,17 @@ YbcStatus YBCForeignKeyReferenceExists(
   });
 }
 
+YbcStatus YBCLockForeignKeyReference(
+    const YbcPgYBTupleIdDescriptor* source, YbcPgTableLocalityInfo locality_info, bool* res) {
+  return ProcessYbctid(
+      *source,
+      [res, source, &locality_info](auto table_id, const auto& ybctid) -> Status {
+        *res = VERIFY_RESULT(pgapi->LockForeignKeyReference(
+            PgObjectId{source->database_oid, table_id}, ybctid, locality_info));
+        return Status::OK();
+      });
+}
+
 YbcStatus YBCAddForeignKeyReferenceIntent(
     const YbcPgYBTupleIdDescriptor* source, YbcPgTableLocalityInfo locality_info,
     bool is_deferred_trigger) {

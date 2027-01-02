@@ -781,6 +781,8 @@ class PgApiImpl {
   void AddForeignKeyReference(PgOid table_id, const Slice& ybctid);
   Result<bool> ForeignKeyReferenceExists(
       const PgObjectId& table_id, const Slice& ybctid, YbcPgTableLocalityInfo locality_info);
+  Result<bool> LockForeignKeyReference(
+      const PgObjectId& table_id, const Slice& ybctid, YbcPgTableLocalityInfo locality_info);
   Status AddForeignKeyReferenceIntent(
     const PgObjectId& table_id, const Slice& ybctid,
     const PgFKReferenceCache::IntentOptions& options);

@@ -2455,6 +2455,12 @@ Result<bool> PgApiImpl::ForeignKeyReferenceExists(
       table_id.database_oid, LightweightTableYbctid{table_id.object_oid, ybctid}, locality_info);
 }
 
+Result<bool> PgApiImpl::LockForeignKeyReference(
+    const PgObjectId& table_id, const Slice& ybctid, YbcPgTableLocalityInfo locality_info) {
+  return fk_reference_cache_.LockReference(
+      table_id.database_oid, LightweightTableYbctid{table_id.object_oid, ybctid}, locality_info);
+}
+
 Status PgApiImpl::AddForeignKeyReferenceIntent(
     const PgObjectId& table_id, const Slice& ybctid,
     const PgFKReferenceCache::IntentOptions& options) {
