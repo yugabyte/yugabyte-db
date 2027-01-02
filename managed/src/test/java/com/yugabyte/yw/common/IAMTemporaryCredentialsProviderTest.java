@@ -75,8 +75,9 @@ public class IAMTemporaryCredentialsProviderTest {
   public void testResultWithinGivesUpOnWorkThatTakesTooLongOrHasNoRoom() throws Exception {
     ThreadPoolExecutor executor =
         new ThreadPoolExecutor(0, 1, 1, TimeUnit.MINUTES, new SynchronousQueue<>());
+    TimedCallRunner runner = new TimedCallRunner(executor, 0 /* maxAbandonedCallsPerKey */);
     try {
-      assertEquals(Optional.of(true), resultWithin(() -> true, Duration.ofSeconds(5), executor));
+      assertEquals(Optional.of(true), resultWithin(() -> true, Duration.ofSeconds(5), runner));
       assertThrows(
           IllegalStateException.class,
           () ->
@@ -85,7 +86,7 @@ public class IAMTemporaryCredentialsProviderTest {
                     throw new IllegalStateException("failed");
                   },
                   Duration.ofSeconds(5),
-                  executor));
+                  runner));
 
       CountDownLatch release = new CountDownLatch(1);
       Callable<Boolean> hangs =
@@ -94,7 +95,7 @@ public class IAMTemporaryCredentialsProviderTest {
             return true;
           };
       long start = System.nanoTime();
-      assertEquals(Optional.empty(), resultWithin(hangs, Duration.ofMillis(100), executor));
+      assertEquals(Optional.empty(), resultWithin(hangs, Duration.ofMillis(100), runner));
       assertTrue(Duration.ofNanos(System.nanoTime() - start).compareTo(Duration.ofSeconds(5)) < 0);
 
       // Once the timed-out work has seen its interrupt and freed the pool's one thread, hold that
@@ -112,7 +113,7 @@ public class IAMTemporaryCredentialsProviderTest {
       busy.await();
       assertThrows(
           RejectedExecutionException.class,
-          () -> resultWithin(() -> true, Duration.ofSeconds(5), executor));
+          () -> resultWithin(() -> true, Duration.ofSeconds(5), runner));
       release.countDown();
     } finally {
       executor.shutdownNow();

@@ -14,11 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.io.FileUtils;
@@ -159,16 +155,15 @@ public class IAMTemporaryCredentialsProvider {
    * identity token file, no credentials in the profile, no container credentials endpoint), or AWS
    * rejects what it has, as for a role that does not trust the host's token or a token that has
    * expired. Neither does AWS instance metadata, which only AWS serves. As this runs on request
-   * threads, it runs on {@code executor}, a bounded shared pool, and gives up after {@link
+   * threads, it runs on {@code runner}, whose pool is bounded and shared, and gives up after {@link
    * #OFF_AWS_CHECK_TIMEOUT}, so a source still waiting on AWS counts, as for a timeout. When the
    * pool rejects the check for want of room, the check is not run and the config counts as having
    * credentials, whatever its sources.
    */
-  public boolean hasCredentialsOffAws(
-      CustomerConfigStorageS3Data s3Data, ExecutorService executor) {
+  public boolean hasCredentialsOffAws(CustomerConfigStorageS3Data s3Data, TimedCallRunner runner) {
     Optional<Boolean> found;
     try {
-      found = resultWithin(() -> resolveOffAws(s3Data), OFF_AWS_CHECK_TIMEOUT, executor);
+      found = resultWithin(() -> resolveOffAws(s3Data), OFF_AWS_CHECK_TIMEOUT, runner);
     } catch (RejectedExecutionException e) {
       log.warn(
           "No thread was free to resolve the IAM credential sources, leaving them to the client's"
@@ -227,25 +222,18 @@ public class IAMTemporaryCredentialsProvider {
   }
 
   /**
-   * The result of {@code work} run on {@code executor}, or empty if it takes longer than {@code
+   * The result of {@code work} run on {@code runner}, or empty if it takes longer than {@code
    * timeout}, in which case it is interrupted. What {@code work} throws is thrown here, and so is
-   * the {@link RejectedExecutionException} of an {@code executor} with no room for it.
+   * the {@link RejectedExecutionException} of a {@code runner} with no room for it.
    */
-  static <T> Optional<T> resultWithin(
-      Callable<T> work, Duration timeout, ExecutorService executor) {
-    Future<T> result = executor.submit(work);
+  static <T> Optional<T> resultWithin(Callable<T> work, Duration timeout, TimedCallRunner runner) {
     try {
-      return Optional.of(result.get(timeout.toMillis(), TimeUnit.MILLISECONDS));
+      return Optional.of(runner.callUnchecked(work, timeout));
     } catch (TimeoutException e) {
-      result.cancel(true /* mayInterruptIfRunning */);
       return Optional.empty();
     } catch (InterruptedException e) {
-      result.cancel(true /* mayInterruptIfRunning */);
       Thread.currentThread().interrupt();
       throw new RuntimeException("Interrupted while resolving the IAM credential sources", e);
-    } catch (ExecutionException e) {
-      Throwables.throwIfUnchecked(e.getCause());
-      throw new RuntimeException(e.getCause());
     }
   }
 
