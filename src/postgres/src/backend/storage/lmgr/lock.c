@@ -54,6 +54,7 @@
 /* YB includes */
 #include "catalog/catalog.h"
 #include "pg_yb_utils.h"
+#include "storage/ipc.h"
 #include "utils/timeout.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
@@ -2797,7 +2798,6 @@ LockReleaseAll(LOCKMETHODID lockmethodid, bool allLocks)
 	 */
 	hash_seq_init(&status, LockMethodLocalHash);
 
-	bool yb_has_active_session_locks = false;
 	while ((locallock = (LOCALLOCK *) hash_seq_search(&status)) != NULL)
 	{
 		/*
@@ -2818,8 +2818,6 @@ LockReleaseAll(LOCKMETHODID lockmethodid, bool allLocks)
 		 * If we are asked to release all locks, we can just zap the entry.
 		 * Otherwise, must scan to see if there are session locks. We assume
 		 * there is at most one lockOwners entry for session locks.
-		 *
-		 * YB Note: Explicitly release session locks for allLocks == true.
 		 */
 		if (!allLocks)
 		{
@@ -2846,15 +2844,6 @@ LockReleaseAll(LOCKMETHODID lockmethodid, bool allLocks)
 			}
 			else
 				locallock->numLockOwners = 0;
-		}
-		else if (lockmethodid == DEFAULT_LOCKMETHOD && !yb_has_active_session_locks)
-		{
-			LOCALLOCKOWNER *lockOwners = locallock->lockOwners;
-			for (i = 0; i < locallock->numLockOwners; i++)
-			{
-				if (lockOwners[i].owner == NULL)
-					yb_has_active_session_locks = true;
-			}
 		}
 
 #ifdef USE_ASSERT_CHECKING
@@ -2941,14 +2930,21 @@ LockReleaseAll(LOCKMETHODID lockmethodid, bool allLocks)
 
 	if (yb_object_lock_mode == YB_OBJECT_LOCK_ENABLED)
 	{
-		if (yb_has_active_session_locks)
+		if (allLocks && lockmethodid == DEFAULT_LOCKMETHOD)
 		{
 			/*
-			 * YB Note: Any failure on tserver side would lead to FATAL of
-			 * the backend, forcing tserver to release locks of the session.
+			 * The local lock table does not show every session lock that the
+			 * tserver may hold: a cancel, or a failed request, can keep a
+			 * granted lock out of it.  So always call pggate, which sends the
+			 * release only if this backend requested a session lock.
+			 *
+			 * If the release fails, close the connection, which makes the
+			 * tserver free the locks.  When the backend is already exiting,
+			 * only log, for the reasons given in YBCAbortTransaction.
 			 */
-			HandleYBStatus(YBCReleaseSessionObjectLock((YbcObjectLockId){},
-													   true));
+			HandleYBStatusAtErrorLevel(YBCReleaseSessionObjectLock((YbcObjectLockId) {},
+																   true),
+									   proc_exit_inprogress ? LOG : FATAL);
 		}
 		return;
 	}
