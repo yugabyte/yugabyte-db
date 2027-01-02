@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -514,6 +515,35 @@ bool WaitForCDCCommit(int64_t committed_index, int64_t target_index) {
   }
   SleepFor(FLAGS_cdcsdk_commit_index_poll_interval_ms * 1ms);
   return true;
+}
+
+// The footer fields of a closed WAL segment that ReadReplicatedMessagesInSegmentForCDC uses.
+struct CDCSegmentFooter {
+  int64_t max_replicate_index;
+  HybridTime min_start_time_running_txns;
+};
+
+// Returns nullopt if the segment has been GCed. Any other failure to read the footer is returned
+// as is, including the NotFound for a segment that was just rolled over and whose footer the log
+// reader doesn't have yet, which CDC consumers retry.
+Result<std::optional<CDCSegmentFooter>> ReadSegmentFooterForCDC(
+    const LogCache& log_cache, int64_t segment_number) {
+  auto max_replicate_index = log_cache.GetMaxReplicateIndexFromSegmentFooter(segment_number);
+  auto min_start_time_running_txns =
+      log_cache.GetMinStartTimeRunningTxnsFromSegmentFooter(segment_number);
+  if (max_replicate_index.ok() && min_start_time_running_txns.ok()) {
+    return CDCSegmentFooter{
+        .max_replicate_index = *max_replicate_index,
+        .min_start_time_running_txns = *min_start_time_running_txns};
+  }
+  const auto& status = max_replicate_index.ok() ? min_start_time_running_txns.status()
+                                                : max_replicate_index.status();
+  // The footer reads return NotFound both for a GCed segment and for a segment that is still in
+  // the log reader without its footer.
+  if (status.IsNotFound() && VERIFY_RESULT(log_cache.IsSegmentGCed(segment_number))) {
+    return std::nullopt;
+  }
+  return status;
 }
 
 } // namespace
@@ -1079,6 +1109,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesInSegmentForCDC(
   int64_t committed_op_id_index = -1;
   int64_t last_replicated_op_id_index = -1;
   bool pending_messages;
+  std::optional<CDCSegmentFooter> footer;
 
   do {
     // We wait till committed_op_id_index becomes >= last index of the segment that contains the
@@ -1130,26 +1161,33 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesInSegmentForCDC(
     }
 
     current_segment_num = *current_segment_num_result;
-    segment_last_index =
-        VERIFY_RESULT(log_cache_.GetMaxReplicateIndexFromSegmentFooter(current_segment_num));
+    footer = VERIFY_RESULT(ReadSegmentFooterForCDC(log_cache_, current_segment_num));
 
-    // Nothing to read in this segment, read the next segment.
-    if (start_op_id_index == segment_last_index) {
-      current_segment_num =
-          VERIFY_RESULT(log_cache_.LookupOpWalSegmentNumber(start_op_id_index + 1));
-      if (current_segment_num == log_cache_.GetActiveSegmentNumber()) {
-        // Read entire WAL.
+    // Nothing to read in this segment, read the next segment. A GCed segment counts too: the log
+    // index can still map from_op_id to it, and if from_op_id was its last op, the next segment
+    // has every op CDC needs.
+    if (!footer || start_op_id_index == footer->max_replicate_index) {
+      footer.reset();
+      auto next_segment_num_result = log_cache_.LookupOpWalSegmentNumber(start_op_id_index + 1);
+      if (next_segment_num_result.ok() &&
+          *next_segment_num_result != log_cache_.GetActiveSegmentNumber()) {
+        current_segment_num = *next_segment_num_result;
+        footer = VERIFY_RESULT(ReadSegmentFooterForCDC(log_cache_, current_segment_num));
+      }
+      if (!footer) {
+        // Read entire WAL. The next op is in the active segment, or the WAL can't serve it: its
+        // index entry or its segment is gone. In that case the read doesn't go through a backlog
+        // of segments: it stops at that op with CHECKPOINT_TOO_OLD, unless the log cache still
+        // holds the op. Only a from_op_id of index 0 restarts from the earliest op instead.
         *read_entire_wal = true;
         return ReadReplicatedMessagesForConsistentCDC(
             from_op_id, HybridTime::kInvalid.ToUint64(), deadline, fetch_single_entry);
       }
-      segment_last_index =
-          VERIFY_RESULT(log_cache_.GetMaxReplicateIndexFromSegmentFooter(current_segment_num));
     }
+    segment_last_index = footer->max_replicate_index;
   } while (WaitForCDCCommit(committed_op_id_index, segment_last_index));
 
-  auto consistent_stream_safe_time =
-      VERIFY_RESULT(log_cache_.GetMinStartTimeRunningTxnsFromSegmentFooter(current_segment_num));
+  const auto consistent_stream_safe_time = footer->min_start_time_running_txns;
 
   if (consistent_stream_safe_time_footer) {
     *consistent_stream_safe_time_footer = consistent_stream_safe_time;

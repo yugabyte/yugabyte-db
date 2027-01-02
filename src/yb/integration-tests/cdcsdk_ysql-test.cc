@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include "yb/cdc/cdc_error.h"
 #include "yb/cdc/cdc_service.pb.h"
 #include "yb/cdc/cdc_types.h"
 #include "yb/cdc/cdc_state_table.h"
@@ -69,6 +70,8 @@ DECLARE_bool(enable_cdc_state_table_caching);
 DECLARE_bool(ysql_yb_enable_listen_notify);
 DECLARE_bool(enable_collect_cdc_metrics);
 DECLARE_int32(TEST_slowdown_alter_table_rpcs_ms);
+DECLARE_bool(TEST_disable_wal_retention_time);
+DECLARE_int32(log_min_segments_to_retain);
 
 namespace yb {
 
@@ -14241,6 +14244,164 @@ TEST_F(CDCSDKYsqlTest, TestGetChangesHandlesLogCloseDuringRead) {
   SyncPoint::GetInstance()->DisableProcessing();
 
   ASSERT_TRUE(cdc_error_received);
+}
+
+namespace {
+
+// Rolls the active WAL segment over and returns the last op of the newest closed segment.
+Result<OpId> RollOverAndGetLastClosedOpId(log::Log* log) {
+  RETURN_NOT_OK(log->AllocateSegmentAndRollOver());
+  log::SegmentSequence segments;
+  RETURN_NOT_OK(log->GetSegmentsSnapshot(&segments));
+  int64_t last_closed_op_index = -1;
+  for (const auto& segment : segments) {
+    if (segment->HasFooter()) {
+      last_closed_op_index = segment->footer().max_replicate_index();
+    }
+  }
+  return log->LookupOpId(last_closed_op_index);
+}
+
+void AssertCheckpointTooOld(const Result<GetChangesResponsePB>& result) {
+  ASSERT_NOK(result);
+  ASSERT_EQ(
+      cdc::CDCError::ValueFromStatus(result.status()).value_or(CDCErrorPB::UNKNOWN_ERROR),
+      CDCErrorPB::CHECKPOINT_TOO_OLD) << result.status();
+}
+
+// Runs get_changes on another thread and GCs the oldest closed WAL segment after GetChanges has
+// looked up the checkpoint's segment, before it reads that segment's footer.
+void GCSegmentBeforeFooterRead(log::Log* log, const std::function<void()>& get_changes) {
+  // The scope is declared last: if a check below fails, it releases the parked GetChanges before
+  // the thread is joined.
+  TestThreadHolder thread_holder;
+  SyncPointScope sync_point;
+  sync_point->LoadDependency(
+      {{"LogCache::GetMaxReplicateIndexFromSegmentFooter::Entered",
+        "GCSegmentBeforeFooterRead::GC"},
+       {"GCSegmentBeforeFooterRead::GCDone",
+        "LogCache::GetMaxReplicateIndexFromSegmentFooter::BeforeRead"}});
+  sync_point->EnableProcessing();
+  thread_holder.AddThreadFunctor(get_changes);
+
+  TEST_SYNC_POINT("GCSegmentBeforeFooterRead::GC");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_log_retention_by_op_idx) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_wal_retention_time) = true;
+  int num_gced = 0;
+  ASSERT_OK(log->TEST_GC(std::numeric_limits<int64_t>::max(), &num_gced));
+  ASSERT_EQ(num_gced, 1);
+  TEST_SYNC_POINT("GCSegmentBeforeFooterRead::GCDone");
+  thread_holder.JoinAll();
+}
+
+}  // namespace
+
+// With log_min_segments_to_retain=1, GC can delete every closed WAL segment, and the log index
+// then keeps mapping their ops to them. GetChanges from a checkpoint in a deleted segment must
+// return CHECKPOINT_TOO_OLD when the ops after it are gone, and those ops when they are still in
+// the WAL, never UNKNOWN_ERROR.
+TEST_F(CDCSDKYsqlTest, TestGetChangesAfterGCOfAllClosedWalSegments) {
+  auto tablets = ASSERT_RESULT(SetUpWithOneTablet(1 /* replication_factor */));
+  auto stream_id = ASSERT_RESULT(CreateDBStream(CDCCheckpointType::IMPLICIT));
+  ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
+
+  auto tablet_peer = ASSERT_RESULT(
+      test_cluster()->GetTabletManager(0)->GetServingTablet(tablets[0].tablet_id()));
+  auto* log = tablet_peer->log();
+
+  // Rows 0-9 go to a segment that is then closed, rows 10-19 to the active segment.
+  ASSERT_OK(WriteRows(0 /* start */, 1 /* end */, &test_cluster_));
+  const auto early_op_id = log->GetLatestEntryOpId();
+  ASSERT_OK(WriteRows(1 /* start */, 10 /* end */, &test_cluster_));
+  const auto last_closed_op_id = ASSERT_RESULT(RollOverAndGetLastClosedOpId(log));
+  ASSERT_OK(WriteRows(10 /* start */, 20 /* end */, &test_cluster_));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_log_retention_by_op_idx) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_wal_retention_time) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 1;
+  int num_gced = 0;
+  ASSERT_OK(log->TEST_GC(std::numeric_limits<int64_t>::max(), &num_gced));
+  log::SegmentSequence segments;
+  ASSERT_OK(log->GetSegmentsSnapshot(&segments));
+  ASSERT_EQ(segments.size(), 1);
+  // Make the reads below go to the WAL files rather than the log cache.
+  ASSERT_RESULT(tablet_peer->GetRaftConsensus())->EvictLogCache(
+      std::numeric_limits<int64_t>::max());
+
+  // The ops after early_op_id were in the deleted segment.
+  const auto early_checkpoint = early_op_id.ToPB<CDCSDKCheckpointPB>();
+  ASSERT_NO_FATALS(AssertCheckpointTooOld(
+      GetChangesFromCDCWithoutRetry(stream_id, tablets, &early_checkpoint)));
+
+  // The ops after last_closed_op_id are all in the active segment.
+  const auto checkpoint = last_closed_op_id.ToPB<CDCSDKCheckpointPB>();
+  auto change_resp = ASSERT_RESULT(GetChangesFromCDCWithoutRetry(stream_id, tablets, &checkpoint));
+  ValidateInsertCounts(change_resp, 10);
+
+  // Once that segment is closed, GetChanges must read just that segment. Reading the entire WAL
+  // returns no records with this flag set.
+  ASSERT_OK(log->AllocateSegmentAndRollOver());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdc_hit_deadline_on_wal_read) = true;
+  change_resp = ASSERT_RESULT(GetChangesFromCDCWithoutRetry(stream_id, tablets, &checkpoint));
+  ValidateInsertCounts(change_resp, 10);
+}
+
+// A segment can be GCed between the lookup of the checkpoint's segment and the read of its footer.
+// When the checkpoint was the last op of that segment, GetChanges must read the next segment.
+TEST_F(CDCSDKYsqlTest, TestGetChangesWhenSegmentGCedBeforeFooterRead) {
+  auto tablets = ASSERT_RESULT(SetUpWithOneTablet(1 /* replication_factor */));
+  auto stream_id = ASSERT_RESULT(CreateDBStream(CDCCheckpointType::IMPLICIT));
+  ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
+
+  auto tablet_peer = ASSERT_RESULT(
+      test_cluster()->GetTabletManager(0)->GetServingTablet(tablets[0].tablet_id()));
+  auto* log = tablet_peer->log();
+
+  // Rows 0-9 and 10-19 go to two closed segments, followed by an empty active segment, so GC with
+  // the default log_min_segments_to_retain=2 deletes only the first one.
+  ASSERT_OK(WriteRows(0 /* start */, 10 /* end */, &test_cluster_));
+  const auto checkpoint =
+      ASSERT_RESULT(RollOverAndGetLastClosedOpId(log)).ToPB<CDCSDKCheckpointPB>();
+  ASSERT_OK(WriteRows(10 /* start */, 20 /* end */, &test_cluster_));
+  ASSERT_OK(log->AllocateSegmentAndRollOver());
+
+  // Reading the entire WAL returns no records with this flag set, so the records checked below
+  // can only come from reading the next segment.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdc_hit_deadline_on_wal_read) = true;
+  GetChangesResponsePB change_resp;
+  ASSERT_NO_FATALS(GCSegmentBeforeFooterRead(log, [&] {
+    change_resp = ASSERT_RESULT(GetChangesFromCDCWithoutRetry(stream_id, tablets, &checkpoint));
+  }));
+  ValidateInsertCounts(change_resp, 10);
+}
+
+// When the op after the checkpoint was in that GCed segment too, GetChanges must return
+// CHECKPOINT_TOO_OLD.
+TEST_F(CDCSDKYsqlTest, TestGetChangesWhenNextOpGCedBeforeFooterRead) {
+  auto tablets = ASSERT_RESULT(SetUpWithOneTablet(1 /* replication_factor */));
+  auto stream_id = ASSERT_RESULT(CreateDBStream(CDCCheckpointType::IMPLICIT));
+  ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
+
+  auto tablet_peer = ASSERT_RESULT(
+      test_cluster()->GetTabletManager(0)->GetServingTablet(tablets[0].tablet_id()));
+  auto* log = tablet_peer->log();
+
+  // Rows 0-9 and 10-19 go to two closed segments. The checkpoint is the first of those ops.
+  ASSERT_OK(WriteRows(0 /* start */, 1 /* end */, &test_cluster_));
+  const auto checkpoint = log->GetLatestEntryOpId().ToPB<CDCSDKCheckpointPB>();
+  ASSERT_OK(WriteRows(1 /* start */, 10 /* end */, &test_cluster_));
+  ASSERT_OK(log->AllocateSegmentAndRollOver());
+  ASSERT_OK(WriteRows(10 /* start */, 20 /* end */, &test_cluster_));
+  ASSERT_OK(log->AllocateSegmentAndRollOver());
+  // Make the read below go to the WAL files rather than the log cache.
+  ASSERT_RESULT(tablet_peer->GetRaftConsensus())->EvictLogCache(
+      std::numeric_limits<int64_t>::max());
+
+  Result<GetChangesResponsePB> result = STATUS(IllegalState, "GetChanges didn't run");
+  ASSERT_NO_FATALS(GCSegmentBeforeFooterRead(log, [&] {
+    result = GetChangesFromCDCWithoutRetry(stream_id, tablets, &checkpoint);
+  }));
+  ASSERT_NO_FATALS(AssertCheckpointTooOld(result));
 }
 
 TEST_F(CDCSDKYsqlTest, TestPopulationOfDroppedTableListInStreamMetadata) {
