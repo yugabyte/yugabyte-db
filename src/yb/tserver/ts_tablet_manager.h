@@ -83,6 +83,7 @@
 #include "yb/util/locks.h"
 #include "yb/util/lru_cache.h"
 #include "yb/util/rw_mutex.h"
+#include "yb/util/semaphore.h"
 #include "yb/util/shared_lock.h"
 #include "yb/util/threadpool.h"
 
@@ -539,6 +540,8 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   client::YBMetaDataCache* YBMetaDataCache() const;
 
   MetricRegistry* TEST_metric_registry() const { return metric_registry_; }
+
+  Semaphore& TEST_vector_index_backfill_semaphore() { return vector_index_backfill_semaphore_; }
 
   uint64_t TEST_BootstrapWallClockTimeUs() const {
     return ts_bootstrap_wall_clock_time_us_->value();
@@ -1113,6 +1116,7 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   std::mutex vector_index_thread_pool_mutex_;
   std::array<AtomicUniquePtr<rpc::ThreadPool>, tablet::kVectorIndexThreadPoolTypeMapSize>
       vector_index_thread_pools_;
+  Semaphore vector_index_backfill_semaphore_;
   hnsw::BlockCachePtr vector_index_block_cache_;
   PriorityThreadPoolTokenPtr vector_index_compaction_token_
       GUARDED_BY(vector_index_thread_pool_mutex_);

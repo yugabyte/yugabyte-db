@@ -360,7 +360,8 @@ Status GetChangesForXCluster(const XClusterGetChangesContext& context) {
       // Resolve intents, so the APPLY records of transactions committed at or before
       // leader_safe_time are in the WAL, making it a valid apply_safe_time candidate.
       RETURN_NOT_OK(txn_participant->ResolveIntents(
-          leader_safe_time, context.deadline, tablet::WaitForApply::kFalse));
+          leader_safe_time, context.deadline, tablet::WaitForApply::kFalse,
+          /* check_stop= */ nullptr));
     }
   }
 

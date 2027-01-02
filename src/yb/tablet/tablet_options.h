@@ -53,6 +53,7 @@ class Cgroup;
 class Env;
 class MemTracker;
 class MetricRegistry;
+class Semaphore;
 
 namespace tablet {
 
@@ -124,6 +125,9 @@ struct TabletInitData {
       get_min_xcluster_schema_version = nullptr;
   rpc::Messenger* messenger = nullptr;
   VectorIndexThreadPoolProvider vector_index_thread_pool_provider = {};
+  // Limits the vector index backfills and reverse mapping repairs that run at the same time. Set
+  // whenever vector_index_thread_pool_provider is.
+  Semaphore* vector_index_backfill_semaphore = nullptr;
   VectorIndexCompactionTokenProvider vector_index_compaction_token_provider = {};
   hnsw::BlockCachePtr vector_index_block_cache = {};
   std::function<void(const RaftGroupMetadata&)> schedule_tablet_metadata_validation = nullptr;

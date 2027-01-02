@@ -119,7 +119,8 @@ void TabletServiceBackupImpl::TabletSnapshotOp(const TabletSnapshotOpRequestPB* 
         TEST_SYNC_POINT("TabletServiceBackupImpl::TabletSnapshotOp:ResolveIntents");
         // Restore drops intents, so committed intents must be written to regular DB.
         status = tablet.tablet->transaction_participant()->ResolveIntents(
-            snapshot_hybrid_time, context.GetClientDeadline(), tablet::WaitForApply::kTrue);
+            snapshot_hybrid_time, context.GetClientDeadline(), tablet::WaitForApply::kTrue,
+            /* check_stop= */ nullptr);
       }
     } else {
       status = temp_read_operation_result.status();

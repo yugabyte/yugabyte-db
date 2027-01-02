@@ -2678,7 +2678,7 @@ Result<HybridTime> GetConsistentStreamSafeTime(
 
     RETURN_NOT_OK(
         tablet_ptr->transaction_participant()->ResolveIntents(
-            leader_safe_time, deadline, tablet::WaitForApply::kFalse));
+            leader_safe_time, deadline, tablet::WaitForApply::kFalse, /* check_stop= */ nullptr));
 
     return leader_safe_time;
   }

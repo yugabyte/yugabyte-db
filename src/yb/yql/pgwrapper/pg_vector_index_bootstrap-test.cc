@@ -13,6 +13,10 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
+#include <functional>
+#include <memory>
+
 #include "yb/consensus/consensus.h"
 #include "yb/consensus/consensus.messages.h"
 #include "yb/consensus/consensus_round.h"
@@ -33,14 +37,17 @@
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/tablet_vector_indexes.h"
+#include "yb/tablet/transaction_coordinator.h"
 #include "yb/tablet/transaction_participant.h"
 
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/ts_tablet_manager.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/env.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/path_util.h"
 #include "yb/util/pb_util.h"
 #include "yb/util/status_log.h"
@@ -65,8 +72,10 @@ DECLARE_int32(retryable_request_timeout_secs);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(txn_max_apply_batch_records);
 DECLARE_int32(TEST_delay_init_tablet_peer_ms);
+DECLARE_int32(max_transactions_in_status_request);
 DECLARE_int32(TEST_pause_and_skip_apply_intents_task_loop_ms);
 DECLARE_uint32(vector_index_backfill_retry_delay_ms);
+DECLARE_uint64(TEST_inject_sleep_before_applying_intents_ms);
 DECLARE_uint64(vector_index_initial_chunk_size);
 
 namespace yb::tablet {
@@ -78,6 +87,7 @@ extern bool TEST_block_after_backfilling_first_vector_index_batch;
 namespace yb::pgwrapper {
 
 YB_STRONGLY_TYPED_BOOL(NullVectorBeforeSchemaChange);
+YB_STRONGLY_TYPED_BOOL(PartiallyApplied);
 YB_STRONGLY_TYPED_BOOL(RestartBeforeBackfill);
 YB_STRONGLY_TYPED_BOOL(SafeTimeBeforeIndex);
 
@@ -88,8 +98,17 @@ class PgVectorIndexBootstrapTest : public PgVectorIndexTestParamsDecorator<PgVec
       NonTransactionalWrites non_transactional_writes = NonTransactionalWrites::kFalse);
   void TestBootstrapAfterSchemaChange(
       NullVectorBeforeSchemaChange null_vector, NonTransactionalWrites non_transactional_writes);
+  void TestBackfillWithRunningTransaction();
+  // Sets the callback of sync_point_name to inject_failure until every backfill is started again.
+  void TestBackfillWithFailedStatusRequests(
+      const std::string& sync_point_name, const std::function<void(void*)>& inject_failure);
   void TestLaggingReplicaBackfill(
       RestartBeforeBackfill restart, SafeTimeBeforeIndex safe_time_before_index);
+  void TestCompactionBeforeApplyOfBackfilledTransaction(PartiallyApplied partially_applied);
+
+  // Lets only num_turns backfills run at the same time on each tserver. Call it before the first
+  // backfill.
+  void LimitBackfillTurns(int num_turns);
 };
 
 MAKE_VECTOR_INDEX_PARAM_TEST_SUITE(PgVectorIndexBootstrapTest);
@@ -336,121 +355,294 @@ TEST_P(PgVectorIndexBootstrapTest, BootstrapTransactionCommittedAfterIndexCreati
   ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
 }
 
-// A large transaction committed before CREATE INDEX is applied in chunks after the commit.
-// The apply finishing while the backfill is reading must not leave its rows out of the index.
-// See #36909.
-TEST_P(PgVectorIndexBootstrapTest, BackfillLargeTransactionAppliedAfterCommit) {
+// A transaction committed before CREATE INDEX could be applied later. Its reverse mappings appear
+// only then, and a compaction drops the vectors without them, so the backfill waits for the apply.
+// Its rows must not be left out of the index. See #36909 and #41863.
+void PgVectorIndexBootstrapTest::TestCompactionBeforeApplyOfBackfilledTransaction(
+    PartiallyApplied partially_applied) {
   constexpr int64_t kNumRows = 100;
   constexpr int kApplyBatchRecords = 10;
+  // More than the rows of the first apply batch.
+  constexpr size_t kQueryLimit = 20;
 
   num_pre_split_tablets_ = 1;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = kApplyBatchRecords;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_initial_chunk_size) = kApplyBatchRecords;
 
   auto conn = ASSERT_RESULT(MakeTable());
 
-  // Let the APPLY op write the first chunk only, and hold the rest in the apply intents task.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_and_skip_apply_intents_task_loop_ms) = 10;
+  if (partially_applied) {
+    // Let the APPLY op write the first batch only, and hold the rest in the apply intents task.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = kApplyBatchRecords;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_and_skip_apply_intents_task_loop_ms) = 10;
+  } else {
+    // The coordinator sends APPLY again after transaction_resend_applying_interval_usec.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
+  }
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   ASSERT_OK(InsertBatch(conn, 1, kNumRows));
   ASSERT_OK(conn.CommitTransaction());
 
   auto peers = ASSERT_RESULT(WaitForTableNumPeers(
       cluster_.get(), "test", cluster_->num_tablet_servers(), 30s * kTimeMultiplier));
-  for (const auto& peer : peers) {
-    auto tablet = ASSERT_RESULT(peer->shared_tablet());
-    ASSERT_OK(WaitFor([&tablet]() -> Result<bool> {
-      return VERIFY_RESULT(tablet->TEST_CountDBRecords(docdb::StorageDbType::kRegular)) > 0;
-    }, 30s * kTimeMultiplier, "First chunk applied"));
+  if (partially_applied) {
+    for (const auto& peer : peers) {
+      auto tablet = ASSERT_RESULT(peer->shared_tablet());
+      ASSERT_OK(WaitFor([&tablet]() -> Result<bool> {
+        return VERIFY_RESULT(tablet->TEST_CountDBRecords(docdb::StorageDbType::kRegular)) > 0;
+      }, 30s * kTimeMultiplier, "First batch applied"));
+    }
   }
 
-  // Park every backfill between its first and second batch.
-  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_block_after_backfilling_first_vector_index_batch) = true;
+  VectorIndexBackfillStartWaiter backfill_start_waiter;
   TestThreadHolder threads;
-  // Declared after threads, so a failed assertion releases the backfills before joining them.
-  auto unblock_backfills = ScopeExit([] {
-    ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_block_after_backfilling_first_vector_index_batch) =
-        false;
+  // Declared after threads, so a failed assertion releases the apply before joining them.
+  auto resume_apply = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_and_skip_apply_intents_task_loop_ms) = 0;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
   });
   threads.AddThreadFunctor([this] {
     auto index_conn = ASSERT_RESULT(Connect());
     ASSERT_OK(CreateIndex(index_conn));
   });
-  ASSERT_OK(WaitForVectorIndexBackfillsStarted(cluster_->num_tablet_servers()));
 
-  // The apply finishes before the backfills read on.
+  ASSERT_OK(backfill_start_waiter.Wait(cluster_->num_tablet_servers()));
+  EXPECT_NOK(WaitForVectorIndexBackfills(
+      cluster_->num_tablet_servers(), "Backfills before the apply", 3s * kTimeMultiplier))
+      << "The backfills did not wait for the apply";
+  for (const auto& peer : peers) {
+    ASSERT_GT(ASSERT_RESULT(
+        peer->shared_tablet())->transaction_participant()->GetNumRunningTransactions(), 0);
+  }
+  ASSERT_OK(cluster_->FlushTablets(tablet::FlushMode::kSync, tablet::FlushFlags::kVectorIndexes));
+  ASSERT_OK(CompactVectorIndexes());
+
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_and_skip_apply_intents_task_loop_ms) = 0;
-  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
-
-  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_block_after_backfilling_first_vector_index_batch) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
   threads.JoinAll();
   ASSERT_OK(WaitForVectorIndexBackfills(cluster_->num_tablet_servers(), "Replica backfills"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get(), 60s * kTimeMultiplier));
 
   for (const auto& index : ListVectorIndexes(cluster_.get())) {
-    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows) << index->ToString();
+    EXPECT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows) << index->ToString();
   }
-  ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
+  EXPECT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
+  ASSERT_NO_FATALS(VerifyRead(conn, kQueryLimit, AddFilter::kFalse));
 }
 
-// A transaction committed before CREATE INDEX may be applied while a backfill batch is read.
-// That must not leave its rows out of the index. See #36909.
-TEST_P(PgVectorIndexBootstrapTest, BackfillTransactionAppliedDuringRead) {
+TEST_P(PgVectorIndexBootstrapTest, CompactionBeforeApplyOpOfBackfilledTransaction) {
+  TestCompactionBeforeApplyOfBackfilledTransaction(PartiallyApplied::kFalse);
+}
+
+TEST_P(PgVectorIndexBootstrapTest, CompactionDuringApplyOfBackfilledTransaction) {
+  TestCompactionBeforeApplyOfBackfilledTransaction(PartiallyApplied::kTrue);
+}
+
+// A replica could add the index before the APPLY op of an earlier transaction, while the leader has
+// already applied it. The coordinator has forgotten the transaction then and reports it as aborted,
+// but the backfill of the replica still has to wait for the apply.
+TEST_P(PgVectorIndexBootstrapTest, LaggingReplicaBackfillBeforeApplyOp) {
   constexpr int64_t kNumRows = 100;
 
   num_pre_split_tablets_ = 1;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+  // Reject mode holds back only a follower, so the lagging replica must not get the leadership.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
 
   auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(InsertBatch(conn, kNumRows + 1, 1));
+  // The tablet has a leader now. Also keep a failure-detected election from moving it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_election_when_fail_detected) = true;
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  auto followers = ASSERT_RESULT(ListTabletPeersForTableName(
+      cluster_.get(), "test", ListPeersFilter::kNonLeaders));
+  ASSERT_FALSE(followers.empty());
+  auto lagging_peer = followers.front();
+  auto lagging_tablet = ASSERT_RESULT(lagging_peer->shared_tablet());
+  auto lagging_consensus = ASSERT_RESULT(lagging_peer->GetRaftConsensus());
 
   // The coordinator sends APPLY again after transaction_resend_applying_interval_usec.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   ASSERT_OK(InsertBatch(conn, 1, kNumRows));
+  const TransactionId txn_id(ASSERT_RESULT(
+      conn.FetchRow<Uuid>("SELECT yb_get_current_transaction()")));
   ASSERT_OK(conn.CommitTransaction());
 
-  // Park every backfill right after it opened the reader of its first batch.
-  std::atomic<size_t> num_parked{0};
-  CountDownLatch release_backfills{1};
+  std::atomic<bool> backfill_parked{false};
+  std::atomic<bool> reported_aborted{false};
+  CountDownLatch release_backfill{1};
+  CountDownLatch apply_started{1};
   TestThreadHolder threads;
   auto* sync_point = SyncPoint::GetInstance();
-  sync_point->SetCallBack("TabletVectorIndexes::Backfill:ReaderOpened", [&](void*) {
-    ++num_parked;
-    release_backfills.Wait();
-  });
-  sync_point->EnableProcessing();
-  // Declared after threads, so a failed assertion releases the backfills before joining them.
-  auto sync_point_cleanup = ScopeExit([sync_point, &release_backfills] {
-    release_backfills.CountDown();
+  // Declared after threads, so a failed assertion releases everything before joining them.
+  auto cleanup = ScopeExit([&] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_sleep_before_applying_intents_ms) = 0;
+    lagging_consensus->TEST_RejectMode(consensus::RejectMode::kNone);
+    release_backfill.CountDown();
+    apply_started.CountDown();
     sync_point->DisableProcessing();
     sync_point->ClearAllCallBacks();
   });
+  sync_point->SetCallBack("TabletVectorIndexes::Backfill:Start", [&](void* arg) {
+    if (arg == lagging_tablet.get()) {
+      backfill_parked = true;
+      release_backfill.Wait();
+    }
+  });
+  sync_point->SetCallBack(
+      "TransactionParticipant::Impl::ResolveIntents:Aborted", [&](void* arg) {
+    const auto& aborted_ids = *static_cast<std::vector<TransactionId>*>(arg);
+    if (std::ranges::find(aborted_ids, txn_id) != aborted_ids.end()) {
+      reported_aborted = true;
+      // A backfill that does not wait for the apply would otherwise often wait for the safe time in
+      // its read, and with it for the apply.
+      apply_started.Wait();
+    }
+  });
+  sync_point->EnableProcessing();
   threads.AddThreadFunctor([this] {
     auto index_conn = ASSERT_RESULT(Connect());
     ASSERT_OK(CreateIndex(index_conn));
   });
-  ASSERT_OK(WaitFor([this, &num_parked] {
-    return num_parked.load() >= cluster_->num_tablet_servers();
-  }, 30s * kTimeMultiplier, "Backfills parked"));
+  ASSERT_OK(WaitFor(
+      [&] { return backfill_parked.load(); }, 30s * kTimeMultiplier, "Lagging backfill parked"));
 
-  // The apply writes all rows at once. Their intents stay until the backfills release the reader.
+  lagging_consensus->TEST_RejectMode(consensus::RejectMode::kNonEmpty);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
-  auto peers = ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"));
-  ASSERT_EQ(peers.size(), cluster_->num_tablet_servers());
-  for (const auto& peer : peers) {
-    auto tablet = ASSERT_RESULT(peer->shared_tablet());
-    ASSERT_OK(WaitFor([&tablet]() -> Result<bool> {
-      return VERIFY_RESULT(tablet->TEST_CountDBRecords(docdb::StorageDbType::kRegular)) > 0;
-    }, 30s * kTimeMultiplier, "Transaction applied"));
-  }
-
-  release_backfills.CountDown();
   threads.JoinAll();
+  ASSERT_OK(WaitFor([this] {
+    for (const auto& peer : ListTabletPeers(cluster_.get(), ListPeersFilter::kLeaders)) {
+      auto tablet = peer->shared_tablet_maybe_null();
+      auto* coordinator = tablet ? tablet->transaction_coordinator() : nullptr;
+      if (coordinator && coordinator->test_count_transactions()) {
+        return false;
+      }
+    }
+    return true;
+  }, 60s * kTimeMultiplier, "Coordinators forgot the transactions"));
+  ASSERT_FALSE(lagging_tablet->transaction_participant()->LocalCommitTime(txn_id));
+
+  release_backfill.CountDown();
+  ASSERT_OK(WaitFor(
+      [&] { return reported_aborted.load(); }, 30s * kTimeMultiplier,
+      "Transaction reported as aborted"));
+
+  // The APPLY op sets the commit time, and then sleeps before it writes the rows.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_sleep_before_applying_intents_ms) =
+      ToMilliseconds(10s * kTimeMultiplier);
+  lagging_consensus->TEST_RejectMode(consensus::RejectMode::kNone);
+  ASSERT_OK(WaitFor([&] {
+    return lagging_tablet->transaction_participant()->LocalCommitTime(txn_id).is_valid();
+  }, 30s * kTimeMultiplier, "Lagging replica started the apply"));
+  apply_started.CountDown();
+  auto indexes = lagging_tablet->vector_indexes().List();
+  ASSERT_TRUE(indexes);
+  ASSERT_EQ(indexes->size(), 1);
+  auto lagging_index = indexes->front();
+  EXPECT_NOK(WaitFor([&lagging_index]() -> Result<bool> {
+    return lagging_index->BackfillDone();
+  }, 5s * kTimeMultiplier, "Lagging backfill"));
+  ASSERT_OK(lagging_index->Flush());
+  ASSERT_OK(lagging_index->WaitForFlush());
+  ASSERT_OK(lagging_index->Compact());
+  ASSERT_OK(lagging_index->WaitForCompaction());
+  // Otherwise the test did not compact the index before the apply.
+  ASSERT_GT(lagging_tablet->transaction_participant()->GetNumRunningTransactions(), 0);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_inject_sleep_before_applying_intents_ms) = 0;
   ASSERT_OK(WaitForVectorIndexBackfills(cluster_->num_tablet_servers(), "Replica backfills"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get(), 60s * kTimeMultiplier));
   for (const auto& index : ListVectorIndexes(cluster_.get())) {
-    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows) << index->ToString();
+    EXPECT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows + 1) << index->ToString();
   }
   ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
+}
+
+void PgVectorIndexBootstrapTest::TestBackfillWithRunningTransaction() {
+  constexpr int64_t kNumRows = 10;
+
+  num_pre_split_tablets_ = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+
+  auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(InsertBatch(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  auto txn_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(txn_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(InsertBatch(txn_conn, kNumRows + 1, 1));
+  // Send the buffered intents to the tablet.
+  ASSERT_RESULT(txn_conn.FetchRow<int64_t>("SELECT id FROM test WHERE id = 1"));
+
+  TestThreadHolder threads;
+  threads.AddThreadFunctor([this] {
+    auto index_conn = ASSERT_RESULT(Connect());
+    // Fail instead of waiting forever for a backfill that has stopped.
+    ASSERT_OK(index_conn.ExecuteFormat(
+        "SET statement_timeout = $0",
+        ToMilliseconds(40s * kTimeMultiplier)));
+    ASSERT_OK(CreateIndex(index_conn));
+  });
+  ASSERT_OK(WaitForVectorIndexBackfills(
+      cluster_->num_tablet_servers(), "Backfills", 30s * kTimeMultiplier));
+  threads.JoinAll();
+  ASSERT_OK(txn_conn.RollbackTransaction());
+}
+
+void PgVectorIndexBootstrapTest::TestBackfillWithFailedStatusRequests(
+    const std::string& sync_point_name, const std::function<void(void*)>& inject_failure) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_backfill_retry_delay_ms) = 500;
+
+  // The number of tablets whose backfill was started again.
+  std::atomic<size_t> retried{0};
+  std::mutex mutex;
+  std::unordered_map<void*, size_t> starts;
+  const auto num_replicas = cluster_->num_tablet_servers();
+  auto* sync_point = SyncPoint::GetInstance();
+  auto cleanup = ScopeExit([sync_point] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+  sync_point->SetCallBack("TabletVectorIndexes::Backfill:Start", [&](void* tablet) {
+    std::lock_guard lock(mutex);
+    if (++starts[tablet] == 2) {
+      ++retried;
+    }
+  });
+  sync_point->SetCallBack(sync_point_name, [&](void* arg) {
+    if (retried.load() < num_replicas) {
+      inject_failure(arg);
+    }
+  });
+  sync_point->EnableProcessing();
+
+  TestBackfillWithRunningTransaction();
+  ASSERT_EQ(retried.load(), num_replicas);
+}
+
+// A status tablet that shuts down must not stop the backfill, as the shutdown of its own tablet
+// does.
+TEST_P(PgVectorIndexBootstrapTest, BackfillWithStatusTabletShuttingDown) {
+  TestBackfillWithFailedStatusRequests(
+      "TransactionStatusResolver::Impl::StatusReceived:Status", [](void* arg) {
+    *static_cast<Status*>(arg) = STATUS(ShutdownInProgress, "Injected status tablet shutdown");
+  });
+}
+
+// The client is not ready after a restart until a master leader is reachable.
+TEST_P(PgVectorIndexBootstrapTest, BackfillWithClientNotReady) {
+  TestBackfillWithFailedStatusRequests(
+      "TransactionStatusResolver::Impl::Execute:Client", [](void* arg) {
+    *static_cast<Result<client::YBClient*>*>(arg) = STATUS(TimedOut, "Injected client not ready");
+  });
+}
+
+// Zero turns off only the background status resolution, not the one the backfill asks for.
+TEST_P(PgVectorIndexBootstrapTest, BackfillWithoutLoadTimeStatusResolution) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_max_transactions_in_status_request) = 0;
+  TestBackfillWithRunningTransaction();
 }
 
 // A vector index backfill must not keep the transactions that finish on its tablet in the
@@ -1319,6 +1511,207 @@ TEST_P(PgVectorIndexBootstrapTest, TruncateBetweenBackfillBatches) {
     ASSERT_EQ(index->metrics().backfill_inserted_entries->value(), kBatchSize) << index->ToString();
     ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), 0) << index->ToString();
   }
+}
+
+// A truncate pauses the applies, and then waits for the running backfills. So a backfill that waits
+// for an apply has to stop.
+TEST_P(PgVectorIndexBootstrapTest, TruncateWhileBackfillWaitsForApply) {
+  constexpr int64_t kNumRows = 100;
+
+  if (IsColocated()) {
+    GTEST_SKIP() << "Truncate does not replace tablet storages of a colocated table";
+  }
+
+  num_pre_split_tablets_ = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_backfill_retry_delay_ms) = 10 * kTimeMultiplier;
+
+  auto conn = ASSERT_RESULT(MakeTable());
+  const auto table_id = ASSERT_RESULT(GetTableIDFromTableName("test"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(InsertBatch(conn, 1, kNumRows));
+  ASSERT_OK(conn.CommitTransaction());
+
+  TestThreadHolder threads;
+  // Declared after threads, so a failed assertion releases the apply before joining them.
+  auto resume_apply = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
+  });
+  StringWaiterLogSink backfill_waits("waits for the applies of earlier transactions");
+  threads.AddThreadFunctor([this] {
+    auto index_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(CreateIndex(index_conn));
+  });
+  ASSERT_OK(backfill_waits.WaitFor(30s * kTimeMultiplier));
+
+  // See BackfillInterruptedByTruncate for why this does not truncate through YSQL.
+  ASSERT_OK(client_->TruncateTable(table_id));
+  // The client waits only for the leaders, and a follower that is behind could still backfill the
+  // old rows.
+  ASSERT_OK(WaitAllReplicasAppliedLeaderCommitted(cluster_.get(), 30s * kTimeMultiplier));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
+  threads.JoinAll();
+  ASSERT_OK(WaitForVectorIndexBackfills(
+      cluster_->num_tablet_servers(), "Backfill done after truncate"));
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), 0) << index->ToString();
+  }
+}
+
+void PgVectorIndexBootstrapTest::LimitBackfillTurns(int num_turns) {
+  for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
+    auto& semaphore = cluster_->GetTabletManager(i)->TEST_vector_index_backfill_semaphore();
+    while (semaphore.GetValue() > num_turns) {
+      ASSERT_TRUE(semaphore.TryAcquire());
+    }
+  }
+}
+
+// The number of running backfills is limited, but one that waits for an apply does not count.
+TEST_P(PgVectorIndexBootstrapTest, WaitingBackfillDoesNotBlockOtherTablets) {
+  constexpr int64_t kNumRows = 60;
+  constexpr int kNumTablets = 6;
+
+  if (IsColocated()) {
+    GTEST_SKIP() << "Needs a table with several tablets";
+  }
+  num_pre_split_tablets_ = kNumTablets;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+  ASSERT_NO_FATALS(LimitBackfillTurns(1));
+
+  auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(InsertBatch(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  // Leaves a single tablet with a transaction that is committed and not applied.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(InsertBatch(conn, kNumRows + 1, 1));
+  ASSERT_OK(conn.CommitTransaction());
+
+  TestThreadHolder threads;
+  // Declared after threads, so a failed assertion releases the apply before joining them.
+  auto resume_apply = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
+  });
+  threads.AddThreadFunctor([this] {
+    auto index_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(CreateIndex(index_conn));
+  });
+
+  const auto num_replicas = cluster_->num_tablet_servers();
+  size_t num_done = 0;
+  EXPECT_OK(WaitFor([this, num_replicas, &num_done]() -> Result<bool> {
+    num_done = 0;
+    for (const auto& index : ListVectorIndexes(cluster_.get())) {
+      num_done += VERIFY_RESULT(index->BackfillDone());
+    }
+    return num_done >= num_replicas * (kNumTablets - 1);
+  }, 30s * kTimeMultiplier, "Backfills of the other tablets"));
+  EXPECT_EQ(num_done, num_replicas * (kNumTablets - 1));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
+  threads.JoinAll();
+  ASSERT_OK(WaitForVectorIndexBackfills(num_replicas * kNumTablets, "All backfills"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get(), 60s * kTimeMultiplier));
+  EXPECT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
+}
+
+// A truncate waits for the backfills of its tablet, so one that waits for its turn has to stop.
+TEST_P(PgVectorIndexBootstrapTest, TruncateWhileBackfillWaitsForTurn) {
+  constexpr int64_t kNumRows = 100;
+
+  if (IsColocated()) {
+    GTEST_SKIP() << "Truncate does not replace tablet storages of a colocated table";
+  }
+
+  num_pre_split_tablets_ = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_backfill_retry_delay_ms) = 10 * kTimeMultiplier;
+  ASSERT_NO_FATALS(LimitBackfillTurns(0));
+
+  auto conn = ASSERT_RESULT(MakeTable());
+  const auto table_id = ASSERT_RESULT(GetTableIDFromTableName("test"));
+  ASSERT_OK(InsertBatch(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  VectorIndexBackfillStartWaiter backfill_start_waiter;
+  TestThreadHolder threads;
+  // Declared after threads, so a failed assertion releases the backfills before joining them.
+  auto allow_backfills = MakeOptionalScopeExit([this] {
+    for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
+      cluster_->GetTabletManager(i)->TEST_vector_index_backfill_semaphore().Release();
+    }
+  });
+  threads.AddThreadFunctor([this] {
+    auto index_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(CreateIndex(index_conn));
+  });
+  ASSERT_OK(backfill_start_waiter.Wait(cluster_->num_tablet_servers()));
+
+  // See BackfillInterruptedByTruncate for why this does not truncate through YSQL.
+  ASSERT_OK(client_->TruncateTable(table_id));
+  // The client waits only for the leaders, and a follower that is behind could still backfill the
+  // old rows.
+  ASSERT_OK(WaitAllReplicasAppliedLeaderCommitted(cluster_.get(), 30s * kTimeMultiplier));
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    ASSERT_FALSE(ASSERT_RESULT(index->BackfillDone())) << index->ToString();
+  }
+
+  allow_backfills.reset();
+  threads.JoinAll();
+  ASSERT_OK(WaitForVectorIndexBackfills(
+      cluster_->num_tablet_servers(), "Backfill done after truncate"));
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), 0) << index->ToString();
+  }
+}
+
+// The wait of a backfill must stop once its index is removed: an index added again gets no backfill
+// while the old one runs.
+TEST_P(PgVectorIndexBootstrapTest, CancelCreateIndexWhileBackfillWaitsForApply) {
+  constexpr int64_t kNumRows = 100;
+
+  num_pre_split_tablets_ = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+
+  auto conn = ASSERT_RESULT(MakeTable());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(InsertBatch(conn, 1, kNumRows));
+  ASSERT_OK(conn.CommitTransaction());
+
+  auto index_conn = ASSERT_RESULT(Connect());
+  const auto index_pid = ASSERT_RESULT(index_conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+  VectorIndexBackfillStartWaiter backfill_start_waiter;
+  TestThreadHolder threads;
+  // Declared after threads, so a failed assertion releases the apply before joining them.
+  auto resume_apply = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
+  });
+  threads.AddThreadFunctor([this, &index_conn] {
+    ASSERT_NOK(CreateIndex(index_conn));
+  });
+  ASSERT_OK(backfill_start_waiter.Wait(cluster_->num_tablet_servers()));
+
+  // A running backfill keeps its index alive.
+  std::vector<std::weak_ptr<docdb::DocVectorIndex>> indexes;
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    indexes.push_back(index);
+  }
+  ASSERT_EQ(indexes.size(), cluster_->num_tablet_servers());
+
+  ASSERT_TRUE(ASSERT_RESULT(
+      conn.FetchRow<bool>(Format("SELECT pg_cancel_backend($0)", index_pid))));
+  threads.JoinAll();
+  ASSERT_OK(WaitFor([this] {
+    return ListVectorIndexes(cluster_.get()).empty();
+  }, 30s * kTimeMultiplier, "Index removed"));
+  ASSERT_OK(WaitFor([&indexes] {
+    return std::ranges::all_of(indexes, [](const auto& index) { return index.expired(); });
+  }, 15s * kTimeMultiplier, "Backfills stopped"));
 }
 
 // When the backfill fails with something other than TryAgain/ShutdownInProgress, CREATE INDEX

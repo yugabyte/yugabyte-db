@@ -41,6 +41,7 @@
 #include "yb/tablet/tablet_fwd.h"
 
 #include "yb/util/enums.h"
+#include "yb/util/lw_function.h"
 #include "yb/util/math_util.h"
 #include "yb/util/mem_tracker.h"
 
@@ -222,8 +223,12 @@ class TransactionParticipant : public TransactionStatusManager {
   // - All committed transactions have local commit time, i.e. their APPLY records are applied.
   //   With wait_for_apply, their intents are also written to regular DB.
   // - No transactions can be committed with commit time <= resolve_at from that point on..
+  // On a follower, the APPLY record of a transaction that its coordinator has already forgotten
+  // could arrive later. Only a call with wait_for_apply waits for it.
+  // If check_stop is set, it is called repeatedly during the wait, which stops once it fails.
   Status ResolveIntents(
-      HybridTime resolve_at, CoarseTimePoint deadline, WaitForApply wait_for_apply);
+      HybridTime resolve_at, CoarseTimePoint deadline, WaitForApply wait_for_apply,
+      const LWFunction<Status()>* check_stop);
 
   // Returns non-null if WaitForPendingApplies(commit_ht) could wait: transactions are still being
   // loaded, or one with local commit time <= commit_ht is still writing its intents to regular DB.

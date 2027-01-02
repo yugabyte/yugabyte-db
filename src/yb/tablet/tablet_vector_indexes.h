@@ -31,6 +31,7 @@
 #include "yb/tablet/tablet_component.h"
 #include "yb/tablet/tablet_options.h"
 
+#include "yb/util/semaphore.h"
 #include "yb/util/shutdown_controller.h"
 
 namespace yb {
@@ -92,6 +93,7 @@ class TabletVectorIndexes :
   TabletVectorIndexes(
       Tablet* tablet,
       const VectorIndexThreadPoolProvider& thread_pool_provider,
+      Semaphore* backfill_semaphore,
       const VectorIndexCompactionTokenProvider& compaction_token_provider,
       const hnsw::BlockCachePtr& block_cache,
       MetricRegistry* metric_registry);
@@ -262,6 +264,29 @@ class TabletVectorIndexes :
       const docdb::DocVectorIndexPtr& vector_index, const TableInfo& indexed_table, Slice key,
       HybridTime backkfill_ht, OpId op_id);
 
+  // Waits for the applies of the transactions committed at or before backfill_ht, including those
+  // whose apply op has not arrived. The backfill reads the rows such an apply has not reached yet
+  // from the intents, but the apply writes their reverse mappings only when it reaches them, and a
+  // compaction drops a vector without one.
+  // Returns TryAgain when the tablet storages are being replaced, vector_index is removed, or the
+  // status requests failed.
+  Status WaitForAppliesBefore(
+      const docdb::DocVectorIndex& vector_index, HybridTime backfill_ht);
+
+  // Waits for a turn to scan the table, for a backfill of vector_index, or for a reverse mapping
+  // repair if it is null. The turn ends when the returned lock is released.
+  // The caller must not hold a blocking ScopedRWOperation: a storage replacement drains those
+  // before it stops this wait.
+  Result<std::unique_lock<Semaphore>> WaitForBackfillTurn(
+      const docdb::DocVectorIndex* vector_index);
+
+  // Returns an error if a backfill of vector_index, or a reverse mapping repair if it is null, must
+  // stop waiting: TryAgain if it should be launched again later.
+  Status CheckStopBackfillWait(const docdb::DocVectorIndex* vector_index) const;
+
+  // Whether vector_index itself is listed, not another index created later for the same table id.
+  bool IsListed(const docdb::DocVectorIndex& vector_index) const EXCLUDES(vector_indexes_mutex_);
+
   Status RepairReverseMapping(const TableId& table_id);
 
   // The vector indexes of indexed_table_id.
@@ -288,6 +313,7 @@ class TabletVectorIndexes :
   void ScheduleDestroy(docdb::DocVectorIndexPtr index);
 
   const VectorIndexThreadPoolProvider thread_pool_provider_;
+  Semaphore* const backfill_semaphore_;
   const VectorIndexCompactionTokenProvider compaction_token_provider_;
   const hnsw::BlockCachePtr block_cache_;
   const MemTrackerPtr mem_tracker_;
