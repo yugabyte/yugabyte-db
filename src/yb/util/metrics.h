@@ -838,7 +838,7 @@ class AtomicGauge : public Gauge {
   }
   AtomicInt<int64_t> value_;
 
-  std::shared_ptr<AtomicInt<int64_t>> aggregated_prometheus_value_holder_;
+  std::shared_ptr<Striped64> aggregated_prometheus_value_holder_;
  private:
   DISALLOW_COPY_AND_ASSIGN(AtomicGauge);
 };
@@ -1006,7 +1006,7 @@ class Counter : public Metric {
 
   Striped64 value_;
 
-  std::shared_ptr<AtomicInt<int64_t>> aggregated_prometheus_value_holder_;
+  std::shared_ptr<Striped64> aggregated_prometheus_value_holder_;
 
   DISALLOW_COPY_AND_ASSIGN(Counter);
 };
