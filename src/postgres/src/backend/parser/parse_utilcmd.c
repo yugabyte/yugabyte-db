@@ -472,6 +472,13 @@ transformCreateStmt(CreateStmt *stmt, const char *queryString)
 			 * reloptions parsing will handle the value.
 			 */
 		}
+		else if (strcmp(def->defname, "parallel_workers") == 0)
+		{
+			/*
+			 * Acknowledge we recognize the parallel_workers option.
+			 * reloptions parsing will handle the value.
+			 */
+		}
 		else
 			ereport(WARNING,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
