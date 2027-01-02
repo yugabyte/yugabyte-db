@@ -18,7 +18,9 @@ import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.security.Principal;
@@ -519,5 +521,40 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
 
     assertClientCertRejected(REVOKED_CLIENT_CERT);
     assertClientCertAccepted(VALID_CLIENT_CERT);
+  }
+
+  /*
+   * Validates ssl_passphrase_command with a passphrase-protected server key. The key cannot be
+   * chosen through ssl_key_file: with client TLS on, the tserver appends its own ssl_key_file,
+   * node.<ip>.key in certs_for_client_dir, after the ysql_pg_conf_csv settings, and the last one
+   * wins. So point certs_for_client_dir at a directory where every node's key is encrypted. YCQL
+   * loads the same key and has no passphrase setting, so it has to be off.
+   */
+  @Test
+  public void testSslPassphraseCommand() throws Exception {
+    Map<String, String> tserverFlags = new HashMap<>();
+    tserverFlags.put("certs_for_client_dir", createCertsDirWithEncryptedKeys());
+    tserverFlags.put("start_cql_proxy", "false");
+    tserverFlags.put("ysql_pg_conf_csv", "ssl_passphrase_command='echo dummy_passphrase'");
+    restartClusterWithAdditionalFlags(new HashMap<>(), tserverFlags);
+    assertProtocolNegotiated(TLS_1_2);
+  }
+
+  /**
+   * Creates a certs_for_client_dir that gives every node the ysql certificate and the encrypted
+   * copy of its key.
+   */
+  private static String createCertsDirWithEncryptedKeys() throws Exception {
+    Path srcDir = Paths.get(certsDir());
+    Path dir = Files.createTempDirectory(Paths.get(TestUtils.getBaseTmpDir()), "encrypted_key");
+    Files.copy(srcDir.resolve("ca.crt"), dir.resolve("ca.crt"));
+    try (DirectoryStream<Path> nodeKeys = Files.newDirectoryStream(srcDir, "node.*.key")) {
+      for (Path nodeKey : nodeKeys) {
+        String keyName = nodeKey.getFileName().toString();
+        Files.copy(srcDir.resolve("ysql.encrypted.key"), dir.resolve(keyName));
+        Files.copy(srcDir.resolve("ysql.crt"), dir.resolve(keyName.replaceAll("key$", "crt")));
+      }
+    }
+    return dir.toString();
   }
 }

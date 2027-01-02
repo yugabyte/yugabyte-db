@@ -373,6 +373,11 @@ generate_test_certificates() {
     generate_node_dns_cert "$temp_dir/CA1" "$i"
   done
   generate_ysql_cert "$temp_dir/CA1" ysql
+  # The key of ysql.crt behind a passphrase, for tests of ssl_passphrase_command.
+  "$openssl_bin" pkcs8 -topk8 \
+                       -in "$temp_dir/CA1/ysql.key" \
+                       -out "$temp_dir/CA1/ysql.encrypted.key" \
+                       -passout pass:dummy_passphrase
   # A second client certificate, identical to ysql apart from being listed in ca.crl, so that tests
   # of ssl_crl_file and ssl_crl_dir can attribute a rejected handshake to revocation alone.
   generate_ysql_cert "$temp_dir/CA1" ysql_revoked
@@ -385,6 +390,7 @@ generate_test_certificates() {
      "$temp_dir/CA1/ysql.crt" \
      "$temp_dir/CA1/ysql.key" \
      "$temp_dir/CA1/ysql.key.der" \
+     "$temp_dir/CA1/ysql.encrypted.key" \
      "$temp_dir/CA1/ysql_revoked.crt" \
      "$temp_dir/CA1/ysql_revoked.key" \
      "$temp_dir/CA1/ysql_revoked.key.der" \
