@@ -2500,14 +2500,13 @@ NOTICE:  f_leak => bbb
 (1 row)
 
 EXPLAIN (COSTS OFF) SELECT * FROM rls_view;
-                               QUERY PLAN                                
--------------------------------------------------------------------------
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
  Seq Scan on z1
-   Storage Filter: ((a % 2) = 0)
-   Filter: ((NOT (ANY (a = (hashed SubPlan any_1).col1))) AND f_leak(b))
+   Filter: ((NOT (ANY (a = (hashed SubPlan any_1).col1))) AND ((a % 2) = 0) AND f_leak(b))
    SubPlan any_1
      ->  Seq Scan on z1_blacklist
-(5 rows)
+(4 rows)
 
 -- Query as role that is not the owner of the table or view with permissions.
 SET SESSION AUTHORIZATION regress_rls_carol;
@@ -2519,14 +2518,13 @@ NOTICE:  f_leak => bbb
 (1 row)
 
 EXPLAIN (COSTS OFF) SELECT * FROM rls_view;
-                               QUERY PLAN                                
--------------------------------------------------------------------------
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
  Seq Scan on z1
-   Storage Filter: ((a % 2) = 0)
-   Filter: ((NOT (ANY (a = (hashed SubPlan any_1).col1))) AND f_leak(b))
+   Filter: ((NOT (ANY (a = (hashed SubPlan any_1).col1))) AND ((a % 2) = 0) AND f_leak(b))
    SubPlan any_1
      ->  Seq Scan on z1_blacklist
-(5 rows)
+(4 rows)
 
 SET SESSION AUTHORIZATION regress_rls_alice;
 REVOKE SELECT ON z1_blacklist FROM regress_rls_bob;
@@ -2696,14 +2694,13 @@ NOTICE:  f_leak => bbb
 (1 row)
 
 EXPLAIN (COSTS OFF) SELECT * FROM rls_view;
-                               QUERY PLAN                                
--------------------------------------------------------------------------
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
  Seq Scan on z1
-   Storage Filter: ((a % 2) = 0)
-   Filter: ((NOT (ANY (a = (hashed SubPlan any_1).col1))) AND f_leak(b))
+   Filter: ((NOT (ANY (a = (hashed SubPlan any_1).col1))) AND ((a % 2) = 0) AND f_leak(b))
    SubPlan any_1
      ->  Seq Scan on z1_blacklist
-(5 rows)
+(4 rows)
 
 -- Query as role that is not the owner of the table or view without permissions.
 SET SESSION AUTHORIZATION regress_rls_carol;
@@ -2723,14 +2720,13 @@ NOTICE:  f_leak => aba
 (1 row)
 
 EXPLAIN (COSTS OFF) SELECT * FROM rls_view;
-                               QUERY PLAN                                
--------------------------------------------------------------------------
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
  Seq Scan on z1
-   Storage Filter: ((a % 2) = 1)
-   Filter: ((NOT (ANY (a = (hashed SubPlan any_1).col1))) AND f_leak(b))
+   Filter: ((NOT (ANY (a = (hashed SubPlan any_1).col1))) AND ((a % 2) = 1) AND f_leak(b))
    SubPlan any_1
      ->  Seq Scan on z1_blacklist
-(5 rows)
+(4 rows)
 
 SET SESSION AUTHORIZATION regress_rls_bob;
 DROP VIEW rls_view;
