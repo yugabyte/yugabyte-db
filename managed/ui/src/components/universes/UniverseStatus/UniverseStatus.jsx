@@ -20,7 +20,6 @@ import { TaskDetailSimpleComp } from '../../../redesign/features/tasks/component
 import { RbacValidator } from '../../../redesign/features/rbac/common/RbacApiPermValidator';
 import { ApiPermissionMap } from '../../../redesign/features/rbac/ApiAndUserPermMapping';
 import { handleServerError } from '../../../utils/errorHandlingUtils';
-import { api } from '../../../redesign/helpers/api';
 import {
   getIsDbUpgradeTask,
   getIsDbUpgradeFinalizeTask,
@@ -28,7 +27,7 @@ import {
   getIsDbUpgradePrecheckTask,
   getLatestUniverseTask
 } from '../../../redesign/features/tasks/TaskUtils';
-import { retryTask } from '@app/v2/api/task/task';
+import { retryTask, rollbackTask } from '@app/v2/api/task/task';
 import { colors } from '@app/redesign/theme/variables';
 
 //icons
@@ -69,8 +68,7 @@ export default class UniverseStatus extends Component {
   };
 
   rollbackTaskClicked = (currentTaskUUID, universeUUID) => {
-    api
-      .rollbackTask(currentTaskUUID)
+    rollbackTask(currentTaskUUID, {})
       .then(() => {
         browserHistory.push(`/universes/${universeUUID}/tasks`);
       })

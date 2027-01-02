@@ -31,12 +31,6 @@ export interface DBRollbackFormFields {
   timeDelay: Number;
 }
 
-export interface DBRollbackPayload {
-  upgradeOption: UPGRADE_TYPE;
-  sleepAfterMasterRestartMillis: Number;
-  sleepAfterTServerRestartMillis: Number;
-}
-
 export interface GetInfoPayload {
   ybSoftwareVersion: string;
 }
