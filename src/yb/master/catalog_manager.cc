@@ -5147,6 +5147,13 @@ Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
   bool joining_colocation_group =
       colocated && !IsColocationParentTableId(req.table_id());
 
+  if (joining_colocation_group && is_pg_table && !IsXClusterDDLReplicationTable(req)) {
+    auto status = CheckNewColocatedTableForCDCSDKBoundStreams(namespace_id, req, schema);
+    if (!status.ok()) {
+      return SetupError(resp->mutable_error(), MasterErrorPB::INVALID_REQUEST, status);
+    }
+  }
+
   int num_tablets = VERIFY_RESULT(
       CalculateNumTabletsForTableCreation(req, schema, replication_info.live_replicas()));
   auto s = CanAddPartitionsToTable(num_tablets, replication_info.live_replicas());

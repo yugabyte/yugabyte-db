@@ -218,6 +218,8 @@ PgCreateTableBase::PgCreateTableBase(
   pg_table_oid.ToPB(req_.mutable_pg_table_oid());
   old_relfilenode_oid.ToPB(req_.mutable_old_relfilenode_oid());
   req_.set_is_truncate(is_truncate);
+  req_.set_skip_colocated_table_for_bound_slots(
+      yb_skip_colocated_tables_for_publication_bound_slots);
   req_.set_use_transaction(use_transaction);
   req_.set_use_regular_transaction_block(use_regular_transaction_block);
 
@@ -568,6 +570,7 @@ PgCreateReplicationSlot::PgCreateReplicationSlot(
   if (yb_publication_name) {
     req_.set_bound_publication_name(yb_publication_name);
     req_.set_bound_publication_all_tables(yb_publication_all_tables);
+    req_.set_skip_colocated_tables(yb_skip_colocated_tables_for_publication_bound_slots);
     for (size_t i = 0; i < yb_num_publication_tables; ++i) {
       req_.add_bound_publication_table_ids(
           PgObjectId(database_oid, yb_publication_relfilenodes[i]).GetYbTableId());

@@ -431,6 +431,8 @@ message PgAlterPublicationModifyTablesRequestPB {
   bool use_regular_transaction_block = 5;
   PgPerformOptionsPB options = 6;
   repeated bytes dropped_table_ids = 7;
+  // See CDCSDKStreamCreateOptionsPB.skip_colocated_tables.
+  bool skip_colocated_tables = 8;
 }
 
 message PgAlterPublicationModifyTablesResponsePB {
@@ -454,6 +456,8 @@ message PgCreateReplicationSlotRequestPB {
   repeated string bound_publication_table_ids = 10;
   // Whether bound_publication_name is a FOR ALL TABLES publication.
   bool bound_publication_all_tables = 11;
+  // See CDCSDKStreamCreateOptionsPB.skip_colocated_tables.
+  bool skip_colocated_tables = 12;
 }
 
 message PgCreateReplicationSlotResponsePB {
@@ -526,6 +530,9 @@ message PgCreateTableRequestPB {
   // Used to setup the session in case the table is being created in a
   // transaction block with transactional ddl enabled i.e. use_regular_transaction_block is true.
   PgPerformOptionsPB options = 27;
+
+  // See CreateTableRequestPB.skip_colocated_table_for_bound_slots.
+  bool skip_colocated_table_for_bound_slots = 28;
 }
 
 message PgCreateTableResponsePB {
@@ -817,6 +824,8 @@ message PgReplicationSlotInfoPB {
   // Publication this slot is statically bound to (publication-scoped replication slots).
   // Empty for regular slots.
   string bound_publication_name = 17;
+  // For a slot bound to a publication: whether it takes colocated tables.
+  bool allow_colocated_tables = 18;
 }
 
 message PgListReplicationSlotsResponsePB {

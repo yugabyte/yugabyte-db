@@ -102,6 +102,9 @@ message CDCStreamInfoPB {
 
   // See SysCDCStreamEntryPB.dropped_table_id.
   repeated bytes dropped_table_id = 26;
+
+  // See SysCDCStreamEntryPB.allow_colocated_tables.
+  optional bool allow_colocated_tables = 27 [default = false];
 }
 
 message ValidateReplicationInfoRequestPB {
@@ -1043,6 +1046,8 @@ message AlterPublicationModifyTablesRequestPB {
   optional TransactionMetadataPB transaction = 4;
   repeated string dropped_table_ids = 5;
   optional fixed64 propagated_hybrid_time = 6;
+  // See CDCSDKStreamCreateOptionsPB.skip_colocated_tables.
+  optional bool skip_colocated_tables = 7 [default = false];
 }
 
 message AlterPublicationModifyTablesResponsePB {

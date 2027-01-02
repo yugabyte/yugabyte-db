@@ -2718,6 +2718,7 @@ Status PgApiImpl::AlterPublicationModifyTables(
   for (const auto& table_id : tables_to_drop) {
     *req.add_dropped_table_ids() = table_id.GetYbTableId();
   }
+  req.set_skip_colocated_tables(yb_skip_colocated_tables_for_publication_bound_slots);
   req.set_use_regular_transaction_block(pg_txn_manager_->IsDdlModeWithRegularTransactionBlock());
   RETURN_NOT_OK(SetupPerformOptionsForDdlIfNeeded(*pg_session_, req));
   // Before sending: if this call times out, the abort still has to reach the master.

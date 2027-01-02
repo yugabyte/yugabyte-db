@@ -140,6 +140,7 @@ static YbcReplicationSlotHashRange *slot_hash_range = NULL;
 static List *YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
 						  bool *skip_setting_yb_read_time);
 static void YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables);
+static void YbRemoveColocatedTablesIfNotAllowedBySlot(List **tables);
 
 static void InitVirtualWal(List *publication_names,
 						   const YbcReplicationSlotHashRange *slot_hash_range);
@@ -416,6 +417,7 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
 	 * Remove tables without primary key if replication slot does not allow them.
 	 */
 	YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(&tables);
+	YbRemoveColocatedTablesIfNotAllowedBySlot(&tables);
 
 	return tables;
 }
@@ -438,6 +440,39 @@ YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables)
 		has_pk = YBGetTablePrimaryKeyBms(rel) != NULL;
 		RelationClose(rel);
 		if (!has_pk)
+			*tables = foreach_delete_current(*tables, lc);
+	}
+}
+
+/*
+ * The master leaves colocated tables out of a slot bound to a publication
+ * unless the slot takes them, so the virtual WAL must not wait for them to
+ * join the stream.
+ */
+static void
+YbRemoveColocatedTablesIfNotAllowedBySlot(List **tables)
+{
+	ListCell   *lc;
+
+	if (NameStr(MyReplicationSlot->data.yb_bound_publication_name)[0] == '\0' ||
+		MyReplicationSlot->data.yb_allow_colocated_tables)
+		return;
+
+	foreach(lc, *tables)
+	{
+		Relation	rel = RelationIdGetRelation(lfirst_oid(lc));
+		YbcTableProperties props;
+		bool		leave_out;
+
+		Assert(RelationIsValid(rel));
+
+		/*
+		 * Also skip a table whose DocDB table is not found, i.e. was deleted.
+		 */
+		props = YbTryGetTableProperties(rel);
+		leave_out = !props || props->is_colocated;
+		RelationClose(rel);
+		if (leave_out)
 			*tables = foreach_delete_current(*tables, lc);
 	}
 }

@@ -147,6 +147,11 @@ YBTableCreator& YBTableCreator::is_truncate(bool is_truncate) {
   return *this;
 }
 
+YBTableCreator& YBTableCreator::skip_colocated_table_for_bound_slots(bool skip) {
+  skip_colocated_table_for_bound_slots_ = skip;
+  return *this;
+}
+
 YBTableCreator& YBTableCreator::xcluster_source_table_id(const TableId& source_table_id) {
   xcluster_source_table_id_ = source_table_id;
   return *this;
@@ -341,6 +346,10 @@ Status YBTableCreator::Create() {
 
   if (is_truncate_) {
     req.set_is_truncate(*is_truncate_);
+  }
+
+  if (skip_colocated_table_for_bound_slots_) {
+    req.set_skip_colocated_table_for_bound_slots(true);
   }
 
   if (!xcluster_source_table_id_.empty()) {

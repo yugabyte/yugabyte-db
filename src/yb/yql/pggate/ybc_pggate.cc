@@ -2868,6 +2868,7 @@ YbcStatus YBCPgListReplicationSlots(
           .allow_tables_without_primary_key = info.allow_tables_without_primary_key(),
           .detect_publication_changes_implicitly = info.detect_publication_changes_implicitly(),
           .bound_publication_name = YBCPAllocStdString(info.bound_publication_name()),
+          .allow_colocated_tables = info.allow_colocated_tables(),
       };
       ++dest;
     }
@@ -2927,6 +2928,7 @@ YbcStatus YBCPgGetReplicationSlot(
       .allow_tables_without_primary_key = slot_info.allow_tables_without_primary_key(),
       .detect_publication_changes_implicitly = slot_info.detect_publication_changes_implicitly(),
       .bound_publication_name = YBCPAllocStdString(slot_info.bound_publication_name()),
+      .allow_colocated_tables = slot_info.allow_colocated_tables(),
   };
 
   return YBCStatusOK();

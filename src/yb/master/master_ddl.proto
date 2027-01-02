@@ -152,6 +152,10 @@ message CreateTableRequestPB {
 
   // For YSQL tables, the sub-transaction used by this DDL. If aborted, table will be removed.
   optional uint32 sub_transaction_id = 35;
+
+  // For a colocated YSQL table: whether to leave it out of the CDCSDK streams bound to a FOR ALL
+  // TABLES publication that don't take colocated tables, instead of failing.
+  optional bool skip_colocated_table_for_bound_slots = 36 [default = false];
 }
 
 message CreateTableResponsePB {

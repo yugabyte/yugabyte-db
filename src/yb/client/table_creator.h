@@ -81,6 +81,8 @@ class YBTableCreator {
 
   YBTableCreator& is_truncate(bool is_truncate);
 
+  YBTableCreator& skip_colocated_table_for_bound_slots(bool skip);
+
   YBTableCreator& xcluster_source_table_id(const TableId& source_table_id);
 
   YBTableCreator& xcluster_backfill_hybrid_time(uint64_t backfill_hybrid_time);
@@ -256,6 +258,9 @@ class YBTableCreator {
 
   // Set to true when the table is being re-written as part of a TRUNCATE operation.
   std::optional<bool> is_truncate_;
+
+  // See CreateTableRequestPB.skip_colocated_table_for_bound_slots.
+  bool skip_colocated_table_for_bound_slots_ = false;
 
   // Set by DDL Replication to link the table to the original table in the source cluster.
   TableId xcluster_source_table_id_;

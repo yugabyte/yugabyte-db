@@ -129,6 +129,7 @@ struct CDCSDKStreamInfo {
   bool allow_tables_without_primary_key;
   bool detect_publication_changes_implicitly;
   std::string bound_publication_name;
+  bool allow_colocated_tables;
   std::unordered_map<std::string, std::string> options;
 
   template <class PB>
@@ -149,6 +150,7 @@ struct CDCSDKStreamInfo {
     if (!bound_publication_name.empty()) {
       pb->set_bound_publication_name(bound_publication_name);
     }
+    pb->set_allow_colocated_tables(allow_colocated_tables);
   }
 
   template <class PB>
@@ -171,6 +173,7 @@ struct CDCSDKStreamInfo {
         .allow_tables_without_primary_key = pb.allow_tables_without_primary_key(),
         .detect_publication_changes_implicitly = pb.detect_publication_changes_implicitly(),
         .bound_publication_name = pb.cdcsdk_ysql_bound_publication_name(),
+        .allow_colocated_tables = pb.allow_colocated_tables(),
         .options = std::move(options)};
 
     return stream_info;
@@ -699,7 +702,8 @@ class YBClient {
       const std::vector<TableId>& bound_table_ids = {},
       const std::optional<std::string>& bound_publication_name = std::nullopt,
       const std::vector<TableId>& bound_publication_table_ids = {},
-      bool bound_publication_all_tables = false);
+      bool bound_publication_all_tables = false,
+      bool skip_colocated_tables = false);
 
   // Delete multiple CDC streams.
   Status DeleteCDCStream(
@@ -792,8 +796,8 @@ class YBClient {
 
   Result<HybridTime> AlterPublicationModifyTables(
       const NamespaceId& namespace_id, const std::string& publication_name,
-      const TableIds& tables_to_add, const TableIds& tables_to_drop, const TransactionMetadata& txn,
-      HybridTime propagated_hybrid_time, CoarseTimePoint deadline);
+      const TableIds& tables_to_add, const TableIds& tables_to_drop, bool skip_colocated_tables,
+      const TransactionMetadata& txn, HybridTime propagated_hybrid_time, CoarseTimePoint deadline);
 
   Result<bool> IsObjectPartOfXRepl(const TableId& table_id);
 

@@ -210,6 +210,12 @@ extern bool yb_cdcsdk_stream_tables_without_primary_key;
  */
 extern bool yb_cdcsdk_allow_dml_without_pk;
 
+/*
+ * GUC variable that makes replication slots bound to a publication leave out colocated tables,
+ * instead of failing the statement that would add them.
+ */
+extern bool yb_skip_colocated_tables_for_publication_bound_slots;
+
 extern bool yb_enable_replication_slot_transactional_ddl;
 
 extern bool yb_enable_global_object_locking_infra;

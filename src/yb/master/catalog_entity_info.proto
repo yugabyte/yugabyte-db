@@ -855,6 +855,12 @@ message SysCDCStreamEntryPB {
   // For publications bound streams: tables dropped from the bound publication but not yet cleaned
   // up from this stream. Table id -> a time at or after the drop-from-publication's commit.
   map<string, fixed64> cdcsdk_pending_cleanup_of_publication_dropped_tables = 27;
+
+  // For publications bound streams: whether the stream takes colocated tables. Set at creation.
+  // A stream that doesn't take them leaves them out at its creation, on ALTER PUBLICATION ... ADD
+  // TABLE and on CREATE TABLE, and its walsender leaves them out of the publication's tables.
+  // Regular streams take colocated tables whatever this field says.
+  optional bool allow_colocated_tables = 28 [default = false];
 }
 
 message XClusterStreamBootstrapInfoPB {

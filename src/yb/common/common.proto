@@ -897,6 +897,9 @@ message CDCSDKStreamCreateOptionsPB {
   // Whether bound_publication_name is a FOR ALL TABLES publication, i.e. whether tables created
   // later join it.
   optional bool bound_publication_all_tables = 17 [default = false];
+  // For a stream bound to a publication that doesn't take colocated tables: whether to leave the
+  // publication's colocated tables out of the stream, instead of failing.
+  optional bool skip_colocated_tables = 18 [default = false];
 }
 
 message CDCSDKBoundTableIds {
