@@ -5504,6 +5504,13 @@
   boot_val => 'false',
 },
 
+{ name => 'yb_test_fail_notify_catalog_version_read', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'When set, a LISTEN backend fails to read the catalog version it waits for before delivering a notification.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_test_fail_notify_catalog_version_read',
+  boot_val => 'false',
+},
+
 { name => 'yb_test_fail_stale_catalog_message_check', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'When set, the invalidation messages that would carry a connection from a catalog version cached on this node to the current one always look unusable, so the connection does a full prefetch instead.',
   flags => 'GUC_NOT_IN_SAMPLE',
