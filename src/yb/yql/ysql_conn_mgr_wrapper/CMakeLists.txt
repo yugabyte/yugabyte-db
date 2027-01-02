@@ -31,6 +31,11 @@ ADD_YB_LIBRARY(ysql_conn_mgr_wrapper
                SRCS ${YSQL_CONN_MGR_WRAPPER_SRCS}
                DEPS ${YSQL_CONN_MGR_WRAPPER_LIBS})
 
+set(YB_TEST_LINK_LIBS
+    ysql_conn_mgr_wrapper
+    ${YB_MIN_TEST_LIBS})
+ADD_YB_TEST(ysql_conn_mgr_conf-test)
+
 add_custom_target(update_ysql_conn_mgr_template ALL
     COMMAND ${CMAKE_COMMAND} -E copy
             ${CMAKE_CURRENT_SOURCE_DIR}/ysql_conn_mgr.template.conf
