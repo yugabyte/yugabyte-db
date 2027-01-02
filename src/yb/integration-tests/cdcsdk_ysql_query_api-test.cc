@@ -12,8 +12,12 @@
 
 #include "yb/cdc/cdc_service.pb.h"
 #include "yb/cdc/cdc_state_table.h"
+#include "yb/common/pgsql_error.h"
 #include "yb/integration-tests/cdcsdk_ysql_test_base.h"
 #include "yb/util/test_macros.h"
+#include "yb/util/test_thread_holder.h"
+#include "yb/util/yb_pg_errcodes.h"
+#include "yb/yql/pgwrapper/libpq_utils.h"
 
 DECLARE_bool(disable_global_object_locks);
 DECLARE_bool(enable_object_locking_for_table_locks);
@@ -24,6 +28,9 @@ namespace cdc {
 
 class CDCSDKYsqlQueryApiTest : public CDCSDKYsqlTest {
  public:
+  // Message type, relation OID, 'N', number of columns, 't' and the value's length.
+  static constexpr int kInsertIdOffset = 1 + 4 + 1 + 2 + 1 + 4;
+
   void SetUp() override {
     CDCSDKYsqlTest::SetUp();
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
@@ -53,6 +60,97 @@ class CDCSDKYsqlQueryApiTest : public CDCSDKYsqlTest {
           result.status().message().ToBuffer(),
           "The current transaction does not use global object locks");
     }
+  }
+
+  // Starts streaming test_pub from the slot with pgoutput.
+  Result<pgwrapper::PGConnPtr> StartReplication(const std::string& slot) {
+    const auto conn_str = Format(
+        "host=$0 port=$1 dbname=$2 user=postgres replication=database",
+        test_cluster_.pg_host_port_.host(), test_cluster_.pg_host_port_.port(),
+        test_namespace_name);
+    pgwrapper::PGConnPtr repl_conn(PQconnectdb(conn_str.c_str()));
+    SCHECK_EQ(PQstatus(repl_conn.get()), CONNECTION_OK, IllegalState,
+              PQerrorMessage(repl_conn.get()));
+    pgwrapper::PGResultPtr start(PQexec(
+        repl_conn.get(),
+        Format("START_REPLICATION SLOT $0 LOGICAL 0/0 (proto_version '1', "
+               "publication_names 'test_pub')", slot).c_str()));
+    SCHECK_EQ(PQresultStatus(start.get()), PGRES_COPY_BOTH, IllegalState,
+              PQerrorMessage(repl_conn.get()));
+    return repl_conn;
+  }
+
+  // The ids that a peek of test_slot returns for the rows inserted into the tables of a
+  // publication, each of which has a single int column.
+  Result<std::vector<std::string>> PeekIds(
+      pgwrapper::PGConn* conn, const std::string& publication = "test_pub") {
+    // An Insert message has kInsertIdOffset bytes before the value.
+    return conn->FetchRows<std::string>(Format(
+        "SELECT convert_from(substring(data FROM $0), 'UTF8') "
+        "FROM pg_logical_slot_peek_binary_changes('test_slot', NULL, NULL, 'proto_version', '1', "
+        "'publication_names', '$1') WHERE get_byte(data, 0) = ascii('I')",
+        kInsertIdOffset + 1, publication));
+  }
+
+  // The next ids that a new walsender streams from the slot.
+  Result<std::vector<std::string>> StreamedIds(const std::string& slot, size_t count) {
+    constexpr int kHeaderSize = 25;
+    auto repl_conn = VERIFY_RESULT(StartReplication(slot));
+    std::vector<std::string> ids;
+    const auto deadline = CoarseMonoClock::now() + MonoDelta::FromSeconds(30 * kTimeMultiplier);
+    while (ids.size() < count && CoarseMonoClock::now() < deadline) {
+      SleepFor(MonoDelta::FromMilliseconds(20));
+      SCHECK_EQ(PQconsumeInput(repl_conn.get()), 1, IllegalState, PQerrorMessage(repl_conn.get()));
+      char* buffer = nullptr;
+      int length;
+      while ((length = PQgetCopyData(repl_conn.get(), &buffer, /* async= */ 1)) > 0) {
+        std::unique_ptr<char, decltype(&PQfreemem)> holder(buffer, &PQfreemem);
+        if (buffer[0] == 'w' && buffer[kHeaderSize] == 'I') {
+          ids.emplace_back(
+              buffer + kHeaderSize + kInsertIdOffset, length - kHeaderSize - kInsertIdOffset);
+        }
+      }
+      SCHECK_EQ(length, 0, IllegalState, PQerrorMessage(repl_conn.get()));
+    }
+    return ids;
+  }
+
+  // Creates test_slot, and then changes 1, 2 and 3: 1 is in a table that was truncated since, and 3
+  // in one that was dropped since. dropped_oid is the OID of that table.
+  Result<pgwrapper::PGConn> SetUpSlotWithHiddenTables(PgOid* dropped_oid = nullptr) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_default_replica_identity) = "DEFAULT";
+    RETURN_NOT_OK(SetUpWithParams(3, 1, false, true));
+    auto conn = VERIFY_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+    RETURN_NOT_OK(conn.Execute("CREATE TABLE truncated (id int PRIMARY KEY)"));
+    RETURN_NOT_OK(conn.Execute("CREATE TABLE dropped (id int PRIMARY KEY)"));
+    RETURN_NOT_OK(conn.Execute("CREATE PUBLICATION test_pub FOR TABLE truncated, dropped"));
+    // Fails for the second change.
+    RETURN_NOT_OK(conn.Execute(
+        "CREATE PUBLICATION failing_pub FOR TABLE truncated WHERE (1 / (id - 2) < 1)"));
+    // Takes many seconds for each change, but can be canceled.
+    std::string slow_filter = "id > 0";
+    for (int i = 0; i < 20; ++i) {
+      slow_filter += Format(" AND factorial(id + $0) > 0", 32000 + i);
+    }
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "CREATE PUBLICATION slow_pub FOR TABLE truncated WHERE ($0)", slow_filter));
+    for (const auto* slot : {"test_slot", "stream_slot"}) {
+      RETURN_NOT_OK(conn.FetchFormat(
+          "SELECT * FROM pg_create_logical_replication_slot("
+          "'$0', 'pgoutput', false, false, false, 'HYBRID_TIME')", slot));
+    }
+    if (dropped_oid) {
+      *dropped_oid = VERIFY_RESULT(
+          conn.FetchRow<pgwrapper::PGOid>("SELECT 'dropped'::regclass::oid"));
+    }
+    RETURN_NOT_OK(conn.Execute("INSERT INTO truncated VALUES (1)"));
+    RETURN_NOT_OK(conn.Execute("TRUNCATE truncated"));
+    RETURN_NOT_OK(conn.Execute("INSERT INTO truncated VALUES (2)"));
+    RETURN_NOT_OK(conn.Execute("INSERT INTO dropped VALUES (3)"));
+    // A table in a publication can't be dropped.
+    RETURN_NOT_OK(conn.Execute("ALTER PUBLICATION test_pub DROP TABLE dropped"));
+    RETURN_NOT_OK(conn.Execute("DROP TABLE dropped"));
+    return conn;
   }
 
   // pg_logical_slot_get_changes pins catalog reads to a past time and resets the pin before it
@@ -325,6 +423,108 @@ TEST_F(CDCSDKYsqlQueryApiTest, TestGetChangesInTransactionBlock) {
 TEST_F(CDCSDKYsqlQueryApiTest, TestGetChangesInTransactionBlockWithoutTransactionalDdl) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
   TestGetChangesInTransactionBlock();
+}
+
+// The changes of a table that was truncated or dropped since are returned, also when no cache has
+// the table any more. A walsender always sends them.
+TEST_F(CDCSDKYsqlQueryApiTest, TestChangesOfHiddenTables) {
+  auto conn = ASSERT_RESULT(SetUpSlotWithHiddenTables());
+  const std::vector<std::string> expected{"1", "2", "3"};
+  // A new catalog version clears the table caches.
+  auto clear_table_caches = [&conn] {
+    ASSERT_OK(conn.Execute("CREATE TABLE other (id int)"));
+    ASSERT_OK(conn.Execute("DROP TABLE other"));
+  };
+
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_NO_FATALS(clear_table_caches());
+    ASSERT_EQ(ASSERT_RESULT(PeekIds(&conn)), expected);
+  }
+  ASSERT_NO_FATALS(clear_table_caches());
+  ASSERT_EQ(ASSERT_RESULT(StreamedIds("stream_slot", expected.size())), expected);
+}
+
+// Only a slot function's own conversion of changes sees hidden tables. The caller's other queries
+// don't, whether the function succeeds, fails or is canceled, and also in the same transaction.
+TEST_F(CDCSDKYsqlQueryApiTest, TestHiddenTablesStayHiddenFromCaller) {
+  PgOid dropped_oid = kPgInvalidOid;
+  auto conn = ASSERT_RESULT(SetUpSlotWithHiddenTables(&dropped_oid));
+  auto other_conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  const auto pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+
+  auto look = [dropped_oid](pgwrapper::PGConn* c) -> Result<std::vector<std::string>> {
+    std::vector<std::string> outcomes;
+    RETURN_NOT_OK(c->Execute("SAVEPOINT look"));
+    for (const auto& query : {
+             std::string("SELECT string_agg(id::text, ',') FROM truncated"),
+             std::string("SELECT count(*)::text FROM dropped"),
+             Format("SELECT coalesce(yb_table_properties($0)::text, 'none')", dropped_oid),
+             Format("SELECT coalesce(yb_get_range_split_clause($0), 'none')", dropped_oid),
+             Format("SELECT coalesce(pg_table_size($0)::text, 'none')", dropped_oid)}) {
+      auto result = c->FetchRow<std::string>(query);
+      outcomes.push_back(result.ok() ? *result : result.status().message().ToBuffer());
+      if (!result.ok()) {
+        RETURN_NOT_OK(c->Execute("ROLLBACK TO look"));
+      }
+    }
+    return outcomes;
+  };
+  // A session that never called a slot function.
+  ASSERT_OK(other_conn.Execute("BEGIN"));
+  const auto expected = ASSERT_RESULT(look(&other_conn));
+  ASSERT_OK(other_conn.Execute("COMMIT"));
+  LOG(INFO) << "Expected: " << AsString(expected);
+  ASSERT_EQ(expected[0], "2");
+
+  auto succeed = [&] { ASSERT_EQ(ASSERT_RESULT(PeekIds(&conn)).size(), 3); };
+  auto fail = [&] {
+    const auto result = PeekIds(&conn, "failing_pub");
+    ASSERT_NOK(result);
+    ASSERT_STR_CONTAINS(result.status().ToString(), "division by zero");
+  };
+  auto cancel = [&] {
+    TestThreadHolder threads;
+    threads.AddThreadFunctor([&other_conn, pid] {
+      SleepFor(MonoDelta::FromSeconds(3 * kTimeMultiplier));
+      ASSERT_OK(other_conn.FetchFormat("SELECT pg_cancel_backend($0)", pid));
+    });
+    const auto result = PeekIds(&conn, "slow_pub");
+    threads.JoinAll();
+    ASSERT_NOK(result);
+    ASSERT_EQ(PgsqlError(result.status()), YBPgErrorCode::YB_PG_QUERY_CANCELED);
+  };
+  const std::vector<std::pair<std::string, std::function<void()>>> calls{
+      {"success", succeed}, {"failure", fail}, {"cancel", cancel}};
+  for (const auto& [name, call] : calls) {
+    SCOPED_TRACE(name);
+    ASSERT_NO_FATALS(call());
+    ASSERT_OK(conn.Execute("BEGIN"));
+    ASSERT_EQ(ASSERT_RESULT(look(&conn)), expected);
+    ASSERT_OK(conn.Execute("COMMIT"));
+
+    ASSERT_OK(conn.Execute("BEGIN"));
+    ASSERT_OK(conn.Execute("SAVEPOINT call"));
+    ASSERT_NO_FATALS(call());
+    if (name != "success") {
+      ASSERT_OK(conn.Execute("ROLLBACK TO call"));
+    }
+    ASSERT_EQ(ASSERT_RESULT(look(&conn)), expected);
+    ASSERT_OK(conn.Execute("COMMIT"));
+  }
+
+  // Inside a function.
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION peek_and_look() RETURNS text LANGUAGE plpgsql AS $$"
+      "DECLARE changes int; ids text; BEGIN "
+      "SELECT count(*) INTO changes FROM pg_logical_slot_peek_binary_changes('test_slot', NULL, "
+      "NULL, 'proto_version', '1', 'publication_names', 'test_pub') "
+      "WHERE get_byte(data, 0) = ascii('I'); "
+      "SELECT string_agg(id::text, ',') INTO ids FROM truncated; "
+      "BEGIN EXECUTE 'SELECT * FROM dropped'; EXCEPTION WHEN undefined_table THEN "
+      "RETURN format('%s changes, ids %s, no dropped', changes, ids); END; "
+      "RETURN 'dropped is visible'; END $$"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SELECT peek_and_look()")),
+            "3 changes, ids 2, no dropped");
 }
 
 }  // namespace cdc

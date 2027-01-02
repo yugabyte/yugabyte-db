@@ -3167,7 +3167,9 @@ YbcStatus YBCPgGetCDCConsistentChanges(
     if (row_message_pb.has_table_id()) {
       const PgObjectId table_id(row_message_pb.table_id());
       YbcPgTableDesc tableDesc = nullptr;
-      auto s = pgapi->GetTableDesc(table_id, &tableDesc);
+      // The table may have been dropped or rewritten since. A slot function has no historical read
+      // context set here, unlike a walsender.
+      auto s = pgapi->GetTableDesc(table_id, &tableDesc, master::IncludeHidden::kTrue);
       if (!s.ok()) {
         return ToYBCStatus(s);
       }

@@ -1240,14 +1240,15 @@ Status PgApiImpl::NewDropDBSequences(PgOid database_oid, PgStatement** handle) {
       std::make_unique<PgDropDBSequences>(pg_session_, database_oid), handle);
 }
 
-Status PgApiImpl::GetTableDesc(const PgObjectId& table_id, PgTableDesc **handle) {
+Status PgApiImpl::GetTableDesc(
+    const PgObjectId& table_id, PgTableDesc **handle, master::IncludeHidden include_hidden) {
   // First read from memory context.
   const auto hash_id = hash_value(table_id);
   *handle = GetTabledescFromCurrentPgMemctx(hash_id);
 
   // Read from environment.
   if (!*handle) {
-    auto result = VERIFY_RESULT(pg_session_->LoadTable(table_id));
+    auto result = VERIFY_RESULT(pg_session_->LoadTable(table_id, include_hidden));
     AddToCurrentPgMemctx(hash_id, result);
     *handle = result.get();
   }

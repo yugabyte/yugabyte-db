@@ -374,7 +374,8 @@ class PgApiImpl {
   Status ExecTruncateTable(PgStatement *handle);
 
   Status GetTableDesc(const PgObjectId& table_id,
-                      PgTableDesc **handle);
+                      PgTableDesc **handle,
+                      master::IncludeHidden include_hidden = master::IncludeHidden::kFalse);
 
   Result<tserver::PgListClonesResponsePB> GetDatabaseClones();
 

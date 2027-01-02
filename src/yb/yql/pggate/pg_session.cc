@@ -753,15 +753,17 @@ Result<PgTableDescPtr> PgSession::DoLoadTable(
   return table;
 }
 
-Result<PgTableDescPtr> PgSession::LoadTable(const PgObjectId& table_id) {
+Result<PgTableDescPtr> PgSession::LoadTable(
+    const PgObjectId& table_id, master::IncludeHidden include_hidden) {
   VLOG(3) << "Loading table descriptor for " << table_id;
   // When loading table description and yb_read_time/historical_read_context_ is set, return the
   // table properties even if the table is hidden. For instance, this is required for succesful
   // return of yb_table_properties() when yb_read_time/historical_read_context_ is set and the table
   // was hidden at that time.
-  master::IncludeHidden include_hidden =
-      master::IncludeHidden(yb_read_time != 0 || historical_read_context_.has_value());
-  return DoLoadTable(table_id, /* fail_on_cache_hit */ false, include_hidden);
+  return DoLoadTable(
+      table_id, /* fail_on_cache_hit */ false,
+      master::IncludeHidden(
+          include_hidden || yb_read_time != 0 || historical_read_context_.has_value()));
 }
 
 void PgSession::InvalidateTableCache(
