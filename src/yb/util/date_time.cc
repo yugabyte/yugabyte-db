@@ -130,13 +130,13 @@ Result<string> GetTimezone(string timezoneID) {
    */
   // [+/-]0830 is not supported by ICU TimeZone or Posixtime so need to do some extra work
   std::smatch m;
-  std::regex rgx = regex("(?:\\+|-)(\\d{2})(\\d{2})");
+  std::regex rgx = regex("(\\+|-)(\\d{2})(\\d{2})");
   if (timezoneID.empty()) {
     return GetSystemTimezone();
   } else if (timezoneID == "z" || timezoneID == "Z") {
     timezoneID = "GMT";
   } else if (std::regex_match(timezoneID, m , rgx)) {
-    return m.str(1) + ":" + m.str(2);
+    return m.str(1) + m.str(2) + ":" + m.str(3);
   } else if (timezoneID.at(0) == '+' || timezoneID.at(0) == '-' ||
              timezoneID.substr(0, 3) == "UTC") {
     return timezoneID;

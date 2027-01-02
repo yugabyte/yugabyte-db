@@ -153,6 +153,12 @@ void ExpectNamedZoneMatchesOffset(const std::string& zone, const std::string& of
   ASSERT_EQ(from_named, from_offset) << zone << " should resolve to offset " << offset;
 }
 
+void ExpectSameInstant(const std::string& lhs, const std::string& rhs) {
+  const auto from_lhs = ASSERT_RESULT(DateTime::TimestampFromString(lhs));
+  const auto from_rhs = ASSERT_RESULT(DateTime::TimestampFromString(rhs));
+  ASSERT_EQ(from_lhs, from_rhs) << lhs << " and " << rhs << " should be the same instant";
+}
+
 } // namespace
 
 // Regression test for #32549: GetSystemTimezone() (via SystemTimezone()) must format a negative
@@ -176,6 +182,16 @@ TEST_F(DateTimeTest, GetTimezoneFormatsNamedZoneOffset) {
   ExpectNamedZoneMatchesOffset("America/New_York", "-05:00");   // negative whole-hour
   ExpectNamedZoneMatchesOffset("Asia/Kolkata", "+05:30");       // positive half-hour
   ExpectNamedZoneMatchesOffset("Asia/Kathmandu", "+05:45");     // positive 45-minute
+}
+
+// An offset without a colon ([+-]HHMM, the RFC 822 form) must keep its sign: "-0800" is
+// UTC-08:00, not UTC+08:00.
+TEST_F(DateTimeTest, TimestampFromStringKeepsSignOfOffsetWithoutColon) {
+  ExpectSameInstant("2021-01-01 12:00:00-0800", "2021-01-01 12:00:00-08:00");
+  ExpectSameInstant("2021-01-01 12:00:00-0330", "2021-01-01 12:00:00-03:30");
+  ExpectSameInstant("2021-01-01 12:00:00+0530", "2021-01-01 12:00:00+05:30");
+  ExpectSameInstant("2021-01-01T12:00:00.123-0800", "2021-01-01T12:00:00.123-08:00");
+  ExpectSameInstant("2021-01-01 12:00:00-0800", "2021-01-01 20:00:00+00:00");
 }
 
 } // namespace util
