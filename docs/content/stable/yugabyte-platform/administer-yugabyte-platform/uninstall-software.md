@@ -107,7 +107,15 @@ You can remove YugabyteDB components and configuration from on-premises provider
 
 1. If node exporter exists, perform the following steps:
 
-    1. Stop the node exporter service using the following command:
+    1. Stop the node exporter service.
+
+        For the user-level unit (YugabyteDB Anywhere v2026.2.0.0 and later), run the following command. Refer to [Node exporter](../../security/enable-encryption-in-transit/#node-exporter).
+
+        ```sh
+        sudo -u yugabyte XDG_RUNTIME_DIR=/run/user/$(id -u yugabyte) systemctl --user stop node_exporter
+        ```
+
+        For the system unit used by earlier releases, run the following command:
 
         ```sh
         sudo systemctl stop node_exporter
