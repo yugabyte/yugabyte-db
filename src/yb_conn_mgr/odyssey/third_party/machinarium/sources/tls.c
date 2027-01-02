@@ -946,9 +946,13 @@ int mm_tls_read(mm_io_t *io, char *buf, int size)
 }
 
 /*
- * YB: build the server context once at startup, as the postmaster does, so
- * settings be_tls_init() rejects stop conn mgr from starting rather than fail
- * every client handshake. Worker threads still build their own lazily.
+ * YB: check that be_tls_init() accepts obj's settings by building a server
+ * context from them. Conn mgr does this at startup, so that bad settings stop
+ * it from starting as they do the postmaster, and on config reload, so that it
+ * can keep the previous settings rather than fail every client handshake.
+ *
+ * The context is not kept: no client uses obj yet, and worker threads build
+ * their own lazily.
  */
 MACHINE_API int yb_machine_tls_validate_server_context(machine_tls_t *obj,
 						       char *err, int err_len)
@@ -964,6 +968,16 @@ MACHINE_API int yb_machine_tls_validate_server_context(machine_tls_t *obj,
 	if (mm_tls_get_context(&io, 0) == NULL) {
 		mm_snprintf(err, err_len, "%s", io.tls_error_msg);
 		return -1;
+	}
+
+	mm_tls_ctx_t **link = &mm_self->server_tls_ctx;
+	while (*link != NULL && (*link)->key != io.tls)
+		link = &(*link)->next;
+	if (*link != NULL) {
+		mm_tls_ctx_t *ctx_container = *link;
+		*link = ctx_container->next;
+		SSL_CTX_free(ctx_container->tls_ctx);
+		free(ctx_container);
 	}
 	return 0;
 }

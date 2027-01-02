@@ -101,7 +101,9 @@ class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
 
 
   std::shared_ptr<ProcessWrapper> CreateProcessWrapper() override;
-  void UpdateAndReloadConfig();
+
+  void UpdateAndReloadConfig() EXCLUDES(mtx_);
+
   Status StartIfNotStarted();
 
  private:
