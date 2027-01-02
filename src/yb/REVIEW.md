@@ -35,5 +35,5 @@ On a path that runs per request, per row or per applied operation, flag a new mu
 
 ## Flags
 
-- A flag that is read only once, at startup or when an object is created, is declared with `DEFINE_NON_RUNTIME_*`, or its description says what a change at runtime affects.
+- A flag that is read only at startup is declared with `DEFINE_NON_RUNTIME_*`. When a flag is read as each object is created, its description says that a change at runtime affects only new objects.
 - A size that depends on the machine, such as a shard count, is a flag whose default means the computed value: 0, or -1 when 0 is a valid size.
