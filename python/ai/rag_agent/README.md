@@ -55,7 +55,10 @@ export AWS_S3_BUCKET_NAME=
 
 `EMBED_CONCURRENCY` (default 1, max 32) sets how many embedding calls KB ingestion runs at once
 for Bedrock models that take one text per call, such as Titan. OpenAI and Bedrock Cohere
-already send a batch per call and ignore it, and prompt and column embedding never read it. Every worker in an AWS account shares one Bedrock
+already send a batch per call and ignore it, and prompt embedding never reads it. Column embedding
+(`WORKER_TYPE=AUTO_COLUMN_EMBEDDING`) uses it too, and writes vectors back in groups of
+`COLUMN_EMBED_WRITE_BATCH_SIZE` (default 50). A row it marks `FAILED` in
+`dist_rag.column_embedding_progress` stays failed until that progress row is deleted. Every worker in an AWS account shares one Bedrock
 requests-per-minute quota (2,000/min for Titan Text Embeddings v1), so 2-4 is the useful range.
 
 `ENABLE_CONTENT_AWARE_CHUNKING` (default false) chunks uploads by what they contain. A `.txt`

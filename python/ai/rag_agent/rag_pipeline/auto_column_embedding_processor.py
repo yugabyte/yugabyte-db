@@ -14,11 +14,10 @@ so accumulation doesn't depend on a single-row poll loop running fast --
 this buffer just smooths out multiple registrations/poll cycles into fewer,
 larger embed calls.
 
-Real batching requires the OpenAI provider specifically: LangChain's
-BedrockEmbeddings for Titan models loops ``invoke_model`` once per text
-internally (Titan's raw API takes one ``inputText`` per call) -- wrapping
-that in a "batch" buys zero network-call reduction. OpenAIEmbeddings.
-embed_documents() genuinely sends many texts in one HTTP request.
+OpenAI sends a batch in one request. Titan takes one text per call, so its
+rows are embedded by up to ``EMBED_CONCURRENCY`` threads, and each row
+succeeds or fails on its own. Vectors are written back in groups of
+``COLUMN_EMBED_WRITE_BATCH_SIZE``, one transaction per group.
 
 Retry state (attempts/next_retry_at/last_error) lives entirely on the
 ``dist_rag.column_embedding_progress`` row (see RegistrationPoller.
@@ -40,7 +39,9 @@ from db.registration_cache import ColumnEmbeddingRegistration, RegistrationCache
 from db.system_connection_pool import SystemConnectionPool
 from db.source_connection_pool import SourceConnectionPool
 from embeddings import EmbeddingsGenerator
+from embeddings.embed import embed_concurrency_from_env
 from observability import meko_observe
+from rag_pipeline.md_parser import token_limit_overrun
 from rag_pipeline.source_readers import SOURCE_READERS
 from work_queue.registration_poller import ClaimedRow, RegistrationPoller
 
@@ -51,6 +52,7 @@ RETRY_BACKOFF_BASE_SECONDS = float(
     os.getenv("COLUMN_EMBED_RETRY_BACKOFF_BASE_SECONDS", "2")
 )
 PER_TENANT_FLUSH_CAP = int(os.getenv("COLUMN_EMBED_PER_TENANT_FLUSH_CAP", "100"))
+WRITE_BATCH_SIZE = max(1, int(os.getenv("COLUMN_EMBED_WRITE_BATCH_SIZE", "50")))
 
 # Fallback only -- normally every dist_rag.vector_indexes row already
 # carries its own embedding_model_params.model, resolved per-registration by
@@ -132,6 +134,7 @@ class AutoColumnEmbeddingProcessor:
                     embedding_model=params.get("model", FALLBACK_EMBEDDING_MODEL),
                     embedding_model_params=params,
                     ai_provider=registration.ai_provider,
+                    embed_concurrency=embed_concurrency_from_env(),
                 )
                 self._embedders[key] = embedder
             return embedder
@@ -198,8 +201,8 @@ class AutoColumnEmbeddingProcessor:
             self._flush_group(group_items)
 
     def _flush_group(self, group_items: List[_BufferedItem]) -> None:
-        """Flush one vector_index_id group with a single embed_documents()
-        call -- every item here shares the same embedding model."""
+        """Embed and write one vector_index_id group -- every item here
+        shares the same embedding model."""
         registration = group_items[0].claimed_row.registration
         embedder = self._get_embedder(registration)
 
@@ -221,29 +224,41 @@ class AutoColumnEmbeddingProcessor:
             return
 
         try:
-            vectors = embedder.embedder.embed_documents(texts)
+            results = embedder.embed_each(texts)
         except Exception as e:
-            self.logger.error(f"Batch embed call failed for {len(texts)} texts: {e}")
-            for item in read_ok:
-                self._handle_retryable_failure(item, f"embed call failed: {e}")
-            return
+            self.logger.error(f"Embed call failed for {len(texts)} texts: {e}")
+            results = [e] * len(texts)
 
-        if len(vectors) != len(read_ok):
-            # Defensive: a provider that silently drops/reorders items would
-            # otherwise write embeddings to the wrong destination rows.
-            self.logger.error(
-                f"Embedder returned {len(vectors)} vectors for "
-                f"{len(read_ok)} texts; refusing to write, retrying batch"
-            )
-            for item in read_ok:
-                self._handle_retryable_failure(item, "embed count mismatch")
-            return
+        embedded: Dict[str, List[tuple]] = {}
+        for item, result in zip(read_ok, results):
+            if not isinstance(result, Exception):
+                key = str(item.claimed_row.registration.id)
+                embedded.setdefault(key, []).append((item, result))
+            elif token_limit_overrun(result) is not None:
+                # The same text is rejected every time.
+                self._finalize_failure(item, f"text too long to embed: {result}")
+            else:
+                self._handle_retryable_failure(item, f"embed call failed: {result}")
 
-        for item, vector in zip(read_ok, vectors):
-            try:
-                self.registration_poller.finalize_success(item.claimed_row, vector)
-            except Exception as e:
-                self._handle_retryable_failure(item, f"destination write failed: {e}")
+        for pairs in embedded.values():
+            for start in range(0, len(pairs), WRITE_BATCH_SIZE):
+                self._write(pairs[start:start + WRITE_BATCH_SIZE])
+
+    def _write(self, pairs: List[tuple]) -> None:
+        """Write one registration's ``(item, vector)`` pairs. If the group's
+        transaction fails, write the rows one at a time, so only the bad ones
+        are retried and the others aren't embedded again."""
+        try:
+            self.registration_poller.finalize_success_batch(
+                [(item.claimed_row, vector) for item, vector in pairs])
+            return
+        except Exception as e:
+            if len(pairs) == 1:
+                self._handle_retryable_failure(
+                    pairs[0][0], f"destination write failed: {e}")
+                return
+        for pair in pairs:
+            self._write([pair])
 
     def _apply_per_tenant_cap(self, batch: List[_BufferedItem]) -> List[_BufferedItem]:
         """Cap how many of one tenant's rows get processed in a single

@@ -151,6 +151,39 @@ class EmbeddingsGenerator:
         self._log_batch_timing(len(texts), started, workers)
         return vectors
 
+    def embed_each(self, texts):
+        """One entry per text, in order: its vector, or the exception it raised.
+
+        For callers that record each text's outcome separately, so one failed
+        call doesn't discard the vectors the others got. A provider that sends
+        the whole batch in one request has only one outcome to share.
+        """
+        one_text_per_call = (
+            self.ai_provider == AI_PROVIDER_AWS_BEDROCK
+            and self._bedrock_provider() != "cohere")
+        if not one_text_per_call:
+            try:
+                vectors = self.embedder.embed_documents(texts)
+                if len(vectors) != len(texts):
+                    raise ValueError(
+                        f"got {len(vectors)} vectors for {len(texts)} texts")
+                return vectors
+            except Exception as e:
+                return [e] * len(texts)
+
+        def embed(text):
+            try:
+                return self.embedder.embed_documents([text])[0]
+            except Exception as e:
+                return e
+
+        started = time.perf_counter()
+        workers = max(1, min(self.embed_concurrency, len(texts)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(embed, texts))
+        self._log_batch_timing(len(texts), started, workers)
+        return results
+
     def _per_text(self, fn, texts):
         """``fn`` on each text, in input order, and the number of threads used.
 
