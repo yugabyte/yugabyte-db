@@ -551,7 +551,14 @@ TEST_P(YsqlMajorUpgradeRpcsTest, TestTableIds) {
   ASSERT_NO_FATALS(validate_simple_table_id());
   ASSERT_NO_FATALS(validate_catalog_table_id({kOldVersion}));
 
+  // CompleteUpgradeAndValidate kills this tserver soon after its restart in the current version,
+  // which rarely lands before its postmaster sets PR_SET_PDEATHSIG. Make that window wide.
+  auto* mixed_mode_new_tserver = cluster_->tablet_server(kMixedModeTserverNew);
+  mixed_mode_new_tserver->AddExtraFlag("TEST_postmaster_pdeathsig_delay_ms", "1000");
   ASSERT_OK(UpgradeClusterToMixedMode());
+  ASSERT_OK(WaitFor(
+      [mixed_mode_new_tserver] { return mixed_mode_new_tserver->PostmasterPid().ok(); },
+      30s * kTimeMultiplier, "Wait for postmaster.pid"));
   ASSERT_NO_FATALS(validate_simple_table_id());
   ASSERT_NO_FATALS(validate_catalog_table_id({kOldVersion, kNewVersion}));
 
