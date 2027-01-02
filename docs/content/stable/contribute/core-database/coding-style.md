@@ -273,11 +273,11 @@ Put a space on either side of `*` and `&` (but not on both sides).
 Both of the following examples are correct:
 
 ```cpp
-  Status GetSockAddrorTS(const std::string& ts_uuid, Sockaddr* ts_addr);
+  void SetListener(const std::string& name, Listener* listener);  // null removes the listener
 ```
 
 ```cpp
-  Status GetSockAddrForTS(const std::string &ts_uuid, Sockaddr *ts_addr);
+  void SetListener(const std::string &name, Listener *listener);  // null removes the listener
 ```
 
 Similarly, for variable declarations and definitions:
@@ -650,7 +650,8 @@ In new code, use the following utilities rather than the legacy forms that do th
 | The `TPtr` alias from the module's `*_fwd.h`, such as `using LogReaderPtr = std::shared_ptr<LogReader>;` (add one if missing) | `std::shared_ptr<LogReader>` spelled out |
 | Including the owning module's `*_fwd.h` | A hand-written forward declaration of another library's type |
 | `YB_STRONGLY_TYPED_BOOL` from `yb/util/strongly_typed_bool.h` | A bare `bool` parameter |
-| An enum (`YB_DEFINE_ENUM` from `yb/util/enums.h`) for one state, or an `EnumBitSet` for independent options | Several `bool` members or parameters whose combinations are not all valid, a `bool` result next to a `bool*` output, `std::optional<bool>` |
+| An enum, defined with `YB_DEFINE_ENUM` from `yb/util/enums.h` | Several `bool` members or parameters whose combinations are not all valid, a `bool` result next to a `bool*` output, `std::optional<bool>` |
+| `EnumBitSet` from `yb/util/enums.h` | Several independent `bool` options that are passed or stored together |
 | Explicit arguments at the call sites | Default argument values, especially on virtual functions |
 | `YB_STRUCT_TO_STRING` or `YB_FIELDS_TO_STRING` from `yb/util/tostring.h`, in a `ToString` defined in the `.cc` file | A hand-written list of fields in `ToString` |
 | `AsString` | `yb::ToString` |

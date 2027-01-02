@@ -31,7 +31,7 @@ An index alone identifies only a committed operation: an uncommitted one can be 
 
 ## Hot paths
 
-On a path that runs per request, per row or per applied operation, flag a new mutex acquisition (also inside a getter), a clock read, an allocation that is released right away, a copy or decode of an encoded value that could be compared or referenced as is, and work that only a rare case needs. Say who calls the code and how often; without that it is not a finding.
+On a path that runs per request, per row or per applied operation, flag a new mutex acquisition (also inside a getter), a clock read, an allocation that is released right away, a copy or decode of an encoded value that could be compared or referenced as is, and work that only a rare case needs. Say who calls the code and how often. Without that it is not a finding.
 
 ## Flags
 
