@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { buildReadReplicaClusterSizingAndPlacement } from './addReadReplicaClusterPayload';
+import {
+  buildReadReplicaClusterSizingAndPlacement,
+  mapAddReadReplicaClusterPayload
+} from './addReadReplicaClusterPayload';
 
 const cloud = { uuid: 'prov', code: 'aws' };
 const mkContext = (rr?: unknown) =>
@@ -42,5 +45,28 @@ describe('buildReadReplicaClusterSizingAndPlacement', () => {
     const res = buildReadReplicaClusterSizingAndPlacement(mkContext(rr), regions);
     expect(res.placement_spec).toBeDefined();
     expect(res.partitions_spec).toBeUndefined();
+  });
+});
+
+describe('mapAddReadReplicaClusterPayload gflags', () => {
+  const gflagsFor = (customizeRRFlags: boolean, gFlags: unknown[]) =>
+    mapAddReadReplicaClusterPayload(
+      { ...mkContext(), databaseSettings: { customizeRRFlags, gFlags } } as any,
+      regions
+    ).gflags;
+
+  it('omits gflags when not customized, so the primary gflags are copied', () => {
+    expect(gflagsFor(false, [{ Name: 'f', TSERVER: 'v' }])).toBeUndefined();
+  });
+
+  it('sends empty gflags when customized to none', () => {
+    expect(gflagsFor(true, [])).toEqual({ master: {}, tserver: {} });
+  });
+
+  it('sends the tserver gflags when customized', () => {
+    expect(gflagsFor(true, [{ Name: 'f', TSERVER: 'v', MASTER: 'm' }])).toEqual({
+      master: {},
+      tserver: { f: 'v' }
+    });
   });
 });

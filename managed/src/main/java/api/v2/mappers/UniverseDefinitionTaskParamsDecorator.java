@@ -17,6 +17,7 @@ import api.v2.models.UniverseInfo;
 import api.v2.models.UniverseNetworkingSpec;
 import api.v2.models.UniverseSpec;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
@@ -29,6 +30,7 @@ import com.yugabyte.yw.models.helpers.ManagedLoadBalancerState;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.mapstruct.factory.Mappers;
@@ -58,6 +60,26 @@ public abstract class UniverseDefinitionTaskParamsDecorator
         .assignPublicIp(primaryUserIntent.assignPublicIP)
         .assignStaticPublicIp(primaryUserIntent.assignStaticPublicIP)
         .enableIpv6(primaryUserIntent.enableIPV6);
+    setInheritedGFlags(v1UniverseTaskParams, universeSpec);
+  }
+
+  // v2 has no inheritFromPrimary, and the replica's own copy of the primary's gflags can be missing
+  // or stale. Without the primary's gflags here, a client that sends back what it read would clear
+  // them on the replica.
+  private static void setInheritedGFlags(
+      UniverseDefinitionTaskParams v1UniverseTaskParams, UniverseSpec universeSpec) {
+    UserIntent primaryUserIntent = v1UniverseTaskParams.getPrimaryCluster().userIntent;
+    Set<UUID> inheritingClusters =
+        v1UniverseTaskParams.clusters.stream()
+            .filter(GFlagsUtil::areGflagsInheritedFromPrimary)
+            .map(cluster -> cluster.uuid)
+            .collect(Collectors.toSet());
+    for (ClusterSpec clusterSpec : universeSpec.getClusters()) {
+      if (inheritingClusters.contains(clusterSpec.getUuid())) {
+        clusterSpec.setGflags(
+            UserIntentMapper.INSTANCE.specificGFlagsToClusterGFlags(primaryUserIntent));
+      }
+    }
   }
 
   @Override
