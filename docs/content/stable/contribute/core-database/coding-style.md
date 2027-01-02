@@ -252,13 +252,13 @@ Special header files named `..._fwd.h` that forward-declare various classes and 
 
 Typically, in function parameter lists in YugabyteDB, input parameters appear first, followed by output parameters.
 
-However, this rule doesn't apply to parameters that aren't pointers to variables to be assigned to by the functions, but are simply non-const objects that the function calls some methods on that modify its state.
+However, this rule doesn't apply to parameters that aren't variables to be assigned to by the functions, but are simply non-const objects that the function calls some methods on that modify its state.
 
-For example, in the following function it is OK that `writer` is in the middle of the parameter list, because the function is not calling the assignment operator on `*writer` but simply calls some member functions of `*writer` that modify its internal state, even though this is how this particular function produces its output:
+For example, in the following function it is OK that `writer` is in the middle of the parameter list, because the function is not calling the assignment operator on `writer` but simply calls some member functions of `writer` that modify its internal state, even though this is how this particular function produces its output:
 
 ```cpp
 void Tablet::EmitRocksDBMetrics(std::shared_ptr<rocksdb::Statistics> rocksdb_statistics,
-                                JsonWriter* writer,
+                                JsonWriter& writer,
                                 const MetricJsonOptions& opts) {
 ```
 
@@ -273,11 +273,11 @@ Put a space on either side of `*` and `&` (but not on both sides).
 Both of the following examples are correct:
 
 ```cpp
-  Status GetSockAddrorTS(const std::string& ts_uuid, Sockaddr* ts_addr);
+  void SetListener(const std::string& name, Listener* listener);  // null removes the listener
 ```
 
 ```cpp
-  Status GetSockAddrForTS(const std::string &ts_uuid, Sockaddr *ts_addr);
+  void SetListener(const std::string &name, Listener *listener);  // null removes the listener
 ```
 
 Similarly, for variable declarations and definitions:
@@ -290,6 +290,25 @@ Similarly, for variable declarations and definitions:
   int *a = nullptr;
 ```
 
+In new code, pass and store what is never null as a reference, also when the callee modifies it. A pointer parameter or member means that null is a valid value.
+
+When a function or constructor keeps a const reference to its argument after it returns, take the argument as `std::reference_wrapper<const T>` instead of `const T&`. A `const T&` parameter also accepts a temporary, including one created by an implicit conversion, and the stored reference dangles as soon as the full expression ends. `std::reference_wrapper` does not compile with a temporary, and callers pass an ordinary variable as before:
+
+```cpp
+class RowDecoder {
+ public:
+  explicit RowDecoder(std::reference_wrapper<const Schema> schema) : schema_(schema) {}
+
+ private:
+  const Schema& schema_;
+};
+
+RowDecoder decoder(schema);        // OK
+RowDecoder decoder(MakeSchema());  // Does not compile, MakeSchema() returns Schema by value
+```
+
+A non-const `T&` does not need this, because it does not accept temporaries.
+
 ### Pointer vs reference as returned value
 
 When a function never returns `nullptr`, prefer returning references instead of pointers.
@@ -297,12 +316,6 @@ When a function never returns `nullptr`, prefer returning references instead of 
 This has the following advantages:
 
 * It's pretty clear to the user of the function that it would never return `nullptr`, and they don't have to check for it.
-* It works perfectly with YugabyteDB policy to pass read-write arguments as pointers, because the caller will add `&` while passing the result of such function to another call:
-
-    ```cpp
-    DoSomething(..., &GetX());
-    ```
-
 * It's clear that the caller doesn't own the returned reference. We can also avoid cases where ownership is taken by mistake.
 
     Consider the following examples, where `GetP()` returns pointer and `GetR()` returns reference:
@@ -612,6 +625,8 @@ However, the `Result` type is a better way to achieve the same goal, because it 
 Result<int> foo();
 ```
 
+The same applies to functions that cannot fail: return the result (a value, a struct, an enum, or `std::optional`) instead of writing it through an argument. Use an output argument only where returning does not work, such as for a buffer that is reused on a hot path.
+
 ### String formatting
 
 Use the `Format` function to produce formatted strings. Don't use `StringPrintf`.
@@ -646,6 +661,8 @@ In new code, use the following utilities rather than the legacy forms that do th
 | The `TPtr` alias from the module's `*_fwd.h`, such as `using LogReaderPtr = std::shared_ptr<LogReader>;` (add one if missing) | `std::shared_ptr<LogReader>` spelled out |
 | Including the owning module's `*_fwd.h` | A hand-written forward declaration of another library's type |
 | `YB_STRONGLY_TYPED_BOOL` from `yb/util/strongly_typed_bool.h` | A bare `bool` parameter |
+| An enum, defined with `YB_DEFINE_ENUM` from `yb/util/enums.h` | Several `bool` members or parameters whose combinations are not all valid, a `bool` result next to a `bool*` output, `std::optional<bool>` |
+| `EnumBitSet` from `yb/util/enums.h` | Several independent `bool` options that are passed or stored together |
 | Explicit arguments at the call sites | Default argument values, especially on virtual functions |
 | `YB_STRUCT_TO_STRING` or `YB_FIELDS_TO_STRING` from `yb/util/tostring.h`, in a `ToString` defined in the `.cc` file | A hand-written list of fields in `ToString` |
 | `AsString` | `yb::ToString` |

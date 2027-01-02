@@ -24,3 +24,16 @@ In log messages, `Status` messages and `ToString`, binary data in a `std::string
 - Mutex-guarded members carry `GUARDED_BY`; a new `NO_THREAD_SAFETY_ANALYSIS` needs a stated reason.
 - Callbacks, blocking work, and significant allocations (large buffers, or ones proportional to the data) should not run while a lock is held. A small fixed allocation under a lock is fine.
 - Ask who guarantees an object outlives an async continuation that captures it.
+
+## Raft operations
+
+An index alone identifies only a committed operation: an uncommitted one can be replaced by another with the same index. Code that handles operations that may be uncommitted uses `OpId`, or says in a comment why the index is enough.
+
+## Hot paths
+
+On a path that runs per request, per row or per applied operation, flag a new mutex acquisition (also inside a getter), a clock read, an allocation that is released right away, a copy or decode of an encoded value that could be compared or referenced as is, and work that only a rare case needs. Say who calls the code and how often. Without that it is not a finding.
+
+## Flags
+
+- A flag that is read only at startup is declared with `DEFINE_NON_RUNTIME_*`. When a flag is read as each object is created, its description says that a change at runtime affects only new objects.
+- A size that depends on the machine, such as a shard count, is a flag whose default means the computed value: 0, or -1 when 0 is a valid size.
