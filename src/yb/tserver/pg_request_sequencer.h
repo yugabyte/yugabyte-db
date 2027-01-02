@@ -40,7 +40,13 @@ class PgRequestSequencer {
     uint64_t session_id_;
   };
 
+  struct SessionWithGuard {
+    PgClientSession& session;
+    PgSessionGuard& guard;
+  };
+
   using Executor = std::function<void(const Result<PgClientSession&>&)>;
+  using ExecutorWithGuard = std::function<void(const Result<SessionWithGuard>&)>;
 
   struct SequenceNum {
     using SerialNo = uint64_t;
@@ -59,21 +65,17 @@ class PgRequestSequencer {
   Status RegisterForProcessing(
       SequenceNum seq_num, PgSessionGuard& guard, CoarseTimePoint deadline);
   Status Enqueue(SequenceNum seq_num, Executor&& executor, CoarseTimePoint deadline);
+  Status Enqueue(SequenceNum seq_num, ExecutorWithGuard&& executor, CoarseTimePoint deadline);
 
   void ProcessPending(PgClientSession& session);
+  void ProcessPending(SessionWithGuard info);
 
   void Shutdown();
 
-  [[nodiscard]] bool IsProcessingRequiredRegularCheck() const {
-    return DoIsProcessingRequired(true);
-  }
-
-  [[nodiscard]] bool IsProcessingRequired() const {
-    return DoIsProcessingRequired(false);
-  }
+  [[nodiscard]] bool IsProcessingRequiredRegularCheck() const;
+  [[nodiscard]] bool IsProcessingRequired() const;
 
  private:
-  [[nodiscard]] bool DoIsProcessingRequired(bool is_regular_check) const;
   class Impl;
 
   std::unique_ptr<Impl> impl_;
