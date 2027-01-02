@@ -1,4 +1,4 @@
-import { FC, useEffect } from 'react';
+import { FC, lazy, Suspense, useEffect } from 'react';
 import { Tab } from 'react-bootstrap';
 import { browserHistory } from 'react-router';
 import { useQuery } from 'react-query';
@@ -7,7 +7,8 @@ import { RouteComponentProps } from 'react-router-dom';
 
 import { fetchGlobalRunTimeConfigs } from '../../api/admin';
 import { YBTabsPanel, YBTabsWithLinksPanel } from '../panels';
-import { isAvailable, showOrRedirect } from '../../utils/LayoutUtils';
+import { isAvailable, isNotHidden, showOrRedirect } from '../../utils/LayoutUtils';
+import { YBLoadingCircleIcon } from '../common/indicators';
 import { AlertConfigurationContainer } from '../alerts';
 import { UserManagementContainer } from '../users';
 import { RuntimeConfigContainer } from '../advanced';
@@ -18,8 +19,18 @@ import { ApiPermissionMap } from '../../redesign/features/rbac/ApiAndUserPermMap
 import { isRbacEnabled } from '../../redesign/features/rbac/common/RbacUtils';
 import { ContinuousBackup } from '../../redesign/features/continuous-backup/ContinuousBackup';
 import { PlatformHa } from '../../redesign/features/platform-ha/PlatformHa';
+import { AdminTab } from '../../redesign/features/global-header/adminRoutes';
+import { openPlatformLogBundles } from '../../redesign/features/platform-logs/platformLogBundlesStore';
+import { YBButton } from '../../redesign/components';
 
 import './Administration.scss';
+
+const YugawareLogsContainer = lazy(() => import('../yugaware_logs/YugawareLogsContainer'));
+const ReleaseList = lazy(() =>
+  import('../../redesign/features/releases/components/ReleaseList').then(({ NewReleaseList }) => ({
+    default: NewReleaseList
+  }))
+);
 
 // very basic redux store definition, just enough to compile without ts errors
 interface Customer {
@@ -204,6 +215,46 @@ export const Administration: FC<RouteComponentProps<{}, RouteParams>> = ({ param
     );
   };
 
+  const getPlatformLogsTab = () => {
+    return isNotHidden(currentCustomer.data.features, 'main.logs') ? (
+      <Tab
+        eventKey={AdminTab.PLATFORM_LOGS}
+        title="Platform Logs"
+        key={AdminTab.PLATFORM_LOGS}
+        unmountOnExit
+      >
+        <div className="platform-logs-actions">
+          <YBButton
+            variant="secondary"
+            size="large"
+            onClick={openPlatformLogBundles}
+            data-testid="Administration-PlatformLogBundles"
+          >
+            Platform Log Bundles
+          </YBButton>
+        </div>
+        <Suspense fallback={YBLoadingCircleIcon}>
+          <YugawareLogsContainer />
+        </Suspense>
+      </Tab>
+    ) : null;
+  };
+
+  const getReleasesTab = () => {
+    return isNotHidden(currentCustomer.data.features, 'main.releases') ? (
+      <Tab
+        eventKey={AdminTab.RELEASES}
+        title="YugabyteDB Releases"
+        key={AdminTab.RELEASES}
+        unmountOnExit
+      >
+        <Suspense fallback={YBLoadingCircleIcon}>
+          <ReleaseList />
+        </Suspense>
+      </Tab>
+    ) : null;
+  };
+
   return (
     <div>
       <h2 className="content-title">Platform Administration</h2>
@@ -220,6 +271,8 @@ export const Administration: FC<RouteComponentProps<{}, RouteParams>> = ({ param
         {getCustomCACertsTab()}
         {isRuntimeConfigUiEnabled && getAdvancedTab()}
         {isRbacEnabled() && getRbacTab()}
+        {getPlatformLogsTab()}
+        {getReleasesTab()}
       </YBTabsWithLinksPanel>
     </div>
   );

@@ -13,21 +13,25 @@ const { Typography } = mui;
 const { YBModal } = yba;
 
 interface DeleteSupportBundleModalProps {
-  universeUuid: string;
+  /** Null for YBA platform log bundles. */
+  universeUuid: string | null;
   /** The modal is open while a bundle is set. */
   bundle: SupportBundle | null;
   onClose: () => void;
+  onDeleted?: (bundleUuid: string) => void;
 }
 
 export const DeleteSupportBundleModal = ({
   universeUuid,
   bundle,
-  onClose
+  onClose,
+  onDeleted
 }: DeleteSupportBundleModalProps) => {
   const { t } = useTranslation('translation', {
     keyPrefix: 'universeActions.supportBundleV2.deleteModal'
   });
   const { t: tCommon } = useTranslation('translation', { keyPrefix: 'common' });
+  const context = universeUuid ? undefined : 'platform';
   const toast = useYBToast();
   const deleteBundle = useDeleteSupportBundleV2(universeUuid);
 
@@ -38,10 +42,12 @@ export const DeleteSupportBundleModal = ({
     }
     deleteBundle.mutate(bundleUuid, {
       onSuccess: () => {
-        toast.success(t('success'));
+        toast.success(t('success', { context }));
+        onDeleted?.(bundleUuid);
         onClose();
       },
-      onError: (error) => handleServerError(error as AxiosError, { customErrorLabel: t('failed') })
+      onError: (error) =>
+        handleServerError(error as AxiosError, { customErrorLabel: t('failed', { context }) })
     });
   };
 
@@ -50,7 +56,7 @@ export const DeleteSupportBundleModal = ({
       open={!!bundle}
       onClose={onClose}
       onSubmit={onSubmit}
-      title={t('title')}
+      title={t('title', { context })}
       submitLabel={t('submit')}
       cancelLabel={tCommon('cancel')}
       size="xs"

@@ -17,10 +17,12 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Named after its creation date, which the server sets when the bundle is requested. */
 export const getSupportBundleName = (bundle: SupportBundle): string => {
+  // Only bundles of the YBA platform itself carry a customer.
+  const prefix = bundle.info?.customer_uuid ? 'platform-logs' : 'support-bundle';
   const timestamp = bundle.info?.creation_date ?? bundle.spec?.end_date;
   return timestamp
-    ? `support-bundle-${moment(timestamp).format('YYYY-MM-DD-HHmm')}`
-    : `support-bundle-${(bundle.info?.uuid ?? '').slice(0, 8)}`;
+    ? `${prefix}-${moment(timestamp).format('YYYY-MM-DD-HHmm')}`
+    : `${prefix}-${(bundle.info?.uuid ?? '').slice(0, 8)}`;
 };
 
 export const getDaysUntilExpiry = (expirationDate: string | null | undefined, now: Date) => {

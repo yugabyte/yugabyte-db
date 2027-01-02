@@ -17,7 +17,7 @@ import InfoNewIcon from '@app/redesign/assets/approved/info-new.svg';
 import AlertIcon from '@app/redesign/assets/approved/alert.svg';
 
 import { getSensitiveComponents } from '../model/bundleDisplay';
-import { downloadSupportBundle } from '../supportBundleApi';
+import { downloadSupportBundle, downloadYbaSupportBundle } from '../supportBundleApi';
 
 const { styled, Box, Typography, useTheme } = mui;
 const { YBModal } = yba;
@@ -75,7 +75,8 @@ const RadioSlot = styled(Box)({
 });
 
 interface ShareBundleModalProps {
-  universeUuid: string;
+  /** Null for YBA platform log bundles. */
+  universeUuid: string | null;
   /** The modal is open while a bundle is set. */
   bundle: SupportBundle | null;
   onClose: () => void;
@@ -98,8 +99,11 @@ export const ShareBundleModal = ({ universeUuid, bundle, onClose }: ShareBundleM
     onClose();
   };
   const onSubmit = () => {
-    if (bundle?.info?.uuid) {
-      downloadSupportBundle(universeUuid, bundle.info.uuid, true);
+    const bundleUuid = bundle?.info?.uuid;
+    if (bundleUuid && universeUuid) {
+      downloadSupportBundle(universeUuid, bundleUuid, true);
+    } else if (bundleUuid) {
+      downloadYbaSupportBundle(bundleUuid);
     }
     handleClose();
   };

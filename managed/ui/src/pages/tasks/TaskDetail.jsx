@@ -4,8 +4,8 @@ import { Component, Suspense, lazy } from 'react';
 import { YBLoadingCircleIcon } from '../../components/common/indicators';
 // import { TaskDetailContainer } from '../../components/tasks';
 
-const TaskDetailContainer = lazy(() =>
-  import('../../components/tasks/TaskDetail/TaskDetailContainer')
+const TaskDetailContainer = lazy(
+  () => import('../../components/tasks/TaskDetail/TaskDetailContainer')
 );
 
 export default class TaskDetail extends Component {
@@ -13,7 +13,8 @@ export default class TaskDetail extends Component {
     return (
       <div>
         <Suspense fallback={YBLoadingCircleIcon}>
-          <TaskDetailContainer />
+          {/* The container loads its task on mount only, so another task needs a new instance. */}
+          <TaskDetailContainer key={this.props.params.taskUUID} />
         </Suspense>
       </div>
     );

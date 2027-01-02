@@ -138,7 +138,7 @@ describe('SupportBundlesModal', () => {
         entities: [
           bundle(offset === 0 ? 'first-page' : 'second-page', SupportBundleStatus.Success)
         ],
-        total_count: 30
+        total_count: 11
       })
     );
     renderModal();
@@ -150,12 +150,12 @@ describe('SupportBundlesModal', () => {
   });
 
   it('goes back to the last page when the page shown empties', async () => {
-    // 30 bundles until the second page's bundles are deleted; then 25, which fit on one page.
+    // 11 bundles until the second page's bundle is deleted; then 10, which fit on one page.
     api.pageListSupportBundles.mockImplementation((_universeUuid, { offset }) =>
       Promise.resolve(
         offset === 0
-          ? { entities: [bundle('first-page', SupportBundleStatus.Success)], total_count: 30 }
-          : { entities: [], total_count: 25 }
+          ? { entities: [bundle('first-page', SupportBundleStatus.Success)], total_count: 11 }
+          : { entities: [], total_count: 10 }
       )
     );
     renderModal();

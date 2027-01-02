@@ -1,4 +1,5 @@
 import axios from 'axios';
+import Cookies from 'js-cookie';
 
 import { ROOT_URL } from '@app/config';
 import {
@@ -107,6 +108,25 @@ export const downloadSupportBundle = (
     ? v2DownloadPath(universeUUID, bundleUUID)
     : `${v1BasePath(universeUUID)}/${bundleUUID}/download`;
   window.open(downloadUrl, '_blank');
+};
+
+/**
+ * Download a completed YBA platform log bundle, which belongs to no universe.
+ *
+ * The browser makes this request itself and can only authenticate it with cookies. The session
+ * token isn't always in one (the UI sends it as a header), so it is copied into a cookie first.
+ */
+export const downloadYbaSupportBundle = (bundleUUID: string) => {
+  const authToken = localStorage.getItem('authToken');
+  if (authToken) {
+    Cookies.set('authToken', authToken, { secure: window.location.protocol === 'https:' });
+  }
+  const customerUUID = localStorage.getItem('customerId');
+  const v2RootUrl = ROOT_URL.replace('/api/v1', '/api/v2');
+  window.open(
+    `${v2RootUrl}/customers/${customerUUID}/support-bundles/yba/${bundleUUID}/download`,
+    '_blank'
+  );
 };
 
 /**
