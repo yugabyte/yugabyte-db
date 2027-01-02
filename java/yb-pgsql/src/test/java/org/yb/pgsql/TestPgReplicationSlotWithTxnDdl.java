@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -863,6 +864,35 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     assertMessages(expectedResult, result);
 
     stream.close();
+    conn.close();
+  }
+
+  // The lookup of a slot skips tables that are deleted meanwhile, but a dropped slot must still be
+  // reported.
+  @Test
+  public void streamingFromDroppedSlotFails() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("CREATE PUBLICATION pub FOR TABLE t1");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("DROP PUBLICATION pub");
+      stmt.execute("DROP TABLE t1");
+      stmt.execute("SELECT pg_drop_replication_slot('test_slot')");
+    }
+
+    try {
+      startStream(replConnection, "test_slot", "pub");
+      fail("Streaming from a dropped slot succeeded");
+    } catch (SQLException e) {
+      assertTrue(e.getMessage(),
+          e.getMessage().contains("replication slot \"test_slot\" does not exist"));
+    }
     conn.close();
   }
 

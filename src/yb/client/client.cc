@@ -118,6 +118,7 @@
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/strongly_typed_bool.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/tsan_util.h"
 
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
@@ -1891,6 +1892,7 @@ Result<CDCSDKStreamInfo> YBClient::GetCDCStream(
 
   GetCDCStreamResponsePB resp;
   CALL_SYNC_LEADER_MASTER_RPC_EX(Replication, req, resp, GetCDCStream);
+  TEST_SYNC_POINT("YBClient::GetCDCStream:AfterStreamRead");
 
   if (replica_identities) {
     replica_identities->reserve(resp.stream().replica_identity_map_size());
@@ -1904,7 +1906,21 @@ Result<CDCSDKStreamInfo> YBClient::GetCDCStream(
                                << " of replication slot " << replication_slot_name;
         continue;
       }
-      auto table_info = VERIFY_RESULT(GetYBTableInfoById(entry.first, true /* include_hidden */));
+      auto table_info_result = GetYBTableInfoById(entry.first, true /* include_hidden */);
+      if (!table_info_result.ok() && table_info_result.status().IsNotFound() &&
+          master::MasterError(table_info_result.status()) ==
+              master::MasterErrorPB::OBJECT_NOT_FOUND) {
+        // The table is deleted but the response above does not list it in dropped_table_id: it
+        // was deleted after the response was read, or the master has not yet added it to
+        // dropped_table_id. The response can then lack the table that replaced it, so skipping
+        // this one could leave its PG table with no replica identity. Ask for a retry instead; a
+        // later response lists the table in dropped_table_id. NotFound would make callers report
+        // that the replication slot does not exist.
+        return STATUS_FORMAT(
+            TryAgain, "Table $0 of replication slot $1 was deleted while the slot was read",
+            entry.first, replication_slot_name);
+      }
+      auto table_info = VERIFY_RESULT(std::move(table_info_result));
 
       const auto pg_table_id = table_info.pg_table_id;
       auto table_oid = VERIFY_RESULT(
