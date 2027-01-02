@@ -64,6 +64,11 @@ class OciCreateInstancesMethod(CreateInstancesMethod):
             default=None,
             help="OCI Instance Configuration OCID for launched instances."
         )
+        self.parser.add_argument(
+            "--capacity_reservation",
+            default=None,
+            help="OCI capacity reservation OCID to launch the instance into."
+        )
 
     def run_create_instance(self, args):
         if args.ssh_user is not None:
@@ -152,6 +157,11 @@ class OciReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
                                       "from the image, as a forced VM image upgrade does.")
 
     def _mount_root_volume(self, host_info, image_id):
+        reservation = host_info.get("capacity_reservation")
+        if reservation:
+            # The replacement restarts the instance, so it joins the reservation allocated for
+            # this upgrade before the swap, unless it is already in another reservation.
+            self.cloud.set_capacity_reservation(host_info, reservation)
         self.cloud.replace_boot_volume(
             host_info, image_id, force=host_info.get("force_replacement", False))
 
@@ -166,6 +176,7 @@ class OciReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
     def _host_info_with_current_root_volume(self, args, host_info):
         args.private_ip = host_info["private_ip"]
         host_info["force_replacement"] = getattr(args, "force_replacement", False)
+        host_info["capacity_reservation"] = getattr(args, "capacity_reservation", None)
         return (host_info, None)
 
 
@@ -452,13 +463,18 @@ class OciChangeInstanceTypeMethod(ChangeInstanceTypeMethod):
             "--memory_in_gbs", type=float, default=None,
             help="Memory in GBs for Flex shapes."
         )
+        self.parser.add_argument(
+            "--capacity_reservation", default=None,
+            help="OCI capacity reservation OCID to place the resized instance in."
+        )
 
     def _change_instance_type(self, args, host_info):
         self.cloud.change_instance_type(
             host_info,
             args.instance_type,
             ocpus=getattr(args, 'ocpus', None),
-            memory_in_gbs=getattr(args, 'memory_in_gbs', None)
+            memory_in_gbs=getattr(args, 'memory_in_gbs', None),
+            capacity_reservation=getattr(args, 'capacity_reservation', None)
         )
 
     def _host_info(self, args, host_info):
@@ -496,6 +512,10 @@ class OciResumeInstancesMethod(AbstractInstancesMethod):
             "--node_ip", default=None,
             help="The IP of the instance to resume."
         )
+        self.parser.add_argument(
+            "--capacity_reservation", default=None,
+            help="OCI capacity reservation OCID to start the instance in."
+        )
 
     def callback(self, args):
         self.update_extra_vars_with_args(args)
@@ -507,7 +527,8 @@ class OciResumeInstancesMethod(AbstractInstancesMethod):
                 host_info = host_info[0] if host_info else None
             if host_info:
                 server_ports = self.get_server_ports_to_check(args)
-                self.cloud.start_instance(host_info, server_ports)
+                self.cloud.start_instance(
+                    host_info, server_ports, getattr(args, 'capacity_reservation', None))
                 return
         raise YBOpsRuntimeError("Instance {} not found".format(args.search_pattern))
 

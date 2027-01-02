@@ -93,6 +93,10 @@ public class ResizeNode extends UpgradeTaskBase {
     if (confGetter.getGlobalConf(GlobalConfKeys.ociFailFastMultiVolumeInstanceTypeChange)) {
       validateOciInstanceTypeChangeVolumes(universe);
     }
+    validateOciCapacityReservationInstanceTypes(
+        universe,
+        calclulateNodesToApply().instanceChangingNodes,
+        CapacityReservationUtil.OperationType.RESIZE);
   }
 
   private void validateOciInstanceTypeChangeVolumes(Universe universe) {

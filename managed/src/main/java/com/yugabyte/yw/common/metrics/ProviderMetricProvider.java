@@ -32,7 +32,8 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class ProviderMetricProvider implements MetricsProvider {
   private static final Set<Common.CloudType> CAPACITY_RESERVATION_TYPES =
-      Set.of(Common.CloudType.aws, Common.CloudType.azu, Common.CloudType.gcp);
+      Set.of(
+          Common.CloudType.aws, Common.CloudType.azu, Common.CloudType.gcp, Common.CloudType.oci);
 
   @Inject RuntimeConfGetter confGetter;
 

@@ -9,6 +9,7 @@ import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
+import com.yugabyte.yw.common.utils.CapacityReservationUtil;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -200,8 +201,11 @@ public class RollbackEditUniverse extends EditUniverseTaskBase {
 
       // Force-release before restore: DeleteCapacityReservation reads current details; restore
       // would drop failed-edit CapacityReservationState while cloud reservations may remain.
-      if (universe.getUniverseDetails().getCapacityReservationState() != null
-          && !universe.getUniverseDetails().getCapacityReservationState().isEmpty()) {
+      // It would also drop a region the failed edit added, where OCI may hold an untracked
+      // reservation.
+      if ((universe.getUniverseDetails().getCapacityReservationState() != null
+              && !universe.getUniverseDetails().getCapacityReservationState().isEmpty())
+          || !CapacityReservationUtil.getOciProviders(universe).isEmpty()) {
         createDeleteCapacityReservationTask(false /* deleteOnlyIfFullyUtilized */);
       }
 
