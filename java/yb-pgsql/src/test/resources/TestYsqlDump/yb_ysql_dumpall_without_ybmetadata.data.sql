@@ -102,8 +102,8 @@ CREATE TABLESPACE tsp_unused OWNER yugabyte_test LOCATION '' WITH (replica_place
 
 \restrict test
 
--- Dumped from database version 19devel-YB-2.31.0.1900-b0
--- Dumped by ysql_dump version 19devel-YB-2.31.0.1900-b0
+-- Dumped from database version 19.0-YB-2.33.0.0-b0
+-- Dumped by ysql_dump version 19.0-YB-2.33.0.0-b0
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -135,8 +135,8 @@ SET row_security = off;
 
 \restrict test
 
--- Dumped from database version 19devel-YB-2.31.0.1900-b0
--- Dumped by ysql_dump version 19devel-YB-2.31.0.1900-b0
+-- Dumped from database version 19.0-YB-2.33.0.0-b0
+-- Dumped by ysql_dump version 19.0-YB-2.33.0.0-b0
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -166,8 +166,8 @@ SET row_security = off;
 
 \restrict test
 
--- Dumped from database version 19devel-YB-2.31.0.1900-b0
--- Dumped by ysql_dump version 19devel-YB-2.31.0.1900-b0
+-- Dumped from database version 19.0-YB-2.33.0.0-b0
+-- Dumped by ysql_dump version 19.0-YB-2.33.0.0-b0
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -229,8 +229,8 @@ COMMENT ON DATABASE system_platform IS 'system database for YugaByte platform';
 
 \restrict test
 
--- Dumped from database version 19devel-YB-2.31.0.1900-b0
--- Dumped by ysql_dump version 19devel-YB-2.31.0.1900-b0
+-- Dumped from database version 19.0-YB-2.33.0.0-b0
+-- Dumped by ysql_dump version 19.0-YB-2.33.0.0-b0
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;

@@ -4,8 +4,8 @@
 
 \restrict test
 
--- Dumped from database version 19devel-YB-2.31.0.1900-b0
--- Dumped by ysql_dump version 19devel-YB-2.31.0.1900-b0
+-- Dumped from database version 19.0-YB-2.33.0.0-b0
+-- Dumped by ysql_dump version 19.0-YB-2.33.0.0-b0
 
 SET yb_binary_restore = true;
 SET yb_ignore_pg_class_oids = false;
