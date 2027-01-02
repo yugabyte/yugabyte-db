@@ -38,6 +38,13 @@ import { regionsByProviderFromPlacements } from '../../helpers/placementsByProvi
 import { CloudIconBox } from '../../helpers/CloudIconBox';
 import { getNodeCount } from '../../CreateUniverseUtils';
 import { ResilienceType } from '../resilence-regions/dtos';
+import {
+  CrossProviderBanner,
+  InstanceCatalog,
+  InstanceCatalogLoader,
+  toProviderCapacity
+} from '../../helpers/CrossProviderCapacity';
+import { buildBanner } from '../../helpers/crossProviderValidation';
 import { ConfigureInstancesModal } from './ConfigureInstancesModal';
 import { ProviderInstanceSummaryCard } from './ProviderInstanceSummaryCard';
 import { InstanceSettingProps, InstanceSettingsViewMode } from './dtos';
@@ -81,6 +88,7 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
   const prevDedicatedRef = useRef(useDedicatedNodes);
 
   const [bannerOpen, setBannerOpen] = useState(true);
+  const [catalog, setCatalog] = useState<InstanceCatalog>({});
   const [modal, setModal] = useState<ModalState>({
     open: false,
     viewMode: 'tserverOnly'
@@ -106,6 +114,12 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
     useDedicatedNodes
   );
 
+  const crossProviderBanner = (master: boolean) =>
+    buildBanner(
+      providers.map((provider) =>
+        toProviderCapacity(provider, instanceByProvider[provider.uuid], undefined, catalog, master)
+      )
+    );
   const azByProvider = Object.fromEntries(
     Object.entries(nodesByProvider).map(([uuid, slice]) => [uuid, slice.availabilityZones])
   );
@@ -135,6 +149,11 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
   const keepMasterSame = providers.every(
     (provider) => instanceByProvider[provider.uuid]?.keepMasterTserverSame ?? true
   );
+  // Master fields are ignored (and their banner hidden) while keep-same is on, even if stale.
+  // shortcut: cores/RAM are unchecked for a provider whose catalog hasn't loaded yet, not awaited.
+  const crossProviderValid =
+    !crossProviderBanner(false) &&
+    !(useDedicatedNodes && !keepMasterSame && crossProviderBanner(true));
   const setKeepMasterSame = (checked: boolean) =>
     saveInstanceByProvider(
       Object.fromEntries(
@@ -153,7 +172,7 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
     forwardRef,
     () => ({
       onNext: async () => {
-        if (!allReady) return false;
+        if (!allReady || !crossProviderValid) return false;
         moveToNextPage();
         return true;
       },
@@ -167,6 +186,7 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
     }),
     [
       allReady,
+      crossProviderValid,
       moveToNextPage,
       moveToPreviousPage,
       setActiveStep,
@@ -314,39 +334,46 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
   const renderConfiguredCards = (
     viewMode: Extract<InstanceSettingsViewMode, 'tserverOnly' | 'masterOnly'>,
     showMaster: boolean
-  ) => (
-    <>
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-        <Box component="span" sx={{ display: 'inline-flex', width: 24, height: 24 }}>
-          <CheckIcon />
-        </Box>
-        <Typography
-          sx={{ fontSize: '13px', fontWeight: 500, lineHeight: '16px', color: '#097345' }}
-        >
-          {tMulti('aligned')}
-        </Typography>
-      </Box>
-      <Box sx={{ display: 'flex', flexDirection: 'column', gap: '24px', width: '100%' }}>
-        {providers.map((provider) => {
-          const settings = instanceByProvider[provider.uuid];
-          if (!settings) return null;
-          return (
-            <Box
-              key={provider.uuid}
-              onClick={() => openModal(viewMode, provider.uuid)}
-              sx={{ cursor: 'pointer' }}
-            >
-              <ProviderInstanceSummaryCard
-                provider={provider}
-                settings={settings}
-                showMaster={showMaster}
-              />
+  ) => {
+    const banner = crossProviderBanner(viewMode === 'masterOnly');
+    return (
+      <>
+        {banner ? (
+          <CrossProviderBanner banner={banner} />
+        ) : (
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <Box component="span" sx={{ display: 'inline-flex', width: 24, height: 24 }}>
+              <CheckIcon />
             </Box>
-          );
-        })}
-      </Box>
-    </>
-  );
+            <Typography
+              sx={{ fontSize: '13px', fontWeight: 500, lineHeight: '16px', color: '#097345' }}
+            >
+              {tMulti('aligned')}
+            </Typography>
+          </Box>
+        )}
+        <Box sx={{ display: 'flex', flexDirection: 'column', gap: '24px', width: '100%' }}>
+          {providers.map((provider) => {
+            const settings = instanceByProvider[provider.uuid];
+            if (!settings) return null;
+            return (
+              <Box
+                key={provider.uuid}
+                onClick={() => openModal(viewMode, provider.uuid)}
+                sx={{ cursor: 'pointer' }}
+              >
+                <ProviderInstanceSummaryCard
+                  provider={provider}
+                  settings={settings}
+                  showMaster={showMaster}
+                />
+              </Box>
+            );
+          })}
+        </Box>
+      </>
+    );
+  };
 
   const renderMasterSection = () => (
     <YBAccordion
@@ -441,6 +468,17 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
       sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}
       data-testid="multi-provider-instance-settings"
     >
+      {providers.map((provider) => (
+        <InstanceCatalogLoader
+          key={provider.uuid}
+          provider={provider}
+          regions={regionsByProvider[provider.uuid] ?? []}
+          cpuArch={instanceByProvider[provider.uuid]?.arch ?? null}
+          onLoaded={(uuid, types) =>
+            setCatalog((prev) => (prev[uuid] === types ? prev : { ...prev, [uuid]: types }))
+          }
+        />
+      ))}
       {renderTserverSection()}
       {useDedicatedNodes && renderMasterSection()}
 
@@ -450,6 +488,7 @@ export const MultiProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef
         regionsByProvider={regionsByProvider}
         initialByProvider={instanceByProvider}
         viewMode={modal.viewMode}
+        useDedicatedNodes={useDedicatedNodes}
         startProviderUuid={modal.startProviderUuid}
         onClose={() => setModal((prev) => ({ ...prev, open: false }))}
         onCommit={(draft: Record<string, InstanceSettingProps>) => saveInstanceByProvider(draft)}

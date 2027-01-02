@@ -30,6 +30,7 @@ import {
   INSTANCE_TYPE_FIELD,
   MASTER_DEVICE_INFO_FIELD
 } from '@app/redesign/features-v2/universe/create-universe/fields/FieldNames';
+import { InlineCapacityMessage } from '@app/redesign/features-v2/universe/create-universe/helpers/CrossProviderCapacity';
 import { parsePositiveIntegerInput } from '@app/redesign/features-v2/universe/create-universe/helpers/instanceNumericInput';
 
 const menuProps = {
@@ -381,6 +382,7 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({
         <Box>
           {renderDiskIops()}
           {renderThroughput()}
+          <InlineCapacityMessage groups={['iops', 'throughput']} />
         </Box>
       )}
     </Box>

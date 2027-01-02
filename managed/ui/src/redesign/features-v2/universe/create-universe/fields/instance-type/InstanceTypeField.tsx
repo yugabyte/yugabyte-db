@@ -14,6 +14,7 @@ import {
 import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
 import { getDeviceInfoFromInstance } from '@app/redesign/features-v2/universe/create-universe/fields/volume-info/VolumeInfoFieldHelper';
 import { NodeType } from '@app/redesign/utils/dtos';
+import { InlineCapacityMessage } from '@app/redesign/features-v2/universe/create-universe/helpers/CrossProviderCapacity';
 import {
   InstanceType,
   InstanceTypeWithGroup,
@@ -212,6 +213,7 @@ export const InstanceTypeField = ({
                     : undefined
                 }
               />
+              <InlineCapacityMessage groups={['instance']} isMaster={isMaster} />
             </Box>
           </Box>
         );

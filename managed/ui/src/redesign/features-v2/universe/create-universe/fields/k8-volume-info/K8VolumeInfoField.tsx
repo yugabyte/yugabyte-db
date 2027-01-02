@@ -1,4 +1,5 @@
 import { ReactElement, useEffect } from 'react';
+import { InlineCapacityMessage } from '@app/redesign/features-v2/universe/create-universe/helpers/CrossProviderCapacity';
 import { useTranslation } from 'react-i18next';
 import { Controller, useFormContext } from 'react-hook-form';
 import { YBLabel, YBInput, mui } from '@yugabyte-ui-library/core';
@@ -197,6 +198,7 @@ export const K8VolumeInfoField = ({
                 />
               </Box>
             )}
+            <InlineCapacityMessage groups={['volume']} isMaster={isMaster} />
           </Box>
         );
       }}
