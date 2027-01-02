@@ -1973,7 +1973,7 @@ Status QLReadOperation::PopulateResultSet(const std::unique_ptr<qlexpr::QLScanSp
   for (const auto& expr : request_.selected_exprs()) {
     qlexpr::LWExprResult value(&request_.arena());
     RETURN_NOT_OK(EvalExpr(expr, table_row, value.Writer(), &spec->schema()));
-    resultset->AppendColumn(rscol_index, value.Value());
+    RETURN_NOT_OK(resultset->AppendColumn(rscol_index, value.Value()));
     rscol_index++;
   }
 
@@ -1993,7 +1993,7 @@ Status QLReadOperation::EvalAggregate(const QLTableRow& table_row) {
 Status QLReadOperation::PopulateAggregate(const QLTableRow& table_row, QLResultSet *resultset) {
   resultset->AllocateRow();
   for (auto rscol_index : Range(request_.selected_exprs().size())) {
-    resultset->AppendColumn(rscol_index, aggr_result_[rscol_index].Value());
+    RETURN_NOT_OK(resultset->AppendColumn(rscol_index, aggr_result_[rscol_index].Value()));
   }
   return Status::OK();
 }

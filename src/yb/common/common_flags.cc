@@ -106,6 +106,13 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_colocated_tables_with_tablespaces,
 // Replaced by the AutoFlag above.
 DEPRECATE_FLAG(bool, ysql_enable_colocated_tables_with_tablespaces, "11_2026");
 
+// Defined here rather than in pg_wrapper.cc because DocDB reads it too, when it converts the
+// result of a pushed-down expression.
+DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_decimal_infinity_nan, kExternal, false, true,
+    "Enable DECIMAL Infinity and NaN support in YSQL. Writes new DocDB key entry types, and new "
+    "payload bytes under the existing DECIMAL value type, that older versions cannot read; do not "
+    "enable until the cluster is fully upgraded.");
+
 DEFINE_NON_RUNTIME_bool(ysql_enable_pg_per_database_oid_allocator, true,
     "If true, enable per-database PG new object identifier allocator.");
 TAG_FLAG(ysql_enable_pg_per_database_oid_allocator, advanced);

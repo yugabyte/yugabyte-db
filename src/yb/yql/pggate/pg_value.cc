@@ -229,7 +229,8 @@ template <class Value>
 Status DoPgValueToPB(const YbcPgTypeEntity *type_entity,
                      uint64_t datum,
                      bool is_null,
-                     Value* ql_value) {
+                     Value* ql_value,
+                     DatumToYbFn datum_to_yb) {
   if (is_null) {
     SetNull(ql_value);
     return Status::OK();
@@ -238,44 +239,44 @@ Status DoPgValueToPB(const YbcPgTypeEntity *type_entity,
   switch (type_entity->yb_type) {
     case YB_YQL_DATA_TYPE_INT8: {
       int8_t value;
-      type_entity->datum_to_yb(datum, &value, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, nullptr));
       ql_value->set_int8_value(value);
       break;
     }
     case YB_YQL_DATA_TYPE_INT16: {
       int16_t value;
-      type_entity->datum_to_yb(datum, &value, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, nullptr));
       ql_value->set_int16_value(value);
       break;
     }
     case YB_YQL_DATA_TYPE_INT32: {
       int32_t value;
-      type_entity->datum_to_yb(datum, &value, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, nullptr));
       ql_value->set_int32_value(value);
       break;
     }
     case YB_YQL_DATA_TYPE_INT64: {
       int64_t value;
-      type_entity->datum_to_yb(datum, &value, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, nullptr));
       ql_value->set_int64_value(value);
       break;
     }
     case YB_YQL_DATA_TYPE_UINT32: {
       uint32_t value;
-      type_entity->datum_to_yb(datum, &value, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, nullptr));
       ql_value->set_uint32_value(value);
       break;
     }
     case YB_YQL_DATA_TYPE_UINT64: {
       uint64_t value;
-      type_entity->datum_to_yb(datum, &value, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, nullptr));
       ql_value->set_uint64_value(value);
       break;
     }
     case YB_YQL_DATA_TYPE_STRING: {
       char *value;
       int64_t bytes = type_entity->datum_fixed_size;
-      type_entity->datum_to_yb(datum, &value, &bytes);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, &bytes));
       if constexpr (std::is_same_v<Value, QLValuePB>) {
         ql_value->set_string_value(value, bytes);
       } else {
@@ -285,19 +286,19 @@ Status DoPgValueToPB(const YbcPgTypeEntity *type_entity,
     }
     case YB_YQL_DATA_TYPE_BOOL: {
       bool value;
-      type_entity->datum_to_yb(datum, &value, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, nullptr));
       ql_value->set_bool_value(value);
       break;
     }
     case YB_YQL_DATA_TYPE_FLOAT: {
       float value;
-      type_entity->datum_to_yb(datum, &value, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, nullptr));
       ql_value->set_float_value(value);
       break;
     }
     case YB_YQL_DATA_TYPE_DOUBLE: {
       double value;
-      type_entity->datum_to_yb(datum, &value, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, nullptr));
       ql_value->set_double_value(value);
       break;
     }
@@ -305,7 +306,7 @@ Status DoPgValueToPB(const YbcPgTypeEntity *type_entity,
     case YB_YQL_DATA_TYPE_BINARY: {
       uint8_t *value;
       int64_t bytes = type_entity->datum_fixed_size;
-      type_entity->datum_to_yb(datum, &value, &bytes);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, &bytes));
       if constexpr (std::is_same_v<Value, QLValuePB>) {
         ql_value->set_binary_value(value, bytes);
       } else {
@@ -316,7 +317,7 @@ Status DoPgValueToPB(const YbcPgTypeEntity *type_entity,
     case YB_YQL_DATA_TYPE_BSON: {
       uint8_t* value;
       int64_t bytes = type_entity->datum_fixed_size;
-      type_entity->datum_to_yb(datum, &value, &bytes);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, &bytes));
       if constexpr (std::is_same_v<Value, QLValuePB>) {
         ql_value->set_bson_value(value, bytes);
       } else {
@@ -326,13 +327,13 @@ Status DoPgValueToPB(const YbcPgTypeEntity *type_entity,
     }
     case YB_YQL_DATA_TYPE_TIMESTAMP: {
       int64_t value;
-      type_entity->datum_to_yb(datum, &value, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, nullptr));
       ql_value->set_int64_value(value);
       break;
     }
     case YB_YQL_DATA_TYPE_DECIMAL: {
       char* plaintext;
-      type_entity->datum_to_yb(datum, &plaintext, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &plaintext, nullptr));
       util::Decimal yb_decimal(plaintext);
       auto value = yb_decimal.EncodeToComparable();
       if constexpr (std::is_same_v<Value, QLValuePB>) {
@@ -344,7 +345,7 @@ Status DoPgValueToPB(const YbcPgTypeEntity *type_entity,
     }
     case YB_YQL_DATA_TYPE_GIN_NULL: {
       uint8_t value;
-      type_entity->datum_to_yb(datum, &value, nullptr);
+      RETURN_NOT_OK(datum_to_yb(type_entity, datum, &value, nullptr));
       ql_value->set_gin_null_value(value);
       break;
     }
@@ -357,18 +358,26 @@ Status DoPgValueToPB(const YbcPgTypeEntity *type_entity,
 
 } // namespace
 
-Status PgValueToPB(const YbcPgTypeEntity *type_entity,
-                   uint64_t datum,
-                   bool is_null,
-                   QLValuePB* ql_value) {
-  return DoPgValueToPB(type_entity, datum, is_null, ql_value);
+Status DatumToYbInBackend(const YbcPgTypeEntity* type_entity, uint64_t datum, void* ybdata,
+                          int64_t* bytes) {
+  type_entity->datum_to_yb(datum, ybdata, bytes);
+  return Status::OK();
 }
 
 Status PgValueToPB(const YbcPgTypeEntity *type_entity,
                    uint64_t datum,
                    bool is_null,
-                   LWQLValuePB* ql_value) {
-  return DoPgValueToPB(type_entity, datum, is_null, ql_value);
+                   QLValuePB* ql_value,
+                   DatumToYbFn datum_to_yb) {
+  return DoPgValueToPB(type_entity, datum, is_null, ql_value, datum_to_yb);
+}
+
+Status PgValueToPB(const YbcPgTypeEntity *type_entity,
+                   uint64_t datum,
+                   bool is_null,
+                   LWQLValuePB* ql_value,
+                   DatumToYbFn datum_to_yb) {
+  return DoPgValueToPB(type_entity, datum, is_null, ql_value, datum_to_yb);
 }
 
 }  // namespace pggate

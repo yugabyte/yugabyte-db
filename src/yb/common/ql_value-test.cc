@@ -19,6 +19,8 @@
 
 #include "yb/common/ql_value.h"
 
+#include "yb/util/decimal.h"
+#include "yb/util/format.h"
 #include "yb/util/result.h"
 #include "yb/util/slice.h"
 #include "yb/util/test_macros.h"
@@ -111,6 +113,41 @@ TEST_F(QLValueTest, FrozenCollectionUuidOrderMatchesOldOperatorLess) {
           << lhs.ToString() << " vs " << rhs.ToString();
     }
   }
+}
+
+// QLValue compares DECIMALs in PostgreSQL order, -Infinity < finite < Infinity < NaN with
+// NaN == NaN, through every Compare overload; finite values keep the byte order they always had.
+TEST_F(QLValueTest, DecimalOrderWithSpecials) {
+  const std::vector<util::Decimal> ascending = {
+      util::Decimal::NegInfinity(), util::Decimal("-1e10"), util::Decimal("-1"),
+      util::Decimal("-0.001"), util::Decimal("0"), util::Decimal("0.001"), util::Decimal("1"),
+      util::Decimal("1e10"), util::Decimal::PosInfinity(), util::Decimal::NaN()};
+
+  auto make = [](const util::Decimal& d) {
+    QLValue value;
+    value.set_decimal_value(d.EncodeToComparable());
+    return value;
+  };
+  auto sign = [](int cmp) { return (cmp > 0) - (cmp < 0); };
+
+  for (size_t i = 0; i < ascending.size(); ++i) {
+    for (size_t j = 0; j < ascending.size(); ++j) {
+      const int expected = sign(static_cast<int>(i) - static_cast<int>(j));
+      const auto lhs = make(ascending[i]);
+      const auto rhs = make(ascending[j]);
+      SCOPED_TRACE(Format("$0 vs $1", ascending[i], ascending[j]));
+      ASSERT_EQ(expected, sign(lhs.CompareTo(rhs)));
+      ASSERT_EQ(expected, sign(Compare(lhs.value(), rhs.value())));
+      ASSERT_EQ(expected, sign(Compare(lhs.value(), rhs)));
+      if (ascending[i].IsFinite() && ascending[j].IsFinite()) {
+        ASSERT_EQ(
+            expected,
+            sign(Slice(lhs.value().decimal_value()).compare(rhs.value().decimal_value())));
+      }
+    }
+  }
+
+  ASSERT_EQ(0, make(util::Decimal::NaN()).CompareTo(make(util::Decimal::NaN())));
 }
 
 } // namespace yb

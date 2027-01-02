@@ -265,7 +265,7 @@ class TSCallExecutor {
       // Convert Postgres result to DocDB
       RETURN_NOT_OK(pggate::PgValueToPB(
           target.second.var_type, datum, is_null,
-          &results->emplace_back(arena).Writer().NewValue()));
+          &results->emplace_back(arena).Writer().NewValue(), &DocPgDatumToData));
     }
     return Status::OK();
   }

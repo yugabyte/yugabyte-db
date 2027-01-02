@@ -22,6 +22,7 @@
 #include "yb/common/ql_value.h"
 #include "yb/common/schema.h"
 
+#include "yb/util/result.h"
 #include "yb/util/status_log.h"
 
 namespace yb::qlexpr {
@@ -53,10 +54,11 @@ const std::shared_ptr<QLType>& QLRow::column_type(const size_t col_idx) const {
   return schema_->column(col_idx).type();
 }
 
-void QLRow::Serialize(const QLClient client, WriteBuffer* buffer) const {
+Status QLRow::Serialize(const QLClient client, WriteBuffer* buffer) const {
   for (size_t col_idx = 0; col_idx < schema_->num_columns(); ++col_idx) {
-    SerializeValue(column_type(col_idx), client, values_[col_idx].value(), buffer);
+    RETURN_NOT_OK(SerializeValue(column_type(col_idx), client, values_[col_idx].value(), buffer));
   }
+  return Status::OK();
 }
 
 Status QLRow::Deserialize(const QLClient client, Slice* data) {
@@ -144,23 +146,24 @@ string QLRowBlock::ToString() const {
   return s;
 }
 
-void QLRowBlock::Serialize(const QLClient client, WriteBuffer* buffer) const {
+Status QLRowBlock::Serialize(const QLClient client, WriteBuffer* buffer) const {
   CHECK_EQ(client, YQL_CLIENT_CQL);
   CQLEncodeLength(rows_.size(), buffer);
   for (const auto& row : rows_) {
-    row.Serialize(client, buffer);
+    RETURN_NOT_OK(row.Serialize(client, buffer));
   }
+  return Status::OK();
 }
 
-std::string QLRowBlock::SerializeToString() const {
+Result<std::string> QLRowBlock::SerializeToString() const {
   WriteBuffer row_data(1024);
-  Serialize(YQL_CLIENT_CQL, &row_data);
+  RETURN_NOT_OK(Serialize(YQL_CLIENT_CQL, &row_data));
   return row_data.ToBuffer();
 }
 
-RefCntSlice QLRowBlock::SerializeToRefCntSlice() const {
+Result<RefCntSlice> QLRowBlock::SerializeToRefCntSlice() const {
   WriteBuffer row_data(1024);
-  Serialize(YQL_CLIENT_CQL, &row_data);
+  RETURN_NOT_OK(Serialize(YQL_CLIENT_CQL, &row_data));
   return row_data.ExtractContinuousBlock(0, row_data.size());
 }
 

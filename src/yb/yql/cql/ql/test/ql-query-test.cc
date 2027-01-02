@@ -1967,7 +1967,7 @@ void AddBindValue(
     CQLMessage::QueryParameters* params) {
   params->flags |= CQLMessage::QueryParameters::kWithValuesFlag;
   WriteBuffer buffer(1024);
-  qlexpr::SerializeValue(type, YQL_CLIENT_CQL, value.value(), &buffer);
+  CHECK_OK(qlexpr::SerializeValue(type, YQL_CLIENT_CQL, value.value(), &buffer));
   params->values.emplace_back().value = buffer.ToBuffer();
 }
 
@@ -2189,8 +2189,8 @@ void verifyJson(std::shared_ptr<qlexpr::QLRowBlock> row_block) {
   ASSERT_OK(jsonb.ToJsonString(&json));
   EXPECT_EQ("{\"a\":1,\"b\":2}", json);
   WriteBuffer buffer(1024);
-  qlexpr::SerializeValue(
-      QLType::Create(DataType::JSONB), YQL_CLIENT_CQL, row.column(1).value(), &buffer);
+  ASSERT_OK(qlexpr::SerializeValue(
+      QLType::Create(DataType::JSONB), YQL_CLIENT_CQL, row.column(1).value(), &buffer));
   int32_t len = 0;
   auto data_str = buffer.ToBuffer();
   Slice data(data_str);

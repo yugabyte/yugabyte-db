@@ -654,7 +654,14 @@ class WriteQueryCompletionCallback {
       auto* ql_write_resp = ql_write_op->response();
       const auto* rowblock = ql_write_op->rowblock();
       SchemaToColumnPBs(rowblock->schema(), ql_write_resp->mutable_column_schemas());
-      rowblock->Serialize(ql_write_req.client(), &context_->sidecars().Start());
+      auto serialize_status =
+          rowblock->Serialize(ql_write_req.client(), &context_->sidecars().Start());
+      if (!serialize_status.ok()) {
+        // E.g. a returned DECIMAL NaN, which YCQL cannot represent. Drop the partial sidecar.
+        context_->sidecars().Reset();
+        SetupErrorAndRespond(get_error(), serialize_status, context_.get());
+        return;
+      }
       ql_write_resp->set_rows_data_sidecar(
           narrow_cast<int32_t>(context_->sidecars().Complete()));
     }

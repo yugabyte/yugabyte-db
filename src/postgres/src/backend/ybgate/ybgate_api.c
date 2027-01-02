@@ -566,6 +566,21 @@ YbgEvalExpr(YbgPreparedExpr expr, YbgExprContext expr_ctx, uint64_t *datum, bool
 	PG_STATUS_OK();
 }
 
+YbgStatus
+YbgDatumToData(const YbcPgTypeEntity *type_entity, uint64_t datum, void *ybdata,
+			   int64_t *bytes)
+{
+	PG_SETUP_ERROR_REPORTING();
+	type_entity->datum_to_yb(datum, ybdata, bytes);
+	PG_STATUS_OK();
+}
+
+void
+YbgSetDecimalInfinityNanEnabledHook(bool (*hook) (void))
+{
+	yb_decimal_infinity_nan_enabled_hook = hook;
+}
+
 /* YB_TODO(Deepthi@yugabyte)
  * - Postgres 13 has added some new types. Need to update this function accordingly.
  * - It'd be best if you use the table "static const YbcPgTypeEntity YbTypeEntityTable[]". Just
