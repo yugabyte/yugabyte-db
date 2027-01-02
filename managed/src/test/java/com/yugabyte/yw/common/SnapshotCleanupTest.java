@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -17,6 +18,7 @@ import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.BackupTableParams;
+import com.yugabyte.yw.forms.RestoreBackupParams;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupCategory;
 import com.yugabyte.yw.models.Backup.BackupState;
@@ -29,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.apache.commons.collections4.CollectionUtils;
 import org.junit.Before;
@@ -155,9 +158,14 @@ public class SnapshotCleanupTest extends FakeDBApplication {
     taskInfo.setOwner("unknown");
     taskInfo.save();
 
+    long taskCreateTimeMs = taskInfo.getCreateTime().getTime();
+    // Looks older than its task when YBA's clock runs ahead of the DB's.
     SnapshotInfo testInProgressBackupSnapshot =
         new SnapshotInfo(
-            UUID.randomUUID(), backup.getCreateTime().getTime() + 1, 0, State.COMPLETE);
+            UUID.randomUUID(),
+            taskCreateTimeMs - SnapshotCleanup.CLOCK_SKEW_MARGIN_MS / 2,
+            0,
+            State.COMPLETE);
     SnapshotInfo testOrphanSnapshot = new SnapshotInfo(UUID.randomUUID(), 3600, 0, State.COMPLETE);
     List<SnapshotInfo> allSnapshotInfos = new ArrayList<>();
     allSnapshotInfos.add(testInProgressBackupSnapshot);
@@ -168,7 +176,8 @@ public class SnapshotCleanupTest extends FakeDBApplication {
     when(mockYBClient.listSnapshots(isNull(), eq(false))).thenReturn(mockListResponse);
     when(mockYBClient.listSnapshotSchedules(isNull())).thenReturn(null);
     when(mockYBClient.deleteSnapshot(any())).thenReturn(null);
-    mockSnapshotCleanup.deleteOrphanSnapshots();
+    // The pass starts well after the snapshot, so only the running task can keep it.
+    mockSnapshotCleanup.deleteOrphanSnapshots(taskCreateTimeMs + TimeUnit.MINUTES.toMillis(10));
     ArgumentCaptor<UUID> uuidCaptor = ArgumentCaptor.forClass(UUID.class);
     verify(mockYBClient, times(1)).deleteSnapshot(uuidCaptor.capture());
     assertTrue(uuidCaptor.getAllValues().size() == 1);
@@ -210,5 +219,89 @@ public class SnapshotCleanupTest extends FakeDBApplication {
     mockSnapshotCleanup.deleteOrphanSnapshots();
     verify(mockYBClient, times(0)).listSnapshotSchedules(isNull());
     verify(mockYBClient, times(0)).listSnapshots(isNull(), eq(false));
+  }
+
+  // PLAT-23942: snapshots newer than the pass start minus the skew margin are kept.
+  @Test
+  public void testSnapshotCreatedAfterPassStartNotDeleted() throws Exception {
+    long passStartTimeMs = System.currentTimeMillis();
+    SnapshotInfo testOrphanSnapshot = new SnapshotInfo(UUID.randomUUID(), 3600, 0, State.COMPLETE);
+    SnapshotInfo testSnapshotCreatedDuringPass =
+        new SnapshotInfo(
+            UUID.randomUUID(), passStartTimeMs + TimeUnit.MINUTES.toMillis(4), 0, State.COMPLETE);
+    SnapshotInfo testSnapshotWithinSkewMargin =
+        new SnapshotInfo(
+            UUID.randomUUID(),
+            passStartTimeMs - SnapshotCleanup.CLOCK_SKEW_MARGIN_MS / 2,
+            0,
+            State.COMPLETE);
+    List<SnapshotInfo> allSnapshotInfos =
+        Arrays.asList(
+            testOrphanSnapshot, testSnapshotCreatedDuringPass, testSnapshotWithinSkewMargin);
+
+    ListSnapshotsResponse mockListResponse = mock(ListSnapshotsResponse.class);
+    when(mockListResponse.getSnapshotInfoList()).thenReturn(allSnapshotInfos);
+    when(mockYBClient.listSnapshots(isNull(), eq(false))).thenReturn(mockListResponse);
+    when(mockYBClient.listSnapshotSchedules(isNull())).thenReturn(null);
+    when(mockYBClient.deleteSnapshot(any())).thenReturn(null);
+    mockSnapshotCleanup.deleteOrphanSnapshots(passStartTimeMs);
+    ArgumentCaptor<UUID> uuidCaptor = ArgumentCaptor.forClass(UUID.class);
+    verify(mockYBClient, times(1)).deleteSnapshot(uuidCaptor.capture());
+    assertEquals(testOrphanSnapshot.getSnapshotUUID(), uuidCaptor.getValue());
+  }
+
+  // PLAT-23942: a restore still running at the pass (e.g. resumed YBC restore) keeps its snapshot.
+  @Test
+  public void testInProgressRestoreFilter() throws Exception {
+    TaskInfo taskInfo = new TaskInfo(TaskType.RestoreBackup, null);
+    RestoreBackupParams rParams = new RestoreBackupParams();
+    rParams.category = BackupCategory.YB_CONTROLLER;
+    rParams.setUniverseUUID(testUniverse.getUniverseUUID());
+    taskInfo.setTaskParams(Json.toJson(rParams));
+    taskInfo.setOwner("unknown");
+    taskInfo.save();
+    long taskCreateTimeMs = taskInfo.getCreateTime().getTime();
+
+    SnapshotInfo testInProgressRestoreSnapshot =
+        new SnapshotInfo(UUID.randomUUID(), taskCreateTimeMs + 1, 0, State.COMPLETE);
+    SnapshotInfo testOrphanSnapshot = new SnapshotInfo(UUID.randomUUID(), 3600, 0, State.COMPLETE);
+    ListSnapshotsResponse mockListResponse = mock(ListSnapshotsResponse.class);
+    when(mockListResponse.getSnapshotInfoList())
+        .thenReturn(Arrays.asList(testInProgressRestoreSnapshot, testOrphanSnapshot));
+    when(mockYBClient.listSnapshots(isNull(), eq(false))).thenReturn(mockListResponse);
+    when(mockYBClient.listSnapshotSchedules(isNull())).thenReturn(null);
+    when(mockYBClient.deleteSnapshot(any())).thenReturn(null);
+    mockSnapshotCleanup.deleteOrphanSnapshots(taskCreateTimeMs + TimeUnit.MINUTES.toMillis(10));
+    ArgumentCaptor<UUID> uuidCaptor = ArgumentCaptor.forClass(UUID.class);
+    verify(mockYBClient, times(1)).deleteSnapshot(uuidCaptor.capture());
+    assertEquals(testOrphanSnapshot.getSnapshotUUID(), uuidCaptor.getValue());
+  }
+
+  // PLAT-23942: if the client fails after listing (close() throws), PITR snapshots are kept.
+  @Test
+  public void testClientErrorSkipsUniverse() throws Exception {
+    SnapshotInfo testScheduledSnapshot =
+        new SnapshotInfo(UUID.randomUUID(), 3600, 0, State.COMPLETE);
+    SnapshotScheduleInfo testScheduleInfo =
+        new SnapshotScheduleInfo(
+            UUID.randomUUID(),
+            3600,
+            3600,
+            Arrays.asList(testScheduledSnapshot),
+            null,
+            null,
+            YQLDatabase.YQL_DATABASE_PGSQL);
+    ListSnapshotSchedulesResponse mockSchedulesResponse = mock(ListSnapshotSchedulesResponse.class);
+    when(mockSchedulesResponse.getSnapshotScheduleInfoList())
+        .thenReturn(Arrays.asList(testScheduleInfo));
+    when(mockYBClient.listSnapshotSchedules(isNull())).thenReturn(mockSchedulesResponse);
+    SnapshotInfo testOrphanSnapshot = new SnapshotInfo(UUID.randomUUID(), 3600, 0, State.COMPLETE);
+    ListSnapshotsResponse mockListResponse = mock(ListSnapshotsResponse.class);
+    when(mockListResponse.getSnapshotInfoList())
+        .thenReturn(Arrays.asList(testScheduledSnapshot, testOrphanSnapshot));
+    when(mockYBClient.listSnapshots(isNull(), eq(false))).thenReturn(mockListResponse);
+    doThrow(new Exception("close timed out")).when(mockYBClient).close();
+    mockSnapshotCleanup.deleteOrphanSnapshots();
+    verify(mockYBClient, times(0)).deleteSnapshot(any());
   }
 }
