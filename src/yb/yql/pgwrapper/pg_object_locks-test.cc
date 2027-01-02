@@ -88,6 +88,7 @@ DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_uint32(ysql_max_invalidation_message_queue_size);
 DECLARE_bool(TEST_pause_session_lock_before_release);
 DECLARE_bool(TEST_pause_session_lock_after_release);
+DECLARE_uint64(TEST_delay_before_release_object_locks_response_ms);
 
 METRIC_DECLARE_counter(object_locking_lock_acquires);
 METRIC_DECLARE_counter(object_locking_lock_releases);
@@ -4592,6 +4593,85 @@ TEST_F(PgObjectLocksTestRF1, TestRedundantLockIsServedLocallyInYsql) {
   ASSERT_OK(conn.Execute("INSERT INTO pk VALUES(3000, 0)"));
   ASSERT_EQ(num_initial_locks, NumGrantedLocks());
   ASSERT_OK(conn.Execute("COMMIT"));
+}
+
+TEST_F(PgObjectLocksTestRF1, TestSubtxnReacquireExclusiveInProgressRelease) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE test(k INT)"));
+  ASSERT_OK(conn.Execute("BEGIN; INSERT INTO test VALUES(0); ROLLBACK;"));
+
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"ObjectLockInfoManager::RecordReleaseOutcome:Done",
+        "TestSubtxnReacquireExclusiveInProgressRelease"}});
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("SAVEPOINT save"));
+  ASSERT_OK(conn.Execute("LOCK TABLE test IN EXCLUSIVE MODE"));
+  SyncPoint::GetInstance()->ClearTrace();
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // The bug being reproduced here (#37812) needs LOCK TABLE to run before the release object locks
+  // response is processed on master. The fix (making release on subtransaction finish synchronous)
+  // makes this impossible. So this cannot be done via a sync point.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_delay_before_release_object_locks_response_ms) = 4000;
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT save"));
+  ASSERT_OK(conn.Execute("LOCK TABLE test IN EXCLUSIVE MODE"));
+  TEST_SYNC_POINT("TestSubtxnReacquireExclusiveInProgressRelease");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_delay_before_release_object_locks_response_ms) = 0;
+
+  std::stringstream ts_locks_ss;
+  ts_lock_manager_->DumpLocksToHtml(ts_locks_ss);
+  std::string ts_locks = ts_locks_ss.str();
+
+  std::stringstream master_locks_ss;
+  master_lock_manager_->DumpLocksToHtml(master_locks_ss);
+  std::string master_locks = master_locks_ss.str();
+
+  LOG(INFO) << "TServer locks:\n" << ts_locks;
+  LOG(INFO) << "Master locks:\n" << master_locks;
+  ASSERT_EQ(ts_locks, master_locks);
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+}
+
+class PgObjectLocksTestMasterFailover : public PgObjectLocksTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgObjectLocksTest::UpdateMiniClusterOptions(opts);
+    opts->extra_master_flags.emplace_back("--ysql_yb_enable_ddl_savepoint_support=true");
+    opts->extra_tserver_flags.emplace_back("--ysql_yb_enable_ddl_savepoint_support=true");
+  }
+
+  int GetNumMasters() const override { return 3; }
+};
+
+TEST_F(PgObjectLocksTestMasterFailover, SubtxnReleaseDeferralAfterMasterFailover) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE altered(k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE locked(k INT PRIMARY KEY)"));
+
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("SAVEPOINT a"));
+  constexpr auto kAlterSubtxnId = 2;
+  ASSERT_OK(conn.Execute("ALTER TABLE altered ADD COLUMN v INT"));
+  const auto txn_id =
+      ASSERT_RESULT(conn.FetchRow<std::string>("SELECT yb_get_current_transaction()::text"));
+
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader());
+
+  ASSERT_OK(conn.Execute("SAVEPOINT b"));
+  ASSERT_OK(conn.Execute("LOCK TABLE locked IN ACCESS EXCLUSIVE MODE"));
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT b"));
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(other_conn.Execute("SET lock_timeout = '2s'"));
+  ASSERT_OK(other_conn.Fetch("SELECT * FROM locked"));
+
+  // The locks of the subtransaction of the ALTER must not be released before its DocDB schema
+  // change is resolved. yb-admin sends the release without rolling the schema back first.
+  ASSERT_NOK(cluster_->CallYbAdmin(
+      {"unsafe_release_object_locks_global", txn_id, AsString(kAlterSubtxnId)},
+      5s * kTimeMultiplier));
+  ASSERT_NOK_STR_CONTAINS(other_conn.Fetch("SELECT * FROM altered"), "lock timeout");
+
+  ASSERT_OK(conn.Execute("ROLLBACK"));
 }
 
 // Forces a full relcache preload on every new connection.

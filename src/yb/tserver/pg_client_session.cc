@@ -253,7 +253,7 @@ namespace {
 
 YB_DEFINE_ENUM(PgClientSessionKind,
     (kPlain)(kAutonomousDdl)(kLegacyCatalog)(kSequence)(kPgSession)(kHistoricalRead));
-YB_DEFINE_ENUM(GlobalObjectLocksReleaseMode, (kAsync)(kSync));
+YB_DEFINE_ENUM(GlobalObjectLocksReleaseMode, (kAsync)(kSync)(kSyncWithFallback));
 
 constexpr const size_t kPgSequenceLastValueColIdx = 2;
 constexpr const size_t kPgSequenceIsCalledColIdx = 3;
@@ -1757,11 +1757,16 @@ bool IsTableLockTypeGlobal(TableLockType lock_type) {
   FATAL_INVALID_ENUM_VALUE(TableLockType, lock_type);
 }
 
-Status MergeStatus(Status&& main, Status&& aux) {
-  if (!main.ok() && !aux.ok()) {
-    return main.CloneAndPrepend(aux.message());
-  }
-  return std::move(main.ok() ? aux : main);
+Status MergeStatus(Status&& main, std::same_as<Status> auto&&... aux) {
+  Status result = std::move(main);
+  const auto merge = [&result](Status&& status) {
+    if (status.ok()) {
+      return;
+    }
+    result = result.ok() ? std::move(status) : result.CloneAndPrepend(status.message());
+  };
+  (merge(std::move(aux)), ...);
+  return result;
 }
 
 template <typename Request>
@@ -2640,7 +2645,7 @@ class PgClientSession::Impl {
     }
 
     return ReleaseObjectLocksIfNecessary(
-        transaction, kind, deadline, is_ddl_mode, GlobalObjectLocksReleaseMode::kAsync, subtxn_id);
+        transaction, kind, deadline, is_ddl_mode, GlobalObjectLocksReleaseMode::kSync, subtxn_id);
   }
 
   void FinishTransaction(
@@ -2661,18 +2666,23 @@ class PgClientSession::Impl {
 
   Status CleanupObjectLocks() {
     // Release session object locks if any.
+    Status session_locks_status;
     if (auto txn = GetSessionData(PgClientSessionKind::kPgSession).transaction; txn) {
       VLOG_WITH_FUNC(1) << "Releasing session object locks of txn " << txn->id().ToString();
       auto release_req = std::make_shared<master::ReleaseObjectLocksGlobalRequestPB>(
           ReleaseRequestFor<master::ReleaseObjectLocksGlobalRequestPB>(
               instance_uuid(), txn->id(), std::nullopt /* subtxn */, lease_epoch_,
               context_.clock.get()));
-      ReleaseWithRetriesGlobal(
+      session_locks_status = ReleaseWithRetriesGlobal(
           client_, ts_lock_manager(), txn->id(), std::nullopt /* subtxn */, release_req);
+      // This should never happen, since we do not return error statuses on requests that do not
+      // wait. Sanity check in case code changes.
+      DCHECK_OK(session_locks_status);
     }
     auto deadline = CoarseMonoClock::Now() +
                     MonoDelta::FromMilliseconds(FLAGS_tserver_yb_client_default_timeout_ms);
     return MergeStatus(
+        std::move(session_locks_status),
         ReleaseObjectLocksIfNecessary(
             GetSessionData(PgClientSessionKind::kPlain).transaction, PgClientSessionKind::kPlain,
             deadline),
@@ -3585,9 +3595,9 @@ class PgClientSession::Impl {
       lock->set_object_sub_oid(req.lock_oid().object_sub_oid());
       lock->set_lock_type(TableLockType::NONE);
     }
-    ReleaseWithRetriesGlobal(
+    RSTATUS_DCHECK_OK(ReleaseWithRetriesGlobal(
         client_, ts_lock_manager(), txn_meta_res->transaction_id,
-        subtxn_id, release_req);
+        subtxn_id, release_req));
     TEST_PAUSE_IF_FLAG(TEST_pause_session_lock_after_release);
     // Release control to the pg backend, and let the release continue in async mode.
     return Status::OK();
@@ -3923,7 +3933,7 @@ class PgClientSession::Impl {
     // 3. DDLs without any exclusive locks - GRANT/REVOKE without concurrent DDL enabled
     // 4. DMLs without any exclusive locks
     return ReleaseObjectLocksIfNecessary(
-        txn, used_session_kind, deadline, is_ddl, GlobalObjectLocksReleaseMode::kSync);
+        txn, used_session_kind, deadline, is_ddl, GlobalObjectLocksReleaseMode::kSyncWithFallback);
   }
 
   static bool MayBeAutomaticTarget(XClusterNamespaceInfoPB::XClusterRole role) {
@@ -5045,7 +5055,7 @@ class PgClientSession::Impl {
           << FinishTxnLogPrefix(req) << (is_commit ? "commit" : "abort");
       if (is_commit || is_ddl_mode || !IsObjectLockingEnabled()) {
         return ReleaseObjectLocksIfNecessary(
-            txn, kind, deadline, is_ddl_mode, GlobalObjectLocksReleaseMode::kSync);
+            txn, kind, deadline, is_ddl_mode, GlobalObjectLocksReleaseMode::kSyncWithFallback);
       }
       // When object locking is enabled, prevent re-use of plain docdb txn is case of abort.
       if (!transaction_provider_.HasNextTxnForPlain()) {
@@ -5237,10 +5247,25 @@ class PgClientSession::Impl {
     auto release_req = std::make_shared<master::ReleaseObjectLocksGlobalRequestPB>(
         ReleaseRequestFor<master::ReleaseObjectLocksGlobalRequestPB>(
             instance_uuid(), txn_id, subtxn_id, lease_epoch_, context_.clock.get()));
-    if (release_mode == GlobalObjectLocksReleaseMode::kSync) {
+    if (release_mode != GlobalObjectLocksReleaseMode::kAsync) {
       release_req->set_wait_for_completion(true);
     }
-    ReleaseWithRetriesGlobal(client_, ts_lock_manager(), txn_id, subtxn_id, release_req);
+    auto status = ReleaseWithRetriesGlobal(
+        client_, ts_lock_manager(), txn_id, subtxn_id, release_req);
+    switch (release_mode) {
+      case GlobalObjectLocksReleaseMode::kAsync:
+        // Async should always return OK. Sanity check that it does.
+        DCHECK(status.ok());
+        break;
+      case GlobalObjectLocksReleaseMode::kSync:
+        RETURN_NOT_OK(status);
+        break;
+      case GlobalObjectLocksReleaseMode::kSyncWithFallback:
+        WARN_NOT_OK(
+            status,
+            "Waiting for release of global object locks failed, falling back to async release.");
+        break;
+    }
     return docdb::TxnBlockedTableLockRequests::kTrue;
   }
 
