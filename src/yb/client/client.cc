@@ -257,7 +257,9 @@ TAG_FLAG(client_suppress_created_logs, advanced);
 TAG_FLAG(client_suppress_created_logs, hidden);
 
 DEFINE_RUNTIME_int32(backfill_index_client_rpc_timeout_ms, kDefaultBackfillIndexClientRpcTimeoutMs,
-    "Timeout for BackfillIndex RPCs from client to master.");
+    "Timeout for a YSQL index backfill: the BackfillIndex RPC from postgres to the tserver "
+    "waits up to this long for the backfill to finish. Each master RPC the tserver makes "
+    "while waiting uses yb_client_admin_operation_timeout_sec and is resent on timeout.");
 TAG_FLAG(backfill_index_client_rpc_timeout_ms, advanced);
 
 DEFINE_NON_RUNTIME_int32(TEST_yb_client_num_callback_threads, 0,
