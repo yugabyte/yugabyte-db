@@ -35,6 +35,7 @@
 #include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
 #include "nodes/print.h"
+#include "optimizer/optimizer.h"
 #include "optimizer/ybplan.h"
 #include "parser/parsetree.h"
 #include "pg_yb_utils.h"
@@ -1176,4 +1177,80 @@ yb_get_federated_tserver_uuid_attno(Oid relid)
 						get_rel_name(relid))));
 
 	return attno;
+}
+
+/*
+ * This function computes a list of columns that a write operation must fetch
+ * from DocDB.  Currently, single shard UPDATE is the only consumer.
+ *
+ * The list has every column that the RETURNING clause and the WITH CHECK
+ * OPTION constraints of views read, and every column for a whole-row
+ * reference such as RETURNING t.  Dropped columns are skipped.
+ *
+ * returningList and withCheckOptionList are those of the target relation rel,
+ * whose range table index is rt_index.  Returns a list of YbExprColrefDesc
+ * nodes, or NIL when no column needs to be fetched.
+ */
+List *
+YbComputeColumnsToFetchAfterWrite(Relation rel, Index rt_index,
+								  List *returningList,
+								  List *withCheckOptionList)
+{
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	AttrNumber	attr_offset = YBGetFirstLowInvalidAttributeNumber(rel);
+	Bitmapset  *fetch_attrs = NULL;
+	List	   *columns = NIL;
+	ListCell   *lc;
+	bool		whole_row;
+
+	if (returningList == NIL && withCheckOptionList == NIL)
+		return NIL;
+
+	/* Add the columns that RETURNING reads. */
+	pull_varattnos_min_attr((Node *) returningList, rt_index, &fetch_attrs,
+							attr_offset + 1);
+
+	/*
+	 * Add the columns that the views' check options (WCO_VIEW_CHECK) read.
+	 * They are fetched together with the RETURNING columns because:
+	 * (1) The scan was skipped, so their values are not known to complete the
+	 *     check.  In all other kinds, the check happens before the write.
+	 * (2) The check should pass, because the views' filters are all on the
+	 *     primary key, which the write does not change.
+	 */
+	foreach(lc, withCheckOptionList)
+	{
+		WithCheckOption *wco = lfirst_node(WithCheckOption, lc);
+
+		if (wco->kind == WCO_VIEW_CHECK)
+			pull_varattnos_min_attr(wco->qual, rt_index, &fetch_attrs,
+									attr_offset + 1);
+	}
+	whole_row = bms_is_member(InvalidAttrNumber - attr_offset, fetch_attrs);
+
+	for (AttrNumber attnum = 1; attnum <= tupdesc->natts; attnum++)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, attnum - 1);
+		YbExprColrefDesc *column;
+
+		/*
+		 * Fetch the column if it is not dropped and
+		 * (1) the whole row is read, (RETURNING t where t is the
+		 *     table's name), or
+		 * (2) RETURNING or a view check reads this column.
+		 */
+		if (att->attisdropped ||
+			(!whole_row && !bms_is_member(attnum - attr_offset, fetch_attrs)))
+			continue;
+
+		column = makeNode(YbExprColrefDesc);
+		column->attno = attnum;
+		column->typid = att->atttypid;
+		column->typmod = att->atttypmod;
+		column->collid = att->attcollation;
+		columns = lappend(columns, column);
+	}
+
+	bms_free(fetch_attrs);
+	return columns;
 }

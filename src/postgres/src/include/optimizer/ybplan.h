@@ -75,3 +75,7 @@ struct PlannerInfo;
 
 extern bool YbIocPushdownPossible(struct PlannerInfo *root,
 								  ModifyTable *node);
+
+extern List *YbComputeColumnsToFetchAfterWrite(Relation rel, Index rt_index,
+											   List *returningList,
+											   List *withCheckOptionList);
