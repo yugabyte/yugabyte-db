@@ -933,12 +933,16 @@ YbcPgExplicitRowLockStatus YBCIsExplicitlyLockedRowSkipped(
     YbcIsExplicitlyLockedRowSkippedCheckHandle handle, bool* result);
 
 // INSERT ... ON CONFLICT batching -----------------------------------------------------------------
+// row_ybctid is the ybctid of the base table row that owns the key, or 0 if the caller did not
+// fetch the row.
 YbcStatus YBCPgAddInsertOnConflictKey(const YbcPgYBTupleIdDescriptor* tupleid, void* state,
-                                      YbcPgInsertOnConflictKeyInfo* info);
+                                      YbcPgInsertOnConflictKeyInfo* info, uint64_t row_ybctid);
 YbcStatus YBCPgInsertOnConflictKeyExists(const YbcPgYBTupleIdDescriptor* tupleid, void* state,
                                          YbcPgInsertOnConflictKeyState* res);
-YbcStatus YBCPgDeleteInsertOnConflictKey(const YbcPgYBTupleIdDescriptor* tupleid, void* state,
-                                         YbcPgInsertOnConflictKeyInfo* info);
+YbcStatus YBCPgGetInsertOnConflictKey(const YbcPgYBTupleIdDescriptor* tupleid, void* state,
+                                      YbcPgInsertOnConflictKeyInfo* info);
+// Makes every key that was read for the given base table row report KEY_NOT_FOUND.
+void YBCPgRetireInsertOnConflictRow(void* state, uint64_t row_ybctid);
 YbcStatus YBCPgDeleteNextInsertOnConflictKey(void* state, YbcPgInsertOnConflictKeyInfo* info);
 YbcStatus YBCPgAddInsertOnConflictKeyIntent(const YbcPgYBTupleIdDescriptor* tupleid);
 void YBCPgClearAllInsertOnConflictCaches();

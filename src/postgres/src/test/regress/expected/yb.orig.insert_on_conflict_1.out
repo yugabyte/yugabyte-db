@@ -1395,6 +1395,120 @@ TABLE multidx;
  1 | 2
 (1 row)
 
+--- GH-36138: DO UPDATE WHERE rejects the row that several proposed rows conflict with
+CREATE TABLE ioc_where_pk (id INT PRIMARY KEY, v INT);
+INSERT INTO ioc_where_pk VALUES (1, 0);
+INSERT INTO ioc_where_pk VALUES (1, 5), (1, 6)
+    ON CONFLICT (id) DO UPDATE SET v = 9 WHERE ioc_where_pk.v > 100;
+TABLE ioc_where_pk;
+ id | v 
+----+---
+  1 | 0
+(1 row)
+
+-- WHERE rejects the first proposed row and accepts the second one.
+INSERT INTO ioc_where_pk VALUES (1, 5), (1, 600)
+    ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v > 100;
+TABLE ioc_where_pk;
+ id |  v  
+----+-----
+  1 | 600
+(1 row)
+
+-- WHERE accepts the first proposed row. The second one conflicts with the
+-- row that this command already updated.
+INSERT INTO ioc_where_pk VALUES (1, 700), (1, 5)
+    ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v > 100;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+TABLE ioc_where_pk;
+ id |  v  
+----+-----
+  1 | 600
+(1 row)
+
+CREATE TABLE ioc_where_sec (id INT PRIMARY KEY, k INT UNIQUE, v INT);
+INSERT INTO ioc_where_sec VALUES (1, 7, 0);
+INSERT INTO ioc_where_sec VALUES (2, 7, 5), (3, 7, 6)
+    ON CONFLICT (k) DO UPDATE SET v = 9 WHERE ioc_where_sec.v > 100 RETURNING *;
+ id | k | v 
+----+---+---
+(0 rows)
+
+-- Same, with two arbiter indexes on the key.
+CREATE UNIQUE INDEX ON ioc_where_sec (k);
+INSERT INTO ioc_where_sec VALUES (2, 7, 5), (3, 7, 6), (4, 7, 7)
+    ON CONFLICT (k) DO UPDATE SET v = 9 WHERE ioc_where_sec.v > 100;
+TABLE ioc_where_sec;
+ id | k | v 
+----+---+---
+  1 | 7 | 0
+(1 row)
+
+--- GH-40438: DO UPDATE changes the key of a row that has two arbiter indexes
+CREATE TABLE ioc_two_arbiters (k INT PRIMARY KEY, u INT, v TEXT,
+                               CONSTRAINT ioc_two_arbiters_u_key UNIQUE (u));
+CREATE UNIQUE INDEX ioc_two_arbiters_u2 ON ioc_two_arbiters (u);
+INSERT INTO ioc_two_arbiters VALUES (1, 1, 'orig');
+-- (10, 1, 'a'): conflicts with row 1. The update moves row 1 to u = 11.
+-- (20, 1, 'b'): u = 1 is free in both indexes, so the row is inserted.
+INSERT INTO ioc_two_arbiters VALUES (10, 1, 'a'), (20, 1, 'b')
+    ON CONFLICT (u) DO UPDATE SET u = ioc_two_arbiters.u + EXCLUDED.k, v = EXCLUDED.v;
+SELECT * FROM ioc_two_arbiters ORDER BY k;
+ k  | u  | v 
+----+----+---
+  1 | 11 | a
+ 20 |  1 | b
+(2 rows)
+
+SELECT yb_index_check('ioc_two_arbiters_u_key'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+SELECT yb_index_check('ioc_two_arbiters_u2'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+-- (30, 11, 'c'): conflicts with row 1. The update keeps u = 11.
+-- (40, 11, 'd'): conflicts with the row that this command already updated.
+INSERT INTO ioc_two_arbiters VALUES (30, 11, 'c'), (40, 11, 'd')
+    ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+SELECT * FROM ioc_two_arbiters ORDER BY k;
+ k  | u  | v 
+----+----+---
+  1 | 11 | a
+ 20 |  1 | b
+(2 rows)
+
+-- Same, with a full and a partial arbiter index.
+CREATE TABLE ioc_full_partial (k INT PRIMARY KEY, u INT, v TEXT, live BOOL DEFAULT true);
+CREATE UNIQUE INDEX ioc_full_partial_full ON ioc_full_partial (u);
+CREATE UNIQUE INDEX ioc_full_partial_part ON ioc_full_partial (u) WHERE live;
+INSERT INTO ioc_full_partial VALUES (1, 1, 'orig');
+INSERT INTO ioc_full_partial VALUES (10, 1, 'a'), (20, 1, 'b')
+    ON CONFLICT (u) WHERE live
+    DO UPDATE SET u = ioc_full_partial.u + EXCLUDED.k, v = EXCLUDED.v;
+SELECT * FROM ioc_full_partial ORDER BY k;
+ k  | u  | v | live 
+----+----+---+------
+  1 | 11 | a | t
+ 20 |  1 | b | t
+(2 rows)
+
+SELECT yb_index_check('ioc_full_partial_full'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+SELECT yb_index_check('ioc_full_partial_part'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
 --- Single-row DO NOTHING on a PK-only table
 -- This shape is eligible for conflict-resolution pushdown; the results must be
 -- identical on the pushdown, batched, and non-batched paths.

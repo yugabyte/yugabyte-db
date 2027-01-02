@@ -23,25 +23,29 @@ InsertOnConflictBuffer::InsertOnConflictBuffer()
     : keys_iter_(keys_.end()) {}
 
 Status InsertOnConflictBuffer::AddIndexKey(const LightweightTableYbctid& key,
-                                           const YbcPgInsertOnConflictKeyInfo& key_info) {
+                                           const YbcPgInsertOnConflictKeyInfo& key_info,
+                                           Slice row_ybctid) {
     auto index_key = TableYbctid(key);
 
     SCHECK_FORMAT(
         keys_.find(index_key) == keys_.end(), AlreadyPresent, "Key $0 already exists", index_key);
-    keys_.insert(std::make_pair(index_key, key_info));
+    keys_.emplace(std::move(index_key), KeyEntry{key_info, row_ybctid.ToBuffer()});
 
     return Status::OK();
 }
 
-Result<YbcPgInsertOnConflictKeyInfo> InsertOnConflictBuffer::DeleteIndexKey(
-    const LightweightTableYbctid& key) {
+Result<YbcPgInsertOnConflictKeyInfo> InsertOnConflictBuffer::GetIndexKey(
+    const LightweightTableYbctid& key) const {
   auto index_key = TableYbctid(key);
   if (IndexKeyExists(index_key) != KEY_READ)
     return STATUS_FORMAT(NotFound, "Key $0 not found", index_key.ybctid);
 
-  auto it = keys_.find(index_key);
-  SCHECK(keys_iter_ == keys_.end(), IllegalState, "Map deletion already in progress");
-  return DoDeleteIndexKey(it);
+  return keys_.find(index_key)->second.info;
+}
+
+void InsertOnConflictBuffer::RetireRow(Slice row_ybctid) {
+  DCHECK(!row_ybctid.empty());
+  retired_rows_.emplace(row_ybctid.ToBuffer());
 }
 
 Result<YbcPgInsertOnConflictKeyInfo> InsertOnConflictBuffer::DeleteNextIndexKey() {
@@ -58,9 +62,12 @@ Result<YbcPgInsertOnConflictKeyInfo> InsertOnConflictBuffer::DeleteNextIndexKey(
 
 YbcPgInsertOnConflictKeyInfo InsertOnConflictBuffer::DoDeleteIndexKey(
     InsertOnConflictMap::iterator& iter) {
-  const auto& res = iter->second;
-  YbcPgInsertOnConflictKeyInfo key_info = res;
+  YbcPgInsertOnConflictKeyInfo key_info = iter->second.info;
   keys_.erase(iter++);
+  // The next batch read fetches the current version of every row.
+  if (keys_.empty()) {
+    retired_rows_.clear();
+  }
   return key_info;
 }
 
@@ -74,7 +81,8 @@ YbcPgInsertOnConflictKeyState InsertOnConflictBuffer::IndexKeyExists(
     return YbcPgInsertOnConflictKeyState::KEY_JUST_INSERTED;
   }
 
-  if (keys_.find(index_key) != keys_.end()) {
+  const auto it = keys_.find(index_key);
+  if (it != keys_.end() && !retired_rows_.contains(it->second.row_ybctid)) {
     return YbcPgInsertOnConflictKeyState::KEY_READ;
   }
 
@@ -101,6 +109,7 @@ void InsertOnConflictBuffer::ClearIntents() {
 void InsertOnConflictBuffer::Clear(bool clear_intents) {
   keys_.clear();
   keys_iter_ = keys_.end();
+  retired_rows_.clear();
   if (clear_intents) {
     IntentKeys().clear();
   }

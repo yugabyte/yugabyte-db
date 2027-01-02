@@ -1668,8 +1668,12 @@ YbExecInsertAct(ModifyTableContext *context,
 		*insert_destrel = resultRelInfo;
 
 conflict_resolved:
-	/* YB: UPDATE-or-not is done: the conflict slot is no longer needed */
-	if (ybConflictSlot)
+	/*
+	 * YB: UPDATE-or-not is done: the conflict slot is no longer needed.  With
+	 * read batching, the INSERT ... ON CONFLICT buffer owns the slot.
+	 */
+	if (ybConflictSlot &&
+		!(resultRelInfo->ri_ybIocBatchingPossible && mtstate->yb_ioc_state))
 		ExecDropSingleTupleTableSlot(ybConflictSlot);
 
 	return result;
@@ -2654,6 +2658,15 @@ lreplace:
 		context->mtstate->yb_ioc_state)
 	{
 		ItemPointerData unusedConflictTid;
+
+		/*
+		 * The keys that the batch read stored for this row belong to its old
+		 * version.  Retire them, or a later row of the batch can conflict on a
+		 * key that this update removes.
+		 */
+		Assert(oldtuple && HEAPTUPLE_YBCTID(oldtuple));
+		YBCPgRetireInsertOnConflictRow(context->mtstate->yb_ioc_state,
+									   HEAPTUPLE_YBCTID(oldtuple));
 
 		YbExecCheckIndexConstraints(estate, resultRelInfo,
 									context->mtstate->yb_ioc_state, slot,
@@ -6907,6 +6920,9 @@ YbExecCheckIndexConstraints(EState *estate,
 				 * - DO UPDATE and we are in the INSERT phase, we give the
 				 *		caller an opportunity to update the tuple by setting the
 				 *		conflict slot to point to the tuple that we just read.
+				 *		The buffer keeps the key and the slot: the DO UPDATE
+				 *		WHERE clause can reject the tuple, and then a later
+				 *		row of the batch must find the key again.
 				 * - DO UPDATE and we are in the UPDATE phase -> this is the
 				 *		equivalent of a duplicate key violation, but we let the
 				 *		storage layer report this because the caller could have
@@ -6919,9 +6935,9 @@ YbExecCheckIndexConstraints(EState *estate,
 					Assert(ybConflictSlot && !*ybConflictSlot);
 					YbcPgInsertOnConflictKeyInfo info = {NULL};
 
-					HandleYBStatus(YBCPgDeleteInsertOnConflictKey(descr,
-																  yb_ioc_state,
-																  &info));
+					HandleYBStatus(YBCPgGetInsertOnConflictKey(descr,
+															   yb_ioc_state,
+															   &info));
 					Assert(info.slot);
 					*ybConflictSlot = info.slot;
 				}

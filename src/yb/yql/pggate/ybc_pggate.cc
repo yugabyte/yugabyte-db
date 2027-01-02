@@ -2309,10 +2309,11 @@ YbcPgExplicitRowLockStatus YBCIsExplicitlyLockedRowSkipped(
 
 // INSERT ... ON CONFLICT batching -----------------------------------------------------------------
 YbcStatus YBCPgAddInsertOnConflictKey(const YbcPgYBTupleIdDescriptor* tupleid, void* state,
-                                      YbcPgInsertOnConflictKeyInfo* info) {
-  return ProcessYbctid(*tupleid, [state, info](auto table_id, const auto& ybctid) {
+                                      YbcPgInsertOnConflictKeyInfo* info, uint64_t row_ybctid) {
+  return ProcessYbctid(*tupleid, [state, info, row_ybctid](auto table_id, const auto& ybctid) {
     return pgapi->AddInsertOnConflictKey(
-        table_id, ybctid, state, info ? *info : YbcPgInsertOnConflictKeyInfo());
+        table_id, ybctid, state, info ? *info : YbcPgInsertOnConflictKeyInfo(),
+        row_ybctid ? YbctidAsSlice(row_ybctid) : Slice());
   });
 }
 
@@ -2325,14 +2326,18 @@ YbcStatus YBCPgInsertOnConflictKeyExists(const YbcPgYBTupleIdDescriptor* tupleid
   });
 }
 
-YbcStatus YBCPgDeleteInsertOnConflictKey(const YbcPgYBTupleIdDescriptor* tupleid,
-                                         void* state,
-                                         YbcPgInsertOnConflictKeyInfo* info) {
+YbcStatus YBCPgGetInsertOnConflictKey(const YbcPgYBTupleIdDescriptor* tupleid,
+                                      void* state,
+                                      YbcPgInsertOnConflictKeyInfo* info) {
   return ProcessYbctid(*tupleid, [state, info](auto table_id, const auto& ybctid) {
-    auto result = VERIFY_RESULT(pgapi->DeleteInsertOnConflictKey(table_id, ybctid, state));
+    auto result = VERIFY_RESULT(pgapi->GetInsertOnConflictKey(table_id, ybctid, state));
     *info = result;
     return (Status) Status::OK();
   });
+}
+
+void YBCPgRetireInsertOnConflictRow(void* state, uint64_t row_ybctid) {
+  pgapi->RetireInsertOnConflictRow(state, YbctidAsSlice(row_ybctid));
 }
 
 YbcStatus YBCPgDeleteNextInsertOnConflictKey(void* state, YbcPgInsertOnConflictKeyInfo* info) {

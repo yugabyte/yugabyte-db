@@ -2216,6 +2216,7 @@ yb_batch_fetch_conflicting_rows(int idx, ResultRelInfo *resultRelInfo,
 			   !YbIsAnyIndexKeyColumnNull(indexInfo,
 										  existing_isnull));
 		Assert(yb_ioc_state);
+		Assert(TABLETUPLE_YBCTID(existing_slot));
 
 		oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 		YbcPgInsertOnConflictKeyInfo info = {existing_slot};
@@ -2223,7 +2224,8 @@ yb_batch_fetch_conflicting_rows(int idx, ResultRelInfo *resultRelInfo,
 																	   existing_values,
 																	   existing_isnull);
 
-		HandleYBStatus(YBCPgAddInsertOnConflictKey(descr, yb_ioc_state, &info));
+		HandleYBStatus(YBCPgAddInsertOnConflictKey(descr, yb_ioc_state, &info,
+												   TABLETUPLE_YBCTID(existing_slot)));
 		MemoryContextSwitchTo(oldcontext);
 
 		existing_slot = table_slot_create(heap, NULL);
@@ -2307,7 +2309,9 @@ yb_fetch_conflicting_index_rowids(Relation heap,
 		YbcPgYBTupleIdDescriptor *descr = YBCBuildUniqueIndexYBTupleId(index,
 																	   existing_values,
 																	   existing_isnull);
-		HandleYBStatus(YBCPgAddInsertOnConflictKey(descr, yb_ioc_state, NULL /* info */ ));
+		HandleYBStatus(YBCPgAddInsertOnConflictKey(descr, yb_ioc_state,
+												   NULL /* info */ ,
+												   0 /* row_ybctid */ ));
 		MemoryContextSwitchTo(oldcontext);
 	}
 

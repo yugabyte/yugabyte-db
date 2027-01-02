@@ -795,11 +795,13 @@ class PgApiImpl {
 
   // INSERT ... ON CONFLICT batching ---------------------------------------------------------------
   Status AddInsertOnConflictKey(
-      PgOid table_id, const Slice& ybctid, void* state, const YbcPgInsertOnConflictKeyInfo& info);
+      PgOid table_id, const Slice& ybctid, void* state, const YbcPgInsertOnConflictKeyInfo& info,
+      const Slice& row_ybctid);
   YbcPgInsertOnConflictKeyState InsertOnConflictKeyExists(
       PgOid table_id, const Slice& ybctid, void* state);
-  Result<YbcPgInsertOnConflictKeyInfo> DeleteInsertOnConflictKey(
+  Result<YbcPgInsertOnConflictKeyInfo> GetInsertOnConflictKey(
       PgOid table_id, const Slice& ybctid, void* state);
+  void RetireInsertOnConflictRow(void* state, const Slice& row_ybctid);
   Result<YbcPgInsertOnConflictKeyInfo> DeleteNextInsertOnConflictKey(void* state);
   uint64_t GetInsertOnConflictKeyCount(void* state);
   void AddInsertOnConflictKeyIntent(PgOid table_id, const Slice& ybctid);
