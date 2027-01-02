@@ -179,6 +179,22 @@ METRIC_DEFINE_counter(tablet, backfill_reads_rejected_below_history_cutoff,
     "Number of index backfill reads of the indexed table rejected with SnapshotTooOld because "
     "their fixed read time is below the tablet's history cutoff");
 
+METRIC_DEFINE_counter(tablet, analyze_sample_blocks_by_position_attempts,
+    "ANALYZE Sample Blocks Position Attempts",
+    yb::MetricUnit::kOperations,
+    "Number of times ANALYZE started picking this tablet's sample blocks by position");
+
+METRIC_DEFINE_counter(tablet, analyze_sample_blocks_by_position,
+    "ANALYZE Sample Blocks Picked By Position",
+    yb::MetricUnit::kOperations,
+    "Number of times ANALYZE picked this tablet's sample blocks by position");
+
+METRIC_DEFINE_counter(tablet, analyze_sample_blocks_by_walk,
+    "ANALYZE Sample Blocks Found By Walk",
+    yb::MetricUnit::kOperations,
+    "Number of times ANALYZE found this tablet's sample blocks by walking the merged SST index, "
+    "including fallbacks from picking by position");
+
 METRIC_DEFINE_gauge_int64(tablet, active_write_query_objects,
     "Active WriteQuery Objects",
     yb::MetricUnit::kOperations,
@@ -259,6 +275,15 @@ const CounterEntry kCounters[] = {
   {pggate::YB_STORAGE_COUNTER_BACKFILL_READS_REJECTED_BELOW_HISTORY_CUTOFF,
       TabletCounters::kBackfillReadsRejectedBelowHistoryCutoff,
       &METRIC_backfill_reads_rejected_below_history_cutoff},
+  {pggate::YB_STORAGE_COUNTER_ANALYZE_SAMPLE_BLOCKS_BY_POSITION_ATTEMPTS,
+      TabletCounters::kAnalyzeSampleBlocksByPositionAttempts,
+      &METRIC_analyze_sample_blocks_by_position_attempts},
+  {pggate::YB_STORAGE_COUNTER_ANALYZE_SAMPLE_BLOCKS_BY_POSITION,
+      TabletCounters::kAnalyzeSampleBlocksByPosition,
+      &METRIC_analyze_sample_blocks_by_position},
+  {pggate::YB_STORAGE_COUNTER_ANALYZE_SAMPLE_BLOCKS_BY_WALK,
+      TabletCounters::kAnalyzeSampleBlocksByWalk,
+      &METRIC_analyze_sample_blocks_by_walk},
 };
 
 const CounterEntry kCountersForPgStatStatements[] = {
