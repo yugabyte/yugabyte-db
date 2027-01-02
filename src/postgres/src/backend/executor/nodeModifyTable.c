@@ -6829,6 +6829,13 @@ YbExecCheckIndexConstraints(EState *estate,
 										 conflictTid, tupleid,
 										 arbiterIndexes, ybConflictSlot);
 
+	/*
+	 * Index expressions and partial index predicates read the scan tuple.
+	 * In the update phase it still points to the proposed row, while slot
+	 * holds the new version of the updated row.
+	 */
+	GetPerTupleExprContext(estate)->ecxt_scantuple = slot;
+
 	for (i = 0; i < numIndices; i++)
 	{
 		Relation	index = relationDescs[i];
