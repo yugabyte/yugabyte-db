@@ -1,0 +1,39 @@
+{{- /*
+  Overrides the link render hook of the github.com/trunkcode/hugo-seo module
+  (layouts/_default/_markup/render-link.html in v0.2.2), and renders links
+  exactly as it does, with one addition: on pages tagged `feature: community`
+  (community-submitted integration guides), links to sites other than
+  yugabyte.com also get rel="nofollow", so a listing in the docs doesn't pass
+  search ranking to the tool's site.
+  See content/stable/contribute/docs/docs-page-structure.md.
+  If hugo-seo is upgraded, compare its render-link.html with this file.
+*/ -}}
+{{- $externalLink := false -}}
+{{- $faExternalIcon := false -}}
+{{- $relValue := "noopener" -}}
+
+{{- if or (strings.HasPrefix .Destination "http://" ) (strings.HasPrefix .Destination "https://" ) (strings.HasPrefix .Destination "//" ) -}}
+  {{ $externalLink = true }}
+  {{- if .Page.Site.Params.hugoSeo -}}
+    {{- if .Page.Site.Params.hugoSeo.relValue -}}
+      {{ $relValue = .Page.Site.Params.hugoSeo.relValue }}
+    {{- end -}}
+
+    {{- if eq .Page.Site.Params.hugoSeo.faExternalIcon true -}}
+      {{ $faExternalIcon = true }}
+    {{- end -}}
+  {{- end -}}
+
+  {{- with .Page.Params.tags -}}
+    {{- with .feature -}}
+      {{- if in (split (string .) " ") "community" -}}
+        {{- $host := (urls.Parse $.Destination).Host -}}
+        {{- if not (or (eq $host "yugabyte.com") (strings.HasSuffix $host ".yugabyte.com")) -}}
+          {{- $relValue = printf "%s nofollow" $relValue -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+
+<a href="{{ .Destination | safeURL }}" title="{{ if .Title }}{{ .Title | plainify }}{{ else }}{{ .Text | plainify }}{{ end }}"{{ if $externalLink }} target="_blank" rel="{{ $relValue }}"{{ end }}>{{ .Text | safeHTML }}{{ if and ($externalLink) ($faExternalIcon) }}<i class="link-external-icon fas fa-external-link-alt"></i>{{ end }}</a>

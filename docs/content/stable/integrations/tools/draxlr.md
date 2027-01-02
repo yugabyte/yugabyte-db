@@ -17,6 +17,8 @@ type: docs
 
 [Draxlr](https://www.draxlr.com/databases/yugabytedb/) is a hosted business intelligence tool. You can browse and filter tables, build queries and dashboards, ask questions about your data with AI, set up automations, and embed dashboards in your own application. Draxlr has a built-in YugabyteDB connector that uses the YSQL API.
 
+Draxlr is a paid service with a free trial; refer to [Draxlr pricing](https://www.draxlr.com/pricing/). This guide was contributed by the Draxlr team.
+
 ![Draxlr dashboard with charts, a pivot table, and filters](/images/develop/tools/draxlr/draxlr-dashboard.png)
 
 ## Before you begin
