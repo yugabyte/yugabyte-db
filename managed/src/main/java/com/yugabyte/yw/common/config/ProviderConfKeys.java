@@ -689,4 +689,14 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
               + " universe creation they run in the background. GCP makes no API calls.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Integer> ballastDefaultSizePercent =
+      new ConfKeyInfo<>(
+          "yb.ballast.default_size_percent",
+          ScopeType.PROVIDER,
+          "Default Ballast Size Percentage",
+          "Size of the ballast file on each data disk, as a percentage of the disk. Copied to the"
+              + " universe when its ballast is first set up; changing it later does not affect"
+              + " that universe",
+          ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
 }
