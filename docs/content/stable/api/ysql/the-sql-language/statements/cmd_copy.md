@@ -99,6 +99,8 @@ For example, if the total tuples to be copied are 5000, and ROWS_PER_TRANSACTION
 
 First 3000 rows will be persisted to the table and `tuples_processed` will show 3000.
 
+In PostgreSQL, COPY FROM always loads all rows in a single transaction. To do the same in YugabyteDB, run COPY inside a transaction block, or set ROWS_PER_TRANSACTION to 0.
+
 ### REPLACE
 
 The REPLACE option replaces the existing row in the table if the new row's primary/unique key conflicts with that of the existing row.

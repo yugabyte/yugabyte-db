@@ -30,7 +30,7 @@ The following table describes the view columns:
 | database | oid | Object identifier (OID) of the database to  where the lock target exists. |
 | relation | oid | OID of the relation targeted by the lock. |
 | pid | pid | Process identifier (PID) of the backend holding the lock. |
-| mode | text | The lock modes held or desired. Valid modes are WEAK_READ and WEAK_WRITE. |
+| mode | text | The lock modes held or desired. For row-level locking, one or more of WEAK_READ, WEAK_WRITE, STRONG_READ, and STRONG_WRITE. For [table-level locks](../../../architecture/transactions/concurrency-control/#table-level-locks), the PostgreSQL lock mode, such as AccessShareLock or AccessExclusiveLock. |
 | granted | boolean | Indicates if the lock is held (true) or awaited (false). |
 | fastpath | boolean | True for [single row operations](../../../architecture/transactions/single-row-transactions/) that operate on a single tablet, don't need a transaction, and do not take locks. (They take the _fast path_ by writing directly to the database.)  |
 | waitstart | timestampz | Time at which a YB-TServer starts waiting for this lock. |

@@ -37,8 +37,7 @@ Specify a table to lock.
 
 ### *lockmode*
 
-- Only `ACCESS SHARE` lock mode is supported at this time.
-- All other modes listed in *lockmode* are under development.
+The following lock modes are supported, with the same [conflict rules](https://www.postgresql.org/docs/15/explicit-locking.html#LOCKING-TABLES) as PostgreSQL. If you omit the mode, `ACCESS EXCLUSIVE` is used. A lock taken in one session blocks conflicting statements in sessions on every node in the cluster, and is held until the transaction ends.
 
 ```
 ACCESS SHARE
@@ -50,6 +49,8 @@ ACCESS SHARE
   | EXCLUSIVE
   | ACCESS EXCLUSIVE
 ```
+
+If [table-level locks](../../../../../explore/transactions/explicit-locking/#table-level-locks) are disabled, which is the default in versions before v2026.2, only `ACCESS SHARE` mode is supported.
 
 ## See also
 

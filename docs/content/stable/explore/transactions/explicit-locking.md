@@ -3,7 +3,7 @@ title: Explicit locking
 headerTitle: Explicit locking
 linkTitle: Explicit locking
 description: Explicit locking in YugabyteDB.
-headcontent: Row locking and advisory locks in YugabyteDB
+headcontent: Row, table, and advisory locks in YugabyteDB
 menu:
   stable:
     identifier: explore-transactions-explicit-locking-1-ysql
@@ -148,18 +148,16 @@ For more information on using the locks, refer to [Advisory locks](../../../arch
 
 ## Table-level locks
 
-{{<tags/feature/ea idea="1114">}}YSQL supports table-level locks (also known as object locks) to coordinate between DML and DDL operations. This ensures that DDLs wait for in-progress DMLs to finish before making schema changes, and gates new DMLs behind any waiting DDLs, providing concurrency handling that closely matches PostgreSQL behavior.
+YSQL supports table-level locks (also known as object locks) to coordinate between DML and DDL operations. This ensures that DDLs wait for in-progress DMLs to finish before making schema changes, and gates new DMLs behind any waiting DDLs, providing concurrency handling that closely matches PostgreSQL behavior.
 
-Table-level locks depend on:
+Statements take table-level locks automatically. For what happens when you run a schema change on a live database, see [Schema changes and concurrent workloads](../ddl-concurrency/).
 
-- [Transactional DDL](../../../architecture/transactions/transactional-ddl/), controlled by [ysql_yb_ddl_transaction_block_enabled](../../../architecture/transactions/transactional-ddl/#enable-transactional-ddl).
-- [YSQL lease](../../../architecture/transactions/concurrency-control/#ysql-lease-mechanism), lease period controlled by [master_ysql_operation_lease_ttl_ms](../../../reference/configuration/yb-master/#master-ysql-operation-lease-ttl-ms).
-- Per-database catalog caching, controlled by [ysql_enable_db_catalog_version_mode](../../../reference/configuration/yb-master/#ysql-enable-db-catalog-version-mode).
+You can also take table-level locks explicitly using [LOCK TABLE](https://www.postgresql.org/docs/15/sql-lock.html), with the same lock modes and conflict rules as PostgreSQL. For the conflict rules, see [Table-level locks](https://www.postgresql.org/docs/15/explicit-locking.html#LOCKING-TABLES) in the PostgreSQL documentation.
 
 Table-level locking provides serializable semantics between DMLs and DDLs for YSQL by introducing distributed locks on YSQL objects. PostgreSQL clients acquire locks to prevent DMLs and DDLs from running concurrently. DML locks are acquired only on the TServer hosting the PostgreSQL session, but DDL locks are acquired on every TServer in the universe to ensure no DML touching the locked object runs while the DDL does.
 
 To prevent dead TServers holding locks from permanently blocking subsequent DMLs or DDLs, YugabyteDB internally uses the [YSQL lease mechanism](../../../architecture/transactions/concurrency-control/#ysql-lease-mechanism) between TServers and the Master leader to serve any YSQL DMLs. All locks held by a TServer are released when its lease expires.
 
-Table-level locks are disabled by default. To enable the feature, see [Enable table-level locks](../../../architecture/transactions/concurrency-control/#enable-table-level-locks).
+Table-level locks are enabled by default in v2026.2 and later. To enable them in earlier versions, see [Enable table-level locks](../../../architecture/transactions/concurrency-control/#enable-table-level-locks).
 
 For more information on the lock scopes and lifecycle, see [Table-level locks](../../../architecture/transactions/concurrency-control/#table-level-locks).

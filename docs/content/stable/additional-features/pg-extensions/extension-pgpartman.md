@@ -200,98 +200,31 @@ SELECT partman.create_parent( p_parent_table => 'public.orders',
 ERROR:  partman is not a valid partitioning type for pg_partman
 ```
 
-### ACCESS EXCLUSIVE LOCK
+### Transactional DDL and locks
 
-The pg_partman `create_parent()` function requires an access exclusive lock on the parent table to create new child partitions. Currently, access exclusive locks are not supported in YugabyteDB, and are disabled in this function.
+pg_partman uses [transactional DDL](../../../architecture/transactions/transactional-ddl/), [table-level locks](../../../architecture/transactions/concurrency-control/#table-level-locks), DDL savepoints, and [advisory locks](../../../architecture/transactions/concurrency-control/#advisory-locks), which are all enabled by default in v2026.2 and later. As in PostgreSQL:
 
-### Advisory locks
+- `create_parent()` takes an ACCESS EXCLUSIVE lock on the parent table, and creates a default partition for a native partition set.
+- `run_maintenance()` takes an advisory lock so that only one maintenance run is active at a time, and maintains partition sets that have a default partition.
+- `partition_data_time()` and `partition_data_id()` move rows out of the default partition into new child partitions.
+- `undo_partition()` is supported.
 
-[Advisory locks](../../../architecture/transactions/concurrency-control/#advisory-locks), used in some pg_partman functions to create or drop/delete partitioned tables, are not currently supported in pg_partman in YugabyteDB. Attempts to acquire these locks are disabled.
+When you upgrade to v2026.2 from an earlier version, this behavior takes effect after the upgrade is finalized. Finalizing the upgrade updates pg_partman to version `4.7.4-yb-1.0` in each database that has it installed.
+
+pg_partman has the following limitations in versions before v2026.2, and if you disable transactional DDL, table-level locks, or DDL savepoints, or set the YB-TServer flag `ysql_yb_pg_partman_use_native_txn_ddl_and_locks` to false:
+
+- `create_parent()` doesn't lock the parent table, and doesn't create a default partition.
+- `run_maintenance()` skips partition sets that have a default partition, and doesn't take an advisory lock, so it doesn't prevent overlapping maintenance runs.
+- `partition_data_time()` and `partition_data_id()` don't move rows out of a default partition.
+- `undo_partition()` fails with an error.
+
+If advisory locks are disabled, the pg_partman functions that take advisory locks fail.
+
+Before you disable any of these features or the flag, move the rows out of each default partition using `partition_data_time()` or `partition_data_id()`, and then drop the default partitions. Otherwise, `run_maintenance()` skips those partition sets, including retention, and rows collect in their default partitions.
 
 ### Background worker process
 
 The pg_partman background worker process, which automates partition maintenance without the need of an external scheduler, is disabled in favor of using pg_cron to manage such tasks externally.
-
-### undo_partition function
-
-The `undo_partition()` function, which moves data from child tables back to a target table, is disabled.
-
-As part of `undo_partition()`, all data from child partitions is moved out to the target table and after that the child table is detached from the parent table. This is done in an iterative manner, looping through each child.
-
-`undo_partition()` is disabled because YugabyteDB does not currently support transactional DDL operations (the DMLs (deleting data from child tables) and DDLs (detaching child tables) will cause conflicts), which are required for this functionality.
-
-For example:
-
-```sql
-SELECT partman.undo_partition(p_parent_table => 'public.orders');
-```
-
-```output
-ERROR:  undo_partition not supported yet in YugabyteDB
-```
-
-### Default partition creation
-
-Creation and use of default partitions are disabled. If a default partition is created, `partition_data_proc` and `run_maintenance()` operations will exit early without performing any operation.
-
-For example:
-
-```sql
-SELECT partman.create_parent( p_parent_table => 'public.orders',
-  p_control => 'order_date',
-  p_type => 'native',
-  p_interval =>'monthly',
-  p_premake => 5
-);
-```
-
-```output
-  create_parent
----------------
-  t
-(1 row)
-```
-
-```sql
-\d
-```
-
-```output
-                      List of relations
-  Schema |        Name         |       Type        |  Owner
---------+---------------------+-------------------+----------
-  public | orders              | partitioned table | yugabyte
-  public | orders_order_id_seq | sequence          | yugabyte
-  public | orders_p2024_06     | table             | yugabyte
-  public | orders_p2024_07     | table             | yugabyte
-  public | orders_p2024_08     | table             | yugabyte
-  public | orders_p2024_09     | table             | yugabyte
-  public | orders_p2024_10     | table             | yugabyte
-  public | orders_p2024_11     | table             | yugabyte
-  public | orders_p2024_12     | table             | yugabyte
-  public | orders_p2025_01     | table             | yugabyte
-  public | orders_p2025_02     | table             | yugabyte
-  public | orders_p2025_03     | table             | yugabyte
-  public | orders_p2025_04     | table             | yugabyte
-(13 rows)
-
-No default partition created
-```
-
-If you try to create a default partition explicitly and call `run_maintenance()`, the run maintenance job is skipped as follows:
-
-```sql
-CREATE TABLE orders_default PARTITION OF orders DEFAULT;
-SELECT partman.run_maintenance('public.orders');
-```
-
-```output
-NOTICE:  Skip run maintenace job for table public.orders as it has default table attached
-  run_maintenance
------------------
-
-(1 row)
-```
 
 ### Colocated databases
 

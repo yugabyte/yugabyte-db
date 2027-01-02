@@ -4,8 +4,6 @@ headerTitle: Transactional DDL
 linkTitle: Transactional DDL
 description: Learn how to roll back DDL statements in a YugabyteDB transaction using transactional DDL.
 headcontent: Learn how to roll back DDL statements in a transaction
-tags:
-   feature: early-access
 menu:
   stable:
     identifier: transactional-ddl
@@ -16,13 +14,13 @@ type: docs
 
 YugabyteDB can roll back DDL statements that run inside a transaction block. All DDLs supported in YugabyteDB provide the same rollback capabilities as PostgreSQL. These include DDLs on tables, indexes, roles, and materialized views.
 
-For more information and current limitations, see [Transactional DDL](../../../architecture/transactions/transactional-ddl/).
+For more information, see [Transactional DDL](../../../architecture/transactions/transactional-ddl/). For what happens to other sessions while a transaction runs DDL, see [Schema changes and concurrent workloads](../ddl-concurrency/).
 
 ## Roll back a DDL statement
 
 {{< note title="Before you start" >}}
 
-{{<tags/feature/ea idea="1677">}}This example requires transactional DDL (disabled by default). Create and connect to a YugabyteDB universe, then enable `ysql_yb_ddl_transaction_block_enabled` as described in [Enable transactional DDL](../../../architecture/transactions/transactional-ddl/#enable-transactional-ddl).
+This example requires transactional DDL, which is enabled by default in v2026.2 and later. To enable it in earlier versions, see [Enable transactional DDL](../../../architecture/transactions/transactional-ddl/#enable-transactional-ddl).
 
 {{< /note >}}
 

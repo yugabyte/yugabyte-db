@@ -42,10 +42,10 @@ To understand how a transaction is executed, see [Transactional I/O path](transa
 
 ## Transactional DDL
 
-YugabyteDB can roll back DDL statements that run inside a transaction block. Isolation between concurrent DDL is weaker than in PostgreSQL while object locks are still under development.
+As in PostgreSQL, DDL statements that run inside a transaction block commit or roll back with the transaction, and table-level locks isolate them from concurrent transactions.
 
 {{<lead link="transactional-ddl/">}}
-To learn how to enable transactional DDL and what it can roll back, see [Transactional DDL](transactional-ddl/).
+To learn what transactional DDL can roll back, and how it works with table-level locks, see [Transactional DDL](transactional-ddl/).
 {{</lead>}}
 
 ## Skip intents optimization

@@ -89,6 +89,12 @@ ERROR:  The catalog snapshot used for this transaction has been invalidated: exp
 
 This means a breaking DDL (a schema or cluster-wide change, such as `ALTER ROLE` or `REVOKE`) committed on another connection while this query was running. The database aborts the query and returns SQLSTATE [40001](../../develop/learn/transactions/transactions-errorcodes-ysql/#40001-serialization-failure), which is always safe to retry.
 
+This error doesn't occur when [table-level locks](../../architecture/transactions/concurrency-control/#table-level-locks) are enabled, which is the default in v2026.2 and later. You can still see it in the following cases:
+
+- The cluster runs a version before v2026.2, or its upgrade to v2026.2 isn't finalized.
+- Table-level locks are disabled.
+- The session reads as of a past time using `yb_read_time`.
+
 YSQL already attempts to [retry](../../develop/learn/transactions/transactions-retries-ysql/#automatic-retries) some `40001` errors, including this one, transparently on your behalf for plain DML (`SELECT`/`INSERT`/`UPDATE`/`DELETE`) statements. DDL statements are not retried automatically. If you still see this error, retry the statement or transaction from the client.
 
 Most common database-level DDL, such as `CREATE TABLE`, `ALTER TABLE`, or `DROP TABLE`, do not cause this error on their own, because they are not usually breaking DDL (DDL event triggers can sometimes cause exceptions to this rule). It's typically caused by a change with cluster-wide effect, such as a role or tablespace change.

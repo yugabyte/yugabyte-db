@@ -27,7 +27,7 @@ The normal [transactional write path](../transactional-io-path/#write-path) writ
 
 A table created in the current transaction is invisible to other sessions until the transaction commits. Writes into that table therefore do not need intents: YugabyteDB writes regular records directly. That removes roughly half the write work and all of the commit-time cleanup for bulk operations.
 
-Results and durability are unchanged. The writing transaction sees its own data exactly as it would on the normal path.
+Durability is unchanged, and the writing transaction sees its own data exactly as it would on the normal path. A concurrent transaction that is already open during the load can see different results; see [Concurrent readers](#concurrent-readers).
 
 By default this applies to statements run on their own, outside an explicit transaction block. Extending it to `BEGIN` … `COMMIT` is {{<tags/feature/tp idea="2337">}}; see [Enable for transaction blocks](#enable-for-transaction-blocks).
 
@@ -104,7 +104,7 @@ Applications that already retry on serialization failures need no change. Applic
 
 ## Concurrent readers
 
-When a transaction uses this optimization, each row is written with the timestamp of that individual write rather than the transaction's commit timestamp. A concurrent session whose snapshot falls in the middle of the load can therefore see some of those rows but not others, and can see them even though the writing transaction had not committed when that snapshot was taken.
+When a transaction uses this optimization, each row is written with the timestamp of that individual write rather than the transaction's commit timestamp. If another transaction takes its snapshot in the middle of the load, and then reads the table after the load commits, it can see some of the rows but not others.
 
 In the following timeline, HT is the hybrid timestamp of each step.
 
@@ -118,15 +118,15 @@ In the following timeline, HT is the hybrid timestamp of each step.
 | HT 15 | `COMMIT;` | |
 | HT 20 | | `SELECT * FROM test;` |
 
-Expected: Session 2 sees no rows. Its snapshot was taken at HT 5, and Session 1 did not commit until HT 15, so none of those writes should be visible.
+On the normal write path, Session 2 sees no rows. Its snapshot was taken at HT 5, and Session 1 did not commit until HT 15, so none of those writes should be visible.
 
-Actual: Session 2 sees write 1. That row was stored as a regular record at HT 3, which is earlier than Session 2's snapshot at HT 5, so the snapshot includes it. Writes 2 and 3 happened after HT 5, so they stay invisible. A concurrent reader can therefore observe a partially loaded table, which breaks the usual all-or-nothing visibility of a transaction.
+With the optimization, Session 2 sees write 1. That row was stored as a regular record at HT 3, which is earlier than Session 2's snapshot at HT 5, so the snapshot includes it. Writes 2 and 3 happened after HT 5, so they stay invisible. Session 2 therefore observes a partially loaded table, which breaks the usual all-or-nothing visibility of a transaction.
 
 Repeatable Read and Serializable readers are the clearest case, because they hold a snapshot across statements. Read Committed readers can hit it too: a statement may resolve a table's metadata at a later time than the time it reads data at. For example, when it reads another table first, or because of clock skew between nodes, which reproduces the same gap in a single statement.
 
-The issue only arises when another session queries the table while the loading transaction is still running. It cannot affect a table no one else is reading yet, which is the usual case for the bulk loads this optimization targets.
+This affects only transactions whose snapshot was taken before the load committed. Transactions that start after the load commits see all of the rows.
 
-If concurrent readers may query the table during the load, turn the optimization off for that work:
+If transactions that are open during the load may read the table after it commits, turn the optimization off for that work:
 
 ```plpgsql
 SET yb_enable_new_relation_fastpath_write = off;

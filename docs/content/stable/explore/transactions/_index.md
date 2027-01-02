@@ -22,7 +22,7 @@ The following table summarizes the support for transactions across the YSQL and 
 | Isolation levels | Serializable<br/>Snapshot<br/>Read Committed | Snapshot | Repeatable read isolation level in PostgreSQL maps to snapshot isolation in YSQL. |
 | `AUTOCOMMIT = false` setting | Yes | No | The transaction must be expressed as one statement in YCQL. |
 | Explicit locking | Yes | No | Ability to perform row- and table-level locking |
-| {{<tags/feature/ea idea="1677">}} Transactional DDL | Yes  | No | DDL statements inside a transaction block commit or roll back with that transaction. Disabled by default. |
+| Transactional DDL | Yes  | No | DDL statements inside a transaction block commit or roll back with that transaction. Enabled by default starting in v2026.2. |
 
 <!--
 | [Non-transactional tables] | No | Yes | Ability to disable multi-row transactions on a per-table basis. <br/>Useful for some features such as automatic data expiry. |
@@ -44,7 +44,7 @@ The following table summarizes the support for transactions across the YSQL and 
 
   {{<index/item
     title="Explicit locking"
-    body="Explicit row-level locking in YSQL."
+    body="Row, table, and advisory locks in YSQL."
     href="explicit-locking/"
     icon="fa-thin fa-lock">}}
 
@@ -53,6 +53,12 @@ The following table summarizes the support for transactions across the YSQL and 
     body="Roll back a DDL statement that runs inside a transaction."
     href="transactional-ddl/"
     icon="fa-thin fa-table">}}
+
+  {{<index/item
+    title="Schema changes and concurrent workloads"
+    body="What waits for what when transactions and schema changes run at the same time."
+    href="ddl-concurrency/"
+    icon="fa-thin fa-hourglass-half">}}
 
   {{<index/item
     title="Faster writes to new tables"

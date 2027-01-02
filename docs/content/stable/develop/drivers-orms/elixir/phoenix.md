@@ -84,7 +84,7 @@ Assuming that your YugabyteDB cluster is running locally, do the following:
     pool_size: 10
     ```
 
-- Add the `migration_lock: false` setting to the database configuration. Ecto acquires exclusive table locks while running database migrations, but this type of lock is not currently supported by YugabyteDB. Track [GitHub issue 5384](https://github.com/yugabyte/yugabyte-db/issues/5384) to understand details and get updates.
+- In versions before v2026.2, or if [table-level locks](../../../../architecture/transactions/concurrency-control/#table-level-locks) are disabled, add the `migration_lock: false` setting to the database configuration. Ecto acquires exclusive table locks while running database migrations, and these versions don't support this type of lock by default.
 
     ```elixir
     config :sample_yugabytedb_phoenix_app, SampleYugabytedbPhoenixApp.Repo,

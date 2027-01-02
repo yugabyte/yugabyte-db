@@ -27,7 +27,7 @@ YugabyteDB normally writes rows into a provisional store first ([intents](../../
 
 When a statement writes into a table that the same transaction created, no other session can see that table until the transaction commits. YugabyteDB detects this and writes straight to the main store, which removes roughly half the write work and all of the commit-time cleanup for bulk operations.
 
-Results and durability are unchanged, and the writing transaction sees its own data exactly as it would otherwise.
+Durability is unchanged, and the writing transaction sees its own data exactly as it would otherwise. Transactions that are already open during the load can see a partially loaded table; see [Limitations](#limitations).
 
 ## Try it
 
@@ -40,7 +40,7 @@ CREATE TABLE sample AS
   SELECT generate_series(1, 100000) AS id;
 ```
 
-To turn the optimization off for a session (for example, if other sessions may query the table during the load):
+To turn the optimization off for a session:
 
 ```plpgsql
 SET yb_enable_new_relation_fastpath_write = off;
@@ -88,6 +88,6 @@ The following are not sped up. Statements still succeed; they use the normal wri
 - `REFRESH MATERIALIZED VIEW CONCURRENTLY`.
 - Statements inside a transaction block under Repeatable Read or Serializable isolation, even with the preview setting enabled. Statements run on their own still benefit at every isolation level.
 
-If concurrent sessions may query the table while it is being loaded, turn the optimization off for that work, or see [Concurrent readers](../../../architecture/transactions/skip-intents/#concurrent-readers).
+A transaction that is open during the load, and reads the table after the load commits, can see some of the rows but not others. If that matters for your workload, turn the optimization off for the load. For details, see [Concurrent readers](../../../architecture/transactions/skip-intents/#concurrent-readers).
 
 For session settings and flags, see [`yb_enable_new_relation_fastpath_write`](../../../reference/configuration/yb-tserver/#yb-enable-new-relation-fastpath-write).
