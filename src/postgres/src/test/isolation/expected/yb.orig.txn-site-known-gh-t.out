@@ -1,0 +1,170 @@
+Parsed test spec with 5 sessions
+
+starting permutation: z_ro z_sel z_chain z_iso z_sel b_upd z_sel z_c
+step z_ro: BEGIN READ ONLY;
+step z_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step z_chain: COMMIT AND CHAIN;
+step z_iso: SHOW transaction_read_only;
+transaction_read_only
+---------------------
+on                   
+(1 row)
+
+step z_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_upd: UPDATE t SET v = v + 1 WHERE k = 1;
+step z_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step z_c: COMMIT;
+
+starting permutation: z_rod z_sel z_chain z_iso z_sel b_upd z_sel z_c
+step z_rod: BEGIN READ ONLY DEFERRABLE;
+step z_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step z_chain: COMMIT AND CHAIN;
+step z_iso: SHOW transaction_read_only;
+transaction_read_only
+---------------------
+on                   
+(1 row)
+
+step z_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_upd: UPDATE t SET v = v + 1 WHERE k = 1;
+step z_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step z_c: COMMIT;
+
+starting permutation: a_rr a_sel b_ddl a_cat a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_ddl: CREATE TABLE newt (k int);
+step a_cat: SELECT count(*) AS newt_in_pg_class FROM pg_class WHERE relname = 'newt';
+newt_in_pg_class
+----------------
+               0
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: a_rr_a03 a_sel_a03 b_insc_a03 a_delp_cas_a03 a_c_a03 a_show_c_a03
+step a_rr_a03: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel_a03: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_insc_a03: INSERT INTO c VALUES (200, 1);
+step a_delp_cas_a03: DELETE FROM p WHERE k = 1;
+ERROR:  could not serialize access due to concurrent update
+step a_c_a03: COMMIT;
+step a_show_c_a03: SELECT 'c' AS tbl, k, pref FROM c ORDER BY k;
+tbl|  k|pref
+---+---+----
+c  |200|   1
+(1 row)
+
+
+starting permutation: a_rr_a03 a_sel_a03 a_sleep_a03 b_insc_a03 a_delp_cas_a03 a_c_a03 a_show_c_a03
+step a_rr_a03: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel_a03: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep_a03: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_insc_a03: INSERT INTO c VALUES (200, 1);
+step a_delp_cas_a03: DELETE FROM p WHERE k = 1;
+ERROR:  could not serialize access due to concurrent update
+step a_c_a03: COMMIT;
+step a_show_c_a03: SELECT 'c' AS tbl, k, pref FROM c ORDER BY k;
+tbl|  k|pref
+---+---+----
+c  |200|   1
+(1 row)
+
+
+starting permutation: a_rr_a03 a_sel_a03 b_insg2_a03 a_delg0_a03 a_c_a03 a_show_g_a03
+step a_rr_a03: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel_a03: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_insg2_a03: INSERT INTO g2 VALUES (101, 10);
+step a_delg0_a03: DELETE FROM g0 WHERE k = 1;
+ERROR:  could not serialize access due to concurrent update
+step a_c_a03: COMMIT;
+step a_show_g_a03: SELECT 'g1' AS tbl, k FROM g1 UNION ALL SELECT 'g2', k FROM g2 ORDER BY 1, 2;
+tbl|  k
+---+---
+g1 | 10
+g2 |100
+g2 |101
+(3 rows)
+
+
+starting permutation: a_rr_a03 a_sel_a03 a_sleep_a03 b_insg2_a03 a_delg0_a03 a_c_a03 a_show_g_a03
+step a_rr_a03: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel_a03: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep_a03: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_insg2_a03: INSERT INTO g2 VALUES (101, 10);
+step a_delg0_a03: DELETE FROM g0 WHERE k = 1;
+ERROR:  could not serialize access due to concurrent update
+step a_c_a03: COMMIT;
+step a_show_g_a03: SELECT 'g1' AS tbl, k FROM g1 UNION ALL SELECT 'g2', k FROM g2 ORDER BY 1, 2;
+tbl|  k
+---+---
+g1 | 10
+g2 |100
+g2 |101
+(3 rows)
+

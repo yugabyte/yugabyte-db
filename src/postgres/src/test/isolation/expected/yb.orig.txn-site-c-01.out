@@ -1,0 +1,149 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b_begin b_updv a_rc a_ins b_c a_c a_sel
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_updv: UPDATE parent SET v = v + 1 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ins: INSERT INTO child VALUES (1, 1);
+step b_c: COMMIT;
+step a_c: COMMIT;
+step a_sel: SELECT * FROM child ORDER BY k;
+k|p
+-+-
+1|1
+(1 row)
+
+
+starting permutation: b_begin b_updk a_rc a_ins b_c a_rb a_sel
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_updk: UPDATE parent SET k = 50 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ins: INSERT INTO child VALUES (1, 1); <waiting ...>
+step b_c: COMMIT;
+step a_ins: <... completed>
+ERROR:  insert or update on table "child" violates foreign key constraint "child_p_fkey"
+step a_rb: ROLLBACK;
+step a_sel: SELECT * FROM child ORDER BY k;
+k|p
+-+-
+(0 rows)
+
+
+starting permutation: b_begin b_del a_rc a_ins b_rb a_c a_sel
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_del: DELETE FROM parent WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ins: INSERT INTO child VALUES (1, 1); <waiting ...>
+step b_rb: ROLLBACK;
+step a_ins: <... completed>
+step a_c: COMMIT;
+step a_sel: SELECT * FROM child ORDER BY k;
+k|p
+-+-
+1|1
+(1 row)
+
+
+starting permutation: a_s2 b_del46 a_rc a_insall a_rb a_sel
+step a_s2: DO $$ BEGIN PERFORM set_config('ysql_session_max_batch_size', '2', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_del46: DELETE FROM parent WHERE k IN (4, 6);
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_insall: INSERT INTO child SELECT g, g FROM generate_series(1, 8) g;
+ERROR:  insert or update on table "child" violates foreign key constraint "child_p_fkey"
+step a_rb: ROLLBACK;
+step a_sel: SELECT * FROM child ORDER BY k;
+k|p
+-+-
+(0 rows)
+
+
+starting permutation: a_rr a_other b_del a_ins a_rb a_sel
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_other: SELECT * FROM other;
+k
+-
+1
+(1 row)
+
+step b_del: DELETE FROM parent WHERE k = 1;
+step a_ins: INSERT INTO child VALUES (1, 1);
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_rb: ROLLBACK;
+step a_sel: SELECT * FROM child ORDER BY k;
+k|p
+-+-
+(0 rows)
+
+
+starting permutation: a_nobatch a_rc a_lockks a_ins b_del a_c b_par a_sel
+step a_nobatch: DO $$ BEGIN PERFORM set_config('yb_explicit_row_locking_batch_size', '1', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lockks: SELECT * FROM parent WHERE k = 1 FOR KEY SHARE;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_ins: INSERT INTO child VALUES (1, 1);
+step b_del: DELETE FROM parent WHERE k = 1; <waiting ...>
+step a_c: COMMIT;
+step b_del: <... completed>
+ERROR:  update or delete on table "parent" violates foreign key constraint "child_p_fkey" on table "child"
+step b_par: SELECT * FROM parent WHERE k IN (1, 50) ORDER BY k;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sel: SELECT * FROM child ORDER BY k;
+k|p
+-+-
+1|1
+(1 row)
+
+
+starting permutation: a_ser a_lockup a_ins b_del a_c b_par a_sel
+step a_ser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_lockup: SELECT * FROM parent WHERE k = 1 FOR UPDATE;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_ins: INSERT INTO child VALUES (1, 1);
+step b_del: DELETE FROM parent WHERE k = 1; <waiting ...>
+step a_c: COMMIT;
+step b_del: <... completed>
+ERROR:  update or delete on table "parent" violates foreign key constraint "child_p_fkey" on table "child"
+step b_par: SELECT * FROM parent WHERE k IN (1, 50) ORDER BY k;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sel: SELECT * FROM child ORDER BY k;
+k|p
+-+-
+1|1
+(1 row)
+
+
+starting permutation: a_rc a_sp a_ins a_rbsp b_del a_ins2 a_rb a_sel b_par
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_sp: SAVEPOINT s;
+step a_ins: INSERT INTO child VALUES (1, 1);
+step a_rbsp: ROLLBACK TO SAVEPOINT s;
+step b_del: DELETE FROM parent WHERE k = 1;
+step a_ins2: INSERT INTO child VALUES (2, 1);
+ERROR:  insert or update on table "child" violates foreign key constraint "child_p_fkey"
+step a_rb: ROLLBACK;
+step a_sel: SELECT * FROM child ORDER BY k;
+k|p
+-+-
+(0 rows)
+
+step b_par: SELECT * FROM parent WHERE k IN (1, 50) ORDER BY k;
+k|v
+-+-
+(0 rows)
+

@@ -1,0 +1,37 @@
+Parsed test spec with 3 sessions
+
+starting permutation: b_begin b_upd1 a_begin a_one a_doddl b_c a_cntn1 a_c r_sel r_n
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step a_doddl: DO $$ BEGIN CREATE TABLE n1 (k int); UPDATE t SET v = v + 1 WHERE k IN (0, 1); END $$; <waiting ...>
+step b_c: COMMIT;
+step a_doddl: <... completed>
+step a_cntn1: SELECT count(*) AS n1_rows FROM n1;
+n1_rows
+-------
+      0
+(1 row)
+
+step a_c: COMMIT;
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 1
+1|21
+2|20
+3|30
+(4 rows)
+
+step r_n: SELECT relname FROM pg_class WHERE relname = 'n1';
+relname
+-------
+n1     
+(1 row)
+

@@ -1,0 +1,124 @@
+Parsed test spec with 10 sessions
+
+starting permutation: a_bm_b02 b_b_b02 b_t4s1_b02 a_bser_b02 a_bmu_b02 b_c_b02 a_c_b02
+step a_bm_b02: SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = on;
+               DO $$ BEGIN PERFORM set_config('yb_enable_bitmapscan', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_b_b02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_t4s1_b02: SELECT k FROM t4 WHERE k = 1 FOR SHARE;
+k
+-
+1
+(1 row)
+
+step a_bser_b02: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_bmu_b02: SELECT k, w FROM t4 WHERE w = 100 FOR UPDATE; <waiting ...>
+step b_c_b02: COMMIT;
+step a_bmu_b02: <... completed>
+k|  w
+-+---
+1|100
+(1 row)
+
+step a_c_b02: COMMIT;
+
+starting permutation: a_bm_b02 a_bser_b02 a_bmu_b02 b_b_b02 b_t4s1_b02 a_c_b02 b_c_b02
+step a_bm_b02: SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = on;
+               DO $$ BEGIN PERFORM set_config('yb_enable_bitmapscan', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step a_bser_b02: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_bmu_b02: SELECT k, w FROM t4 WHERE w = 100 FOR UPDATE;
+k|  w
+-+---
+1|100
+(1 row)
+
+step b_b_b02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_t4s1_b02: SELECT k FROM t4 WHERE k = 1 FOR SHARE; <waiting ...>
+step a_c_b02: COMMIT;
+step b_t4s1_b02: <... completed>
+k
+-
+1
+(1 row)
+
+step b_c_b02: COMMIT;
+
+starting permutation: a_upsmode_c02 b_begin_c02 b_ins8_c02 a_rc_c02 a_ins8_c02 b_c_c02 a_rb_c02 a_tio_c02
+step a_upsmode_c02: DO $$ BEGIN PERFORM set_config('yb_enable_upsert_mode', 'true', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_begin_c02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ins8_c02: INSERT INTO tio VALUES (8, 800);
+step a_rc_c02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ins8_c02: INSERT INTO tio VALUES (8, 2); <waiting ...>
+step b_c_c02: COMMIT;
+step a_ins8_c02: <... completed>
+ERROR:  duplicate key value violates unique constraint "tio_pkey"
+step a_rb_c02: ROLLBACK;
+step a_tio_c02: SELECT * FROM tio ORDER BY k;
+k|  v
+-+---
+1| 10
+2| 20
+3| 30
+4| 40
+6| 60
+8|800
+(6 rows)
+
+
+starting permutation: a_rc_c04 a_sp_c04 a_lt_c04 a_rbsp_c04 b_selt_c04 a_c_c04
+step a_rc_c04: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_sp_c04: SAVEPOINT s;
+step a_lt_c04: LOCK TABLE t IN ACCESS EXCLUSIVE MODE;
+step a_rbsp_c04: ROLLBACK TO SAVEPOINT s;
+step b_selt_c04: SELECT * FROM t ORDER BY k;
+k|v
+-+-
+1|1
+2|1
+(2 rows)
+
+step a_c_c04: COMMIT;
+
+starting permutation: b_begin b_adv a_rc a_lt1 a_adv d_sleep3 b_c a_rb a_unall
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_adv: SELECT pg_advisory_xact_lock(20);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lt1: SET LOCAL lock_timeout = '1s';
+step a_adv: SELECT pg_advisory_lock(20); <waiting ...>
+step d_sleep3: SELECT pg_sleep(3);
+pg_sleep
+--------
+        
+(1 row)
+
+step a_adv: <... completed>
+ERROR:  canceling statement due to lock timeout
+step b_c: COMMIT;
+step a_rb: ROLLBACK;
+step a_unall: SELECT pg_advisory_unlock_all();
+pg_advisory_unlock_all
+----------------------
+                      
+(1 row)
+
+
+starting permutation: c_dflt a_rc a_lock1 c_seen a_rb
+step c_dflt: DO $$ BEGIN EXECUTE 'RESET yb_locks_min_txn_age'; EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k|v
+-+-
+1|1
+(1 row)
+
+step c_seen: SELECT count(*) > 0 AS a_seen FROM pg_locks l JOIN pg_stat_activity s ON true WHERE s.application_name ~ 'yb.orig.txn-site-known-new-l/a$' AND s.datname = current_database() AND l.locktype <> 'virtualxid' AND (l.pid = s.pid OR l.pid IS NULL AND to_jsonb(l) -> 'ybdetails' ->> 'transactionid' = to_jsonb(s) ->> 'yb_backend_xid');
+a_seen
+------
+t     
+(1 row)
+
+step a_rb: ROLLBACK;
