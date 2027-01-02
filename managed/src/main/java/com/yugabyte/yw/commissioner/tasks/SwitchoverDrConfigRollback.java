@@ -133,7 +133,7 @@ public class SwitchoverDrConfigRollback extends SwitchoverDrConfig {
           isLoadBalancerAltered = isLoadBalancerAltered || restore.isAlterLoadBalancer();
         }
         handleFailedBackupAndRestore(
-            backupList, restoreList, false /* isAbort */, isLoadBalancerAltered);
+            e, backupList, restoreList, false /* isAbort */, isLoadBalancerAltered);
         throw new RuntimeException(e);
       } finally {
         // Unlock the target universe.

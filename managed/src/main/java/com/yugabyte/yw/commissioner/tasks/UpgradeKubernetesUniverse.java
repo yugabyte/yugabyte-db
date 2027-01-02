@@ -170,6 +170,7 @@ public class UpgradeKubernetesUniverse extends KubernetesTaskBase {
       // If the task failed, we don't want the loadbalancer to be disabled,
       // so we enable it again in case of errors.
       setTaskQueueAndRun(
+          t,
           () ->
               createLoadBalancerStateChangeTask(true /*enable*/)
                   .setSubTaskGroupType(getTaskSubGroupType()));
