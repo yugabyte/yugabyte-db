@@ -758,6 +758,19 @@ YbcStatus YBCPgNewTruncateColocated(YbcPgOid database_oid,
 
 YbcStatus YBCPgExecTruncateColocated(YbcPgStatement handle);
 
+// Recording TRUNCATE for logical replication ------------------------------------------------------
+// The caller binds the key of a row of the system catalog table, which routes and locks the write.
+YbcStatus YBCPgNewLogTruncate(YbcPgOid database_oid,
+                              YbcPgOid catalog_table_relfilenode_oid,
+                              YbcPgTableLocalityInfo locality_info,
+                              const YbcPgOid *table_oids,
+                              size_t num_tables,
+                              bool cascade,
+                              bool restart_identity,
+                              YbcPgStatement *handle);
+
+YbcStatus YBCPgExecLogTruncate(YbcPgStatement handle);
+
 // SELECT ------------------------------------------------------------------------------------------
 YbcStatus YBCPgNewSelect(YbcPgOid database_oid,
                          YbcPgOid table_relfilenode_oid,

@@ -2754,6 +2754,14 @@ ExecuteTruncateGuts(List *explicit_rels,
 	}
 
 	/*
+	 * YB: YB's logical decoding does not read the WAL record above.  Like it,
+	 * this must come before the AFTER triggers, which can insert rows that the
+	 * subscriber must keep.
+	 */
+	if (IsYugaByteEnabled() && relids_logged != NIL)
+		YbLogTruncate(relids_logged, behavior == DROP_CASCADE, restart_seqs);
+
+	/*
 	 * Process all AFTER STATEMENT TRUNCATE triggers.
 	 */
 	resultRelInfo = resultRelInfos;

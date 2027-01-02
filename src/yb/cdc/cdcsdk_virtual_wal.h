@@ -124,6 +124,7 @@ class CDCSDKVirtualWAL {
     int insert_records = 0;
     int update_records = 0;
     int delete_records = 0;
+    int truncate_records = 0;
     int ddl_records = 0;
     std::unordered_set<uint32_t> txn_ids;
     uint32_t min_txn_id = std::numeric_limits<uint32_t>::max();

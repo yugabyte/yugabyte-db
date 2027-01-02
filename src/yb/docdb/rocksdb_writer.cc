@@ -455,6 +455,28 @@ Status TransactionalWriter::Apply(rocksdb::DirectWriteHandler& handler) {
     handler.Put(key, value);
   }
 
+  if (put_batch_.has_pg_truncate_info()) {
+    auto key_type = KeyEntryTypeAsChar::kTransactionId;
+    DocHybridTimeBuffer doc_ht_buffer;
+    dockv::DocHybridTimeWordBuffer inverted_doc_ht_buffer;
+    // Encoded like the reverse index keys of the intents (AddIntent), so CDC reads the TRUNCATE at
+    // its place among the rows of the transaction.
+    std::array<Slice, 3> key = {{
+      Slice(&key_type, sizeof(key_type)),
+      transaction_id_.AsSlice(),
+      dockv::InvertEncodedDocHT(
+          doc_ht_buffer.EncodeWithValueType(hybrid_time_, write_id_++), &inverted_doc_ht_buffer),
+    }};
+    auto header = dockv::PgTruncateRecord {
+      .subtransaction_id = subtransaction_id_,
+      .write_id = intra_txn_write_id_++,
+      .info = Slice(),
+    }.EncodeHeader();
+    std::array<Slice, 2> value = {{Slice(header), Slice(put_batch_.pg_truncate_info())}};
+
+    handler.Put(key, value);
+  }
+
   // Apply advisory locks.
   for (auto& lock_pair : put_batch_.lock_pairs()) {
     if (lock_pair.is_lock()) {
@@ -777,6 +799,9 @@ Status IntentsWriter::Apply(rocksdb::DirectWriteHandler& handler) {
             CheckedRead<SubTransactionId, BigEndian>(reverse_index_value)));
         RETURN_NOT_OK(context_.DeleteVectorIds(
             key_slice, subtransaction_id, reverse_index_value, handler));
+        continue;
+      } else if (dockv::IsPgTruncateRecord(reverse_index_value)) {
+        context_.PgTruncate(key_slice, handler);
         continue;
       }
     }
@@ -1209,6 +1234,12 @@ Status RemoveIntentsContext::DeleteVectorIds(
   YB_TRANSACTION_DUMP(RemoveIntent, transaction_id(), reason_, key);
   RegisterRecord();
   return Status::OK();
+}
+
+void RemoveIntentsContext::PgTruncate(Slice key, rocksdb::DirectWriteHandler& handler) {
+  handler.SingleDelete(key);
+  YB_TRANSACTION_DUMP(RemoveIntent, transaction_id(), reason_, key);
+  RegisterRecord();
 }
 
 struct ExternalTxnApplyStateData {

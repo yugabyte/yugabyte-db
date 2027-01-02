@@ -185,6 +185,8 @@ namespace yb::dockv {
     ((kInt32, 'H'))  /* ASCII code 72 */ \
     ((kInt64, 'I'))  /* ASCII code 73 */ \
     ((kUInt32, 'O'))  /* ASCII code 79 */ \
+    /* A TRUNCATE statement in the reverse index of a transaction, see PgTruncateRecord. */ \
+    ((kPgTruncate, 'P'))  /* ASCII code 80 */ \
     ((kVector, 'R'))  /* ASCII code 82 */ \
     ((kString, 'S'))  /* ASCII code 83 */ \
     ((kTrue, 'T'))  /* ASCII code 84 */ \

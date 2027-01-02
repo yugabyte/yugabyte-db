@@ -4063,3 +4063,18 @@ YBCGetReplicaIdentityForRelation(Oid relid)
 	Assert(found);
 	return value->identity_type;
 }
+
+/*
+ * Whether the slot streams the relation.  A TRUNCATE can also cover relations
+ * that it does not stream, for which YBCGetReplicaIdentityForRelation() must
+ * not be called.
+ */
+bool
+YbSlotHasReplicaIdentityForRelation(Oid relid)
+{
+	Assert(MyReplicationSlot);
+	Assert(MyReplicationSlot->data.yb_replica_identities);
+
+	return hash_search(MyReplicationSlot->data.yb_replica_identities, &relid,
+					   HASH_FIND, NULL) != NULL;
+}

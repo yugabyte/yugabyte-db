@@ -134,6 +134,25 @@ enum class VectorIndexRecordType : uint8_t {
 // the delete list of a batch, rather than an intent key.
 bool IsVectorIndexRecord(Slice reverse_index_value);
 
+// A TRUNCATE statement recorded in a transaction for logical replication. Only the reverse index
+// holds it, as a kPgTruncate value: applying the transaction drops it, and CDC reads it before.
+struct PgTruncateRecord {
+  SubTransactionId subtransaction_id;
+  IntraTxnWriteId write_id;
+  // Serialized PgsqlTruncateInfoPB.
+  Slice info;
+
+  // The value up to the info.
+  std::string EncodeHeader() const;
+  static Result<PgTruncateRecord> Decode(Slice reverse_index_value);
+};
+
+bool IsPgTruncateRecord(Slice reverse_index_value);
+
+// Whether the value of a reverse index record of a transaction is something other than an intent
+// key.
+bool IsNonIntentRecord(Slice reverse_index_value);
+
 YB_STRONGLY_TYPED_BOOL(LastKey);
 
 // Enumerates intents corresponding to provided key value pairs.

@@ -323,6 +323,7 @@ class PgOperationBuffer::Impl {
         case PgsqlWriteRequestPB::PGSQL_DELETE:
         case PgsqlWriteRequestPB::PGSQL_TRUNCATE_COLOCATED:
         case PgsqlWriteRequestPB::PGSQL_FETCH_SEQUENCE:
+        case PgsqlWriteRequestPB::PGSQL_LOG_TRUNCATE:
           is_index_row_rewrite_optimization_allowed = false;
           break;
         default:

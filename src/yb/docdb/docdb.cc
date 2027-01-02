@@ -426,6 +426,27 @@ Result<ApplyTransactionState> GetIntentsBatchForCDC(
         continue;
       }
 
+      if (dockv::IsPgTruncateRecord(reverse_index_value)) {
+        if (cur_records >= max_records) {
+          return ApplyTransactionState{
+              .key = key_slice.ToBuffer(), .write_id = write_id, .aborted = {}};
+        }
+        auto record = VERIFY_RESULT(dockv::PgTruncateRecord::Decode(reverse_index_value));
+        if (!aborted.Test(record.subtransaction_id)) {
+          IntentKeyValueForCDC truncate;
+          truncate.reverse_index_key = key_slice.ToBuffer();
+          truncate.write_id = record.write_id;
+          truncate.intent_ht = VERIFY_RESULT(dockv::DecodeInvertedDocHt(
+              key_slice.WithoutPrefix(key_prefix.size())));
+          truncate.pg_truncate_info = record.info.ToBuffer();
+          key_value_intents->push_back(std::move(truncate));
+          ++cur_records;
+        }
+        write_id = record.write_id + 1;
+        reverse_index_iter.Next();
+        continue;
+      }
+
       if (!reverse_index_value.empty() && reverse_index_value[0] == KeyEntryTypeAsChar::kBitSet) {
         reverse_index_value.remove_prefix(1);
         RETURN_NOT_OK(OneWayBitmap::Skip(&reverse_index_value));

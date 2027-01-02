@@ -181,6 +181,9 @@ class IntentsWriterContext {
       Slice key, SubTransactionId subtransaction_id, Slice ids,
       rocksdb::DirectWriteHandler& handler) = 0;
 
+  // Called for a dockv::PgTruncateRecord. It holds nothing to apply.
+  virtual void PgTruncate(Slice key, rocksdb::DirectWriteHandler& handler) {}
+
   virtual Status Complete(rocksdb::DirectWriteHandler& handler, bool transaction_finished) = 0;
 
   // Called from IntentsWriter::WriteApplied.
@@ -458,6 +461,8 @@ class RemoveIntentsContext : public IntentsWriterContext {
   Status DeleteVectorIds(
       Slice key, SubTransactionId subtransaction_id, Slice ids,
       rocksdb::DirectWriteHandler& handler) override;
+
+  void PgTruncate(Slice key, rocksdb::DirectWriteHandler& handler) override;
 
  private:
   uint8_t reason_;

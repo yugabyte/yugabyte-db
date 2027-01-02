@@ -371,7 +371,8 @@ class TransactionLoader::Executor {
       // The delete list record of a batch holds vector ids, not an intent key.
       // With the inverted key it sorts after the strong write intents of its batch, with the old
       // plain key before all intents of the transaction.
-      if (dockv::IsVectorIndexRecord(intents_iterator_.value())) {
+      // A TRUNCATE record holds no intent key either.
+      if (dockv::IsNonIntentRecord(intents_iterator_.value())) {
         intents_iterator_.Prev();
         continue;
       }

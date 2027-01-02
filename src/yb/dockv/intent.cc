@@ -26,6 +26,7 @@
 
 #include "yb/gutil/endian.h"
 
+#include "yb/util/endian_util.h"
 #include "yb/util/ref_cnt_buffer.h"
 #include "yb/util/status_format.h"
 
@@ -282,6 +283,36 @@ bool IntentValueType(char ch) {
 bool IsVectorIndexRecord(Slice reverse_index_value) {
   return reverse_index_value.starts_with(ValueEntryTypeAsChar::kDeleteVectorIds) ||
          reverse_index_value.starts_with(ValueEntryTypeAsChar::kVectorIndexRecord);
+}
+
+std::string PgTruncateRecord::EncodeHeader() const {
+  static_assert(sizeof(SubTransactionId) == sizeof(uint32_t));
+  static_assert(sizeof(IntraTxnWriteId) == sizeof(uint32_t));
+  char buffer[1 + sizeof(SubTransactionId) + sizeof(IntraTxnWriteId)];
+  buffer[0] = ValueEntryTypeAsChar::kPgTruncate;
+  BigEndian::Store32(buffer + 1, subtransaction_id);
+  BigEndian::Store32(buffer + 1 + sizeof(SubTransactionId), write_id);
+  return std::string(buffer, sizeof(buffer));
+}
+
+Result<PgTruncateRecord> PgTruncateRecord::Decode(Slice reverse_index_value) {
+  RETURN_NOT_OK(reverse_index_value.consume_byte(ValueEntryTypeAsChar::kPgTruncate));
+  auto subtransaction_id = VERIFY_RESULT((
+      CheckedRead<SubTransactionId, BigEndian>(reverse_index_value)));
+  auto write_id = VERIFY_RESULT((CheckedRead<IntraTxnWriteId, BigEndian>(reverse_index_value)));
+  return PgTruncateRecord {
+    .subtransaction_id = subtransaction_id,
+    .write_id = write_id,
+    .info = reverse_index_value,
+  };
+}
+
+bool IsPgTruncateRecord(Slice reverse_index_value) {
+  return reverse_index_value.starts_with(ValueEntryTypeAsChar::kPgTruncate);
+}
+
+bool IsNonIntentRecord(Slice reverse_index_value) {
+  return IsVectorIndexRecord(reverse_index_value) || IsPgTruncateRecord(reverse_index_value);
 }
 
 namespace {

@@ -2649,3 +2649,61 @@ YBCDropColumn(Relation rel, AttrNumber attnum)
 		HandleYBStatus(YBCPgExecAlterTable(handle));
 	}
 }
+
+/*
+ * Whether TRUNCATE is recorded for logical replication in this database.
+ */
+bool
+YbIsTruncateLoggingEnabled(void)
+{
+	/*
+	 * Without a DDL transaction block, the record would not be part of the
+	 * transaction that writes the rows around the TRUNCATE.
+	 */
+	return yb_enable_replication_slot_truncate &&
+		yb_enable_replication_slot_transactional_ddl &&
+		YBIsDdlTransactionBlockEnabled() &&
+		YbDatabaseHasPublications();
+}
+
+/*
+ * Record a TRUNCATE of the given relations for logical replication, in place of
+ * the XLOG_HEAP_TRUNCATE record that upstream writes.  One record covers the
+ * whole statement, so that the subscriber can truncate all of its tables at
+ * once, as foreign keys between them require.
+ *
+ * It is written to the system catalog tablet rather than to those of the
+ * relations: it needs a single place, and TRUNCATE can replace the latter.
+ */
+void
+YbLogTruncate(List *relids, bool cascade, bool restart_seqs)
+{
+	Relation	pg_class;
+	Oid		   *table_oids;
+	int			num_tables = 0;
+	ListCell   *lc;
+	YbcPgStatement handle = NULL;
+
+	if (!YbIsTruncateLoggingEnabled())
+		return;
+
+	table_oids = palloc_array(Oid, list_length(relids));
+	foreach(lc, relids)
+		table_oids[num_tables++] = lfirst_oid(lc);
+
+	pg_class = table_open(RelationRelationId, RowExclusiveLock);
+	HandleYBStatus(YBCPgNewLogTruncate(YBCGetDatabaseOid(pg_class),
+									   YbGetRelfileNodeId(pg_class),
+									   YbBuildTableLocalityInfo(pg_class),
+									   table_oids, num_tables, cascade,
+									   restart_seqs, &handle));
+
+	/* TRUNCATE has already updated this row, so locking it blocks nobody else. */
+	HandleYBStatus(YBCPgDmlBindColumn(handle, Anum_pg_class_oid,
+									  YBCNewConstant(handle, OIDOID, InvalidOid,
+													 ObjectIdGetDatum(table_oids[0]),
+													 false /* is_null */ )));
+	HandleYBStatus(YBCPgExecLogTruncate(handle));
+	table_close(pg_class, RowExclusiveLock);
+	pfree(table_oids);
+}

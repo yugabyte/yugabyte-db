@@ -273,6 +273,12 @@ Result<std::string> DocDBValueToDebugStr(
       return ToString(VERIFY_RESULT(PostApplyTransactionMetadata::FromPB(metadata_pb)));
     }
     case KeyType::kReverseTxnKey:
+      if (dockv::IsPgTruncateRecord(value)) {
+        auto record = VERIFY_RESULT(dockv::PgTruncateRecord::Decode(value));
+        return Format(
+            "PG TRUNCATE SubTransaction($0) WriteId($1) $2", record.subtransaction_id,
+            record.write_id, record.info.ToDebugHexString());
+      }
       return DocDBKeyToDebugStr(value, StorageDbType::kIntents);
 
     case KeyType::kEmpty:

@@ -18,6 +18,7 @@ import java.lang.String;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import javax.annotation.Nullable;
@@ -35,8 +36,9 @@ import org.slf4j.LoggerFactory;
 public class PgOutputMessageDecoder {
   private static final Logger LOG = LoggerFactory.getLogger(PgOutputMessageDecoder.class);
 
-  public enum PgOutputMessageType { RELATION, TYPE, BEGIN, COMMIT, INSERT, UPDATE, DELETE, ORIGIN }
-  ;
+  public enum PgOutputMessageType {
+    RELATION, TYPE, BEGIN, COMMIT, INSERT, UPDATE, DELETE, ORIGIN, TRUNCATE
+  }
 
   public interface PgOutputMessage {
     PgOutputMessageType messageType();
@@ -671,6 +673,60 @@ public class PgOutputMessageDecoder {
   }
 
   /*
+   * TRUNCATE message
+   *
+   * As in the other messages, equals ignores the oids, but not how many there are.
+   */
+  protected final static class PgOutputTruncateMessage implements PgOutputMessage {
+    final List<Integer> oids;
+    final boolean cascade;
+    final boolean restartIdentity;
+
+    public PgOutputTruncateMessage(List<Integer> oids, boolean cascade, boolean restartIdentity) {
+      this.oids = oids;
+      this.cascade = cascade;
+      this.restartIdentity = restartIdentity;
+    }
+
+    public static PgOutputTruncateMessage CreateForComparison(
+        int numTables, boolean cascade, boolean restartIdentity) {
+      return new PgOutputTruncateMessage(
+          Collections.nCopies(numTables, 0), cascade, restartIdentity);
+    }
+
+    @Override
+    public PgOutputMessageType messageType() {
+      return PgOutputMessageType.TRUNCATE;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      if (this == other)
+        return true;
+
+      if (!(other instanceof PgOutputTruncateMessage)) {
+        return false;
+      }
+
+      PgOutputTruncateMessage otherMessage = (PgOutputTruncateMessage) other;
+      return this.oids.size() == otherMessage.oids.size()
+          && this.cascade == otherMessage.cascade
+          && this.restartIdentity == otherMessage.restartIdentity;
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hashCode(oids.size(), cascade, restartIdentity);
+    }
+
+    @Override
+    public String toString() {
+      return String.format("TRUNCATE: (num_tables = %s, cascade = %s, restart_identity = %s)",
+          oids.size(), cascade, restartIdentity);
+    }
+  }
+
+  /*
    * Decode the data passed as bytes into a PgOutputMessage.
    */
   public static PgOutputMessage DecodeBytes(ByteBuffer buf) throws Exception {
@@ -757,6 +813,15 @@ public class PgOutputMessageDecoder {
         buffer.getLong(); // String length
         String origin = decodeString(buffer);
         return new PgOutputOriginMessage(origin);
+
+      case 'T': // TRUNCATE
+        int numTables = buffer.getInt();
+        byte options = buffer.get();
+        List<Integer> oids = new ArrayList<>();
+        for (int i = 0; i < numTables; i++) {
+          oids.add(buffer.getInt());
+        }
+        return new PgOutputTruncateMessage(oids, (options & 1) != 0, (options & 2) != 0);
     }
 
     LOG.info(String.format("Received unknown response %c, returning null", cmd));

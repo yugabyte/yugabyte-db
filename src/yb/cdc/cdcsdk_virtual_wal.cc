@@ -186,6 +186,11 @@ std::string CDCSDKVirtualWAL::LastSentGetChangesRequestInfo::ToString() const {
 
 bool CDCSDKVirtualWAL::IsTabletEligibleForVWAL(
     const std::string& tablet_id, const PartitionPB& tablet_partition_pb) {
+  // Every slot needs the catalog changes, whatever its hash range: they carry the TRUNCATE and tell
+  // it that the table was rewritten or altered.
+  if (tablet_id == master::kSysCatalogTabletId) {
+    return true;
+  }
   dockv::Partition tablet_partition;
   dockv::Partition::FromPB(tablet_partition_pb, &tablet_partition);
   const auto tablet_start_hash_range = tablet_partition.GetKeyStartAsHashCode();
@@ -538,6 +543,15 @@ Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
 
     // Polling an expired / not-of-interest tablet would render the slot useless.
     if (cdc_service_->CheckTabletExpiredOrNotOfInterest(tablet_info, *entry_opt->active_time)) {
+      // Older versions polled the sys catalog tablet only for the hash range that starts at 0, so
+      // its entry can have expired for slots of other ranges. These go on without it, as before.
+      if (tablet_id == master::kSysCatalogTabletId && slot_hash_range_ &&
+          slot_hash_range_->start_range != 0) {
+        LOG_WITH_PREFIX(WARNING)
+            << "The sys catalog tablet is expired for this slot, so it does not see TRUNCATE, "
+            << "table rewrites and other DDL. Create a new slot to get them.";
+        continue;
+      }
       RETURN_NOT_OK(CheckUnqualifiedEntityCanBeSkipped("tablet", tablet_id));
       continue;
     }
@@ -849,6 +863,7 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
       if (!FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ||
           !(record->row_message().op() == RowMessage_Op_BEGIN ||
             record->row_message().op() == RowMessage_Op_COMMIT ||
+            record->row_message().op() == RowMessage_Op_TRUNCATE ||
             (IsDmlOnPgCatalogTableForDetectingDDL(record) &&
              (record->row_message().table_id() == pg_namespace_table_id_ ||
               VERIFY_RESULT(GetPublishedTableIdFromPgCatalogRecord(record)))))) {
@@ -988,6 +1003,12 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
           record_entry.first = *lsn_result;
           break;
         }
+        case RowMessage_Op_TRUNCATE: {
+          metadata.truncate_records++;
+          record_entry.second += 1;
+          record_entry.first = *lsn_result;
+          break;
+        }
         case RowMessage_Op_BEGIN: {
           RETURN_NOT_OK(AddEntryForBeginRecord({unique_id, record}));
           is_txn_in_progress = true;
@@ -1013,7 +1034,6 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
         }
 
         case RowMessage_Op_DDL: FALLTHROUGH_INTENDED;
-        case RowMessage_Op_TRUNCATE: FALLTHROUGH_INTENDED;
         case RowMessage_Op_READ: FALLTHROUGH_INTENDED;
         case RowMessage_Op_SAFEPOINT: FALLTHROUGH_INTENDED;
         case RowMessage_Op_UNKNOWN:
@@ -1079,6 +1099,7 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
         << ", insert_records: " << metadata.insert_records
         << ", update_records: " << metadata.update_records
         << ", delete_records: " << metadata.delete_records
+        << ", truncate_records: " << metadata.truncate_records
         << ", ddl_records: " << metadata.ddl_records
         << ", contains_publication_refresh_record: " << metadata.contains_publication_refresh_record
         << ", VWAL lag: " << vwal_lag.ToPrettyString()

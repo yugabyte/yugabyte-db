@@ -114,7 +114,7 @@ Because LSNs aren't comparable across replication slots, avoid re-using Kafka to
 
     When performing [switchover](../../../deploy/multi-dc/async-replication/async-transactional-switchover/) or [failover](../../../deploy/multi-dc/async-replication/async-transactional-failover/) on xCluster, if you are using CDC, remember to also reconfigure CDC to use the new primary universe.
 
-- Support for DDLs that cause a table rewrite, `TRUNCATE`, and `DROP TABLE` on tables with active logical replication depends on the release and on whether the table is colocated. See [Schema evolution](./advanced-topic/#schema-evolution) for the matrix. Open items: no truncate record is sent to the client ({{<issue 29674>}}); existing rows are re-sent after a table rewrite ({{<issue 31636>}}); rewrites and `TRUNCATE` on colocated tables are blocked ({{<issue 31908>}}).
+- Support for DDLs that cause a table rewrite, `TRUNCATE`, and `DROP TABLE` on tables with active logical replication depends on the release and on whether the table is colocated. See [Schema evolution](./advanced-topic/#schema-evolution) for the matrix. Open items: in v2026.1, no truncate record is sent to the client ({{<issue 29674>}}); existing rows are re-sent after a table rewrite ({{<issue 31636>}}); rewrites and `TRUNCATE` on colocated tables are blocked ({{<issue 31908>}}).
 
 - YCQL tables aren't currently supported. Issue {{<issue 11320>}}.
 

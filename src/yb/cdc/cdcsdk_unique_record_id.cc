@@ -93,6 +93,7 @@ VWALRecordType CDCSDKUniqueRecordID::GetVWALRecordTypeFromOp(
       break;
     case RowMessage_Op_INSERT: FALLTHROUGH_INTENDED;
     case RowMessage_Op_DELETE: FALLTHROUGH_INTENDED;
+    case RowMessage_Op_TRUNCATE: FALLTHROUGH_INTENDED;
     case RowMessage_Op_UPDATE:
       return VWALRecordType::DML;
       break;
@@ -105,7 +106,6 @@ VWALRecordType CDCSDKUniqueRecordID::GetVWALRecordTypeFromOp(
     case RowMessage_Op_SAFEPOINT:
       return VWALRecordType::SAFEPOINT;
       break;
-    case RowMessage_Op_TRUNCATE: FALLTHROUGH_INTENDED;
     case RowMessage_Op_READ: FALLTHROUGH_INTENDED;
     case RowMessage_Op_UNKNOWN:
       // This should never happen as we only invoke the constructor that calls this method after
@@ -145,7 +145,10 @@ bool CDCSDKUniqueRecordID::CanFormUniqueRecordId(
           record->cdc_sdk_op_id().has_write_id() && record->row_message().has_table_id() &&
           record->row_message().has_primary_key());
       break;
-    case RowMessage_Op_TRUNCATE: FALLTHROUGH_INTENDED;
+    case RowMessage_Op_TRUNCATE:
+      // Has neither a table nor a row. The TRUNCATE records of TRUNCATE_OP have no times.
+      return record->row_message().has_commit_time() && record->row_message().has_record_time() &&
+             record->cdc_sdk_op_id().has_write_id();
     case RowMessage_Op_READ: FALLTHROUGH_INTENDED;
     case RowMessage_Op_UNKNOWN:
       return false;

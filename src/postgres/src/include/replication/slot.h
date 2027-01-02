@@ -449,6 +449,7 @@ extern void WaitForStandbyConfirmation(XLogRecPtr wait_for_lsn);
 /* YB */
 extern void ReplicationSlotCleanupForProc(PGPROC *proc, bool synced_only);
 extern char YBCGetReplicaIdentityForRelation(Oid relid);
+extern bool YbSlotHasReplicaIdentityForRelation(Oid relid);
 extern void YbReplicationSlotCreateForDB(const char *name, bool two_phase,
 										 const char *yb_plugin_name,
 										 CRSSnapshotAction yb_snapshot_action,

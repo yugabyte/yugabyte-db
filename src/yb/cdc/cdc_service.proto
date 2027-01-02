@@ -39,6 +39,7 @@ import "yb/common/common.proto";
 import "yb/common/common_net.proto";
 import "yb/common/common_types.proto";
 import "yb/common/opid.proto";
+import "yb/common/pgsql_protocol.proto";
 import "yb/common/transaction.proto";
 import "yb/common/value.proto";
 import "yb/common/wire_protocol.proto";
@@ -619,6 +620,10 @@ message RowMessage {
   // transactional DDL, when not empty. The virtual WAL moves it to
   // GetConsistentChangesResponsePB.aborted_subtxns.
   optional SubtxnSetPB aborted_subtxns = 20;
+
+  // Set on the TRUNCATE records sent to the walsender. These carry no table_id, since one record
+  // covers all tables of the statement.
+  optional PgsqlTruncateInfoPB pg_truncate_info = 21;
 }
 
 message CDCSDKProtoRecordPB {

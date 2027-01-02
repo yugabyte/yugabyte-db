@@ -1020,7 +1020,9 @@ bool PgsqlWriteOperation::RequireReadSnapshot() const {
   }
   // For YSQL the the standard operations (INSERT/UPDATE/DELETE) will read/check the primary key.
   // We use UPSERT stmt type for specific requests when we can guarantee we can skip the read.
-  return request_.stmt_type() != PgsqlWriteRequestPB::PGSQL_UPSERT;
+  // Logging a TRUNCATE reads nothing either.
+  return request_.stmt_type() != PgsqlWriteRequestPB::PGSQL_UPSERT &&
+         request_.stmt_type() != PgsqlWriteRequestPB::PGSQL_LOG_TRUNCATE;
 }
 
 void PgsqlWriteOperation::ClearResponse() {
@@ -1224,6 +1226,9 @@ Status PgsqlWriteOperation::Apply(const DocOperationApplyData& data) {
 
     case PgsqlWriteRequestPB::PGSQL_FETCH_SEQUENCE:
       return ApplyFetchSequence(data);
+
+    case PgsqlWriteRequestPB::PGSQL_LOG_TRUNCATE:
+      return ApplyLogTruncate(data);
   }
   return Status::OK();
 }
@@ -1718,6 +1723,18 @@ Status PgsqlWriteOperation::ApplyDelete(
 Status PgsqlWriteOperation::ApplyTruncateColocated(const DocOperationApplyData& data) {
   RETURN_NOT_OK(data.doc_write_batch->DeleteSubDoc(DocPath(
       encoded_doc_key_.as_slice()), data.read_operation_data));
+  response_->set_status(PgsqlResponsePB::PGSQL_STATUS_OK);
+  return Status::OK();
+}
+
+Status PgsqlWriteOperation::ApplyLogTruncate(const DocOperationApplyData& data) {
+  RSTATUS_DCHECK(
+      txn_op_context_, IllegalState, "A TRUNCATE can only be logged in a transaction: $0",
+      request_);
+  RSTATUS_DCHECK(
+      request_.has_truncate_info(), InvalidArgument, "Nothing to log: $0", request_);
+  RETURN_NOT_OK(data.doc_write_batch->LogPgTruncate(
+      request_.truncate_info().SerializeAsString()));
   response_->set_status(PgsqlResponsePB::PGSQL_STATUS_OK);
   return Status::OK();
 }

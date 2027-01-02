@@ -29,6 +29,7 @@
 #include "yb/rocksdb/db.h"
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/util/flags.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
@@ -9129,6 +9130,228 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestUnqualifiedTabletOutsideSlotH
   ASSERT_OK(DestroyVirtualWAL(kVWALSessionId2));
   ASSERT_OK(InitVirtualWAL(stream_id_1, {table.table_id()}, kVWALSessionId1, slot_hash_range_1));
   ASSERT_OK(InitVirtualWAL(stream_id_2, {table.table_id()}, kVWALSessionId2, slot_hash_range_2));
+}
+
+// A slot that streamed a hash range that does not start at 0 with an older version never polled the
+// sys catalog tablet, so its entry can have expired. The slot must still work.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSysCatalogTabletExpiredForSlotWithHashRange) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_consistent_replication_from_hash_range) = true;
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+  auto table = ASSERT_RESULT(
+      CreateTable(&test_cluster_, test_namespace_name, kTableName, 2 /* num_tablets */));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+
+  CDCStateTableEntry entry(master::kSysCatalogTabletId, stream_id);
+  entry.active_time = 1;
+  auto cdc_state_table = MakeCDCStateTable(test_client());
+  ASSERT_OK(cdc_state_table.UpdateEntries({entry}));
+
+  StringWaiterLogSink log_waiter("The sys catalog tablet is expired for this slot");
+  ASSERT_OK(InitVirtualWAL(
+      stream_id, {table.table_id()}, kVWALSessionId1,
+      std::make_unique<ReplicationSlotHashRange>(32768, 65536)));
+  ASSERT_TRUE(log_waiter.IsEventOccurred());
+
+  constexpr int kNumRows = 100;
+  ASSERT_OK(WriteRowsHelper(0, kNumRows, &test_cluster_, true));
+  size_t num_inserts = 0;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id, kVWALSessionId1));
+        for (const auto& record : resp.cdc_sdk_proto_records()) {
+          num_inserts += record.row_message().op() == RowMessage::INSERT;
+        }
+        return num_inserts > 0;
+      },
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, "Rows of the slot's hash range"));
+  ASSERT_LT(num_inserts, kNumRows);
+}
+
+// If that entry has not expired, the slot starts to read the sys catalog tablet from the time when
+// the slot was created. It must not send DDL that is older than its restart time.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSysCatalogTabletReadLateBySlotWithHashRange) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_consistent_replication_from_hash_range) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_ddl_savepoint_support) = true;
+  // The entry is made to look expired below. That must not release what the tablet retains.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_interval_secs) = 3600;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, 2 /* num_tablets */));
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (a INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR ALL TABLES"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+
+  auto cdc_state_table = MakeCDCStateTable(test_client());
+  auto original_entry = ASSERT_RESULT(cdc_state_table.TryFetchEntry(
+      {master::kSysCatalogTabletId, stream_id},
+      CDCStateTableEntrySelector().IncludeCheckpoint().IncludeActiveTime()));
+  ASSERT_TRUE(original_entry && original_entry->active_time);
+
+  // DDL that the slot passes without reading it.
+  ASSERT_OK(conn.Execute("TRUNCATE t1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 ADD COLUMN b INT"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (a INT PRIMARY KEY)"));
+  // Replaces the DocDB table. Unlike TRUNCATE, it keeps the number of tablets.
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ALTER COLUMN value_1 TYPE BIGINT", kTableName));
+  auto table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, kTableName));
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetDBStreamInfo(stream_id));
+        return std::ranges::any_of(resp.table_info(), [&table](const auto& info) {
+          return info.table_id() == table.table_id();
+        });
+      },
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, "New table added to the stream"));
+
+  // The virtual WAL skips the sys catalog tablet while its entry is expired, so the entry stays as
+  // it was when the slot was created, like with an older version.
+  auto set_active_time = [&](uint64_t active_time) {
+    CDCStateTableEntry entry(master::kSysCatalogTabletId, stream_id);
+    entry.active_time = active_time;
+    return cdc_state_table.UpdateEntries({entry});
+  };
+  auto init_virtual_wal = [&]() {
+    return InitVirtualWAL(
+        stream_id, {table.table_id()}, kVWALSessionId1,
+        std::make_unique<ReplicationSlotHashRange>(32768, 65536),
+        true /* include_oid_to_relfilenode */);
+  };
+  std::vector<CDCSDKProtoRecordPB> records;
+  uint64_t first_refresh_time = 0;
+  // Reads until the COMMIT of the first transaction that has a record with the given operation.
+  auto read_transaction_with = [&](RowMessage::Op op) {
+    records.clear();
+    return WaitFor(
+        [&]() -> Result<bool> {
+          auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id, kVWALSessionId1));
+          if (!first_refresh_time) {
+            first_refresh_time = resp.publication_refresh_time();
+          }
+          records.insert(
+              records.end(), resp.cdc_sdk_proto_records().begin(),
+              resp.cdc_sdk_proto_records().end());
+          return !records.empty() && records.back().row_message().op() == RowMessage::COMMIT &&
+                 std::ranges::any_of(
+                     records, [op](const auto& record) { return record.row_message().op() == op; });
+        },
+        MonoDelta::FromSeconds(60) * kTimeMultiplier, "Transaction of the slot's hash range");
+  };
+
+  constexpr int kNumRows = 100;
+  ASSERT_OK(set_active_time(1));
+  ASSERT_OK(init_virtual_wal());
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i FROM generate_series(1, $1) i", kTableName, kNumRows));
+  ASSERT_OK(read_transaction_with(RowMessage::INSERT));
+  const auto lsn = records.back().row_message().pg_lsn();
+  ASSERT_OK(UpdateAndPersistLSN(stream_id, lsn, lsn + 1));
+  ASSERT_OK(DestroyVirtualWAL());
+  const auto restart_time =
+      ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id))->record_id_commit_time.ToUint64();
+  ASSERT_EQ(restart_time, records.back().row_message().commit_time());
+
+  auto entry = ASSERT_RESULT(cdc_state_table.TryFetchEntry(
+      {master::kSysCatalogTabletId, stream_id}, CDCStateTableEntrySelector().IncludeCheckpoint()));
+  ASSERT_TRUE(entry);
+  ASSERT_EQ(entry->checkpoint, original_entry->checkpoint);
+  ASSERT_OK(set_active_time(*original_entry->active_time));
+
+  first_refresh_time = 0;
+  ASSERT_OK(init_virtual_wal());
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i FROM generate_series($1, $2) i", kTableName, kNumRows + 1,
+      2 * kNumRows));
+  ASSERT_OK(conn.Execute("TRUNCATE t1"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_OK(read_transaction_with(RowMessage::TRUNCATE));
+
+  size_t num_inserts = 0;
+  size_t num_truncates = 0;
+  for (const auto& record : records) {
+    const auto& row_message = record.row_message();
+    SCOPED_TRACE(row_message.ShortDebugString());
+    ASSERT_GT(row_message.commit_time(), restart_time);
+    num_truncates += row_message.op() == RowMessage::TRUNCATE;
+    if (row_message.op() == RowMessage::INSERT && row_message.table_id() == table.table_id()) {
+      ++num_inserts;
+      ASSERT_GT(row_message.new_tuple(0).pg_ql_value().int32_value(), kNumRows);
+    }
+  }
+  ASSERT_EQ(num_truncates, 1);
+  ASSERT_GT(num_inserts, 0);
+  ASSERT_LT(num_inserts, kNumRows);
+  if (first_refresh_time) {
+    ASSERT_GT(first_refresh_time, restart_time);
+  }
+}
+
+// A transaction on the system catalog tablet is read a few intents at a time, so a batch can end at
+// a TRUNCATE. None may be lost, repeated or moved, also when the virtual WAL is started again.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPgTruncateRecordsAcrossGetChangesBatches) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_ddl_savepoint_support) = true;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* populate_safepoint_record */));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  auto rows_table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "rows_table"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (a SERIAL PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (a INT PRIMARY KEY REFERENCES t1)"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR ALL TABLES"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+
+  constexpr int kNumStatements = 4;
+  ASSERT_OK(conn.Execute("BEGIN"));
+  for (int i = 0; i != kNumStatements; ++i) {
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO rows_table VALUES ($0, $0)", i));
+    ASSERT_OK(conn.Execute("SAVEPOINT s"));
+    ASSERT_OK(conn.Execute("TRUNCATE t2"));
+    ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT s"));
+    ASSERT_OK(conn.ExecuteFormat("TRUNCATE t1 $0 CASCADE", i % 2 ? "RESTART IDENTITY" : ""));
+  }
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  std::vector<std::string> expected;
+  for (int i = 0; i != kNumStatements; ++i) {
+    expected.push_back(Format("INSERT $0", i));
+    expected.push_back(Format("TRUNCATE 2 tables, cascade: 1, restart identity: $0", i % 2));
+  }
+  // Several sizes, so that batches end at different places around the TRUNCATE records. With 1 or
+  // 2, a batch can send only the first write of a transaction. Its write id is 0, which is taken
+  // for the start of the transaction, so the same batch is read again.
+  for (int max_intent_records : {10, 11, 12, 13, 14, 15, 1000}) {
+    SCOPED_TRACE(Format("Max intent records: $0", max_intent_records));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_max_stream_intent_records) = max_intent_records;
+    auto resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+        stream_id, {rows_table.table_id()}, 2 * kNumStatements, true /* init_virtual_wal */,
+        kVWALSessionId1, false /* allow_sending_feedback */));
+    std::vector<std::string> actual;
+    for (const auto& record : resp.records) {
+      const auto& row_message = record.row_message();
+      if (row_message.op() == RowMessage::INSERT &&
+          row_message.table_id() == rows_table.table_id()) {
+        actual.push_back(Format("INSERT $0", row_message.new_tuple(0).pg_ql_value().int32_value()));
+      } else if (row_message.op() == RowMessage::TRUNCATE) {
+        const auto& info = row_message.pg_truncate_info();
+        actual.push_back(Format(
+            "TRUNCATE $0 tables, cascade: $1, restart identity: $2", info.table_oids_size(),
+            info.cascade() ? 1 : 0, info.restart_identity() ? 1 : 0));
+      }
+    }
+    ASSERT_EQ(actual, expected);
+    ASSERT_OK(DestroyVirtualWAL());
+  }
 }
 
 }  // namespace cdc
