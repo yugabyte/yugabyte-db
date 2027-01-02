@@ -8,6 +8,7 @@ import static com.yugabyte.yw.forms.UniverseConfigureTaskParams.ClusterOperation
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static play.test.Helpers.contentAsString;
 
@@ -32,16 +33,20 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.hamcrest.CoreMatchers;
 import org.junit.Before;
 import org.junit.Test;
+import org.yb.CommonNet.HostPortPB;
 import org.yb.client.YBClientApi;
 import play.libs.Json;
 import play.mvc.Result;
@@ -139,6 +144,80 @@ public class NodeOperationsLocalTest extends LocalProviderUniverseTestBase {
         universe.getUniverseDetails().nodeDetailsSet.stream()
             .filter(n -> n.isMaster && n.state.equals(NodeDetails.NodeState.Live))
             .count());
+    verifyUniverseState(universe);
+  }
+
+  // Stopping a master in an AZ that has a spare node adds a replacement and removes the old
+  // master. That AZ is the top leader preference, so without the leader blacklist on the removed
+  // master, preferred-zone affinity would re-elect it. The blacklist is cleared before the
+  // replacement is added and after the remove.
+  @Test
+  public void testMasterAddRemoveLeaderBlacklist() throws Exception {
+    UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
+    userIntent.numNodes = 4;
+    userIntent.replicationFactor = 3;
+    AtomicReference<UUID> azWith2Nodes = new AtomicReference<>();
+    Universe universe =
+        createUniverse(
+            userIntent,
+            x -> {
+              PlacementInfo placementInfo = x.getPrimaryCluster().placementInfo;
+              Map<UUID, Integer> azUuidToNumNodes =
+                  PlacementInfoUtil.getAzUuidToNumNodes(placementInfo);
+              azWith2Nodes.set(
+                  azUuidToNumNodes.entrySet().stream()
+                      .filter(e -> e.getValue() == 2)
+                      .findFirst()
+                      .get()
+                      .getKey());
+              AtomicInteger i = new AtomicInteger(2);
+              placementInfo
+                  .azInfoStream()
+                  .forEach(
+                      azInfo -> {
+                        if (azWith2Nodes.get().equals(azInfo.placementAZ.uuid)) {
+                          azInfo.placementAZ.leaderPreference = 1;
+                        } else {
+                          azInfo.placementAZ.leaderPreference = i.getAndIncrement();
+                        }
+                      });
+            });
+    NodeDetails masterToStop =
+        universe.getUniverseDetails().nodeDetailsSet.stream()
+            .filter(n -> n.isMaster && n.getAzUuid().equals(azWith2Nodes.get()))
+            .findFirst()
+            .get();
+    String stoppedMaster = masterToStop.cloudInfo.private_ip + ":" + masterToStop.masterRpcPort;
+
+    NodeActionFormData.startMasterOnStopNode = true;
+    NodeActionFormData formData = new NodeActionFormData();
+    formData.nodeAction = NodeActionType.STOP;
+    TaskInfo taskInfo =
+        checkAndWaitForTask(
+            nodeOperationInUniverse(universe.getUniverseUUID(), masterToStop.nodeName, formData));
+
+    List<String> steps = masterLeaderBlacklistSteps(taskInfo);
+    String addedNode = nodeFromStep(steps, "AddMaster:");
+    String removedNode = nodeFromStep(steps, "RemoveMaster:");
+    assertEquals(masterToStop.nodeName, removedNode);
+    assertNotNull(addedNode);
+    assertFalse(addedNode.equals(removedNode));
+    assertMasterStepsInOrder(
+        steps,
+        List.of(
+            "unblacklist:" + addedNode,
+            "AddMaster:" + addedNode,
+            "blacklist:" + removedNode,
+            "RemoveMaster:" + removedNode,
+            "unblacklist:" + removedNode));
+
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    assertEquals(
+        3,
+        universe.getUniverseDetails().nodeDetailsSet.stream()
+            .filter(n -> n.isMaster && n.state.equals(NodeDetails.NodeState.Live))
+            .count());
+    assertMasterNotLeaderBlacklisted(universe, stoppedMaster);
     verifyUniverseState(universe);
   }
 
@@ -557,6 +636,66 @@ public class NodeOperationsLocalTest extends LocalProviderUniverseTestBase {
     formData.nodeAction = NodeActionType.START;
     result = nodeOperationInUniverse(universe.getUniverseUUID(), nodeName, formData);
     checkAndWaitForTask(result);
+  }
+
+  private static List<String> masterLeaderBlacklistSteps(TaskInfo taskInfo) {
+    List<String> steps = new ArrayList<>();
+    for (TaskInfo subTask : taskInfo.getSubTasks()) {
+      JsonNode params = subTask.getTaskParams();
+      if (subTask.getTaskType() == TaskType.ModifyBlackList
+          && params.path("blacklistMaster").asBoolean(false)) {
+        appendBlacklistStep(steps, params.get("addNodes"), "blacklist:");
+        appendBlacklistStep(steps, params.get("removeNodes"), "unblacklist:");
+      } else if (subTask.getTaskType() == TaskType.ChangeMasterConfig) {
+        steps.add(params.path("opType").asText() + ":" + params.path("nodeName").asText());
+      }
+    }
+    return steps;
+  }
+
+  private static void appendBlacklistStep(List<String> steps, JsonNode nodes, String prefix) {
+    if (nodes == null || !nodes.isArray()) {
+      return;
+    }
+    for (JsonNode node : nodes) {
+      steps.add(prefix + node.path("nodeName").asText());
+    }
+  }
+
+  private static String nodeFromStep(List<String> steps, String prefix) {
+    return steps.stream()
+        .filter(step -> step.startsWith(prefix))
+        .map(step -> step.substring(prefix.length()))
+        .findFirst()
+        .orElse(null);
+  }
+
+  private static void assertMasterStepsInOrder(List<String> steps, List<String> expected) {
+    int from = 0;
+    for (String step : expected) {
+      int idx = steps.subList(from, steps.size()).indexOf(step);
+      assertTrue("missing " + step + " after " + from + " in " + steps, idx >= 0);
+      from += idx + 1;
+    }
+  }
+
+  private void assertMasterNotLeaderBlacklisted(Universe universe, String stoppedMaster)
+      throws Exception {
+    String certificate = universe.getCertificateNodetoNode();
+    try (YBClientApi client =
+        ybClientService.getClient(universe.getMasterAddresses(), certificate)) {
+      for (HostPortPB host :
+          client.getMasterClusterConfig().getConfig().getLeaderBlacklist().getHostsList()) {
+        String addr = host.getHost() + ":" + host.getPort();
+        assertFalse(addr, addr.equals(stoppedMaster));
+        for (NodeDetails node : universe.getNodes()) {
+          if (node.cloudInfo == null || node.cloudInfo.private_ip == null) {
+            continue;
+          }
+          assertFalse(addr, addr.equals(node.cloudInfo.private_ip + ":" + node.masterRpcPort));
+        }
+      }
+    }
   }
 
   private TaskInfo checkAndWaitForTask(Result result) throws InterruptedException {
