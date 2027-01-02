@@ -277,7 +277,9 @@ export const StorageTypeField: FC<StorageTypeFieldProps> = ({ isViewMode, isEdit
               />
             </Box>
             <span className={classes.unitLabelField}>
-              {t('universeForm.instanceConfig.throughputUnit')}
+              {provider?.code === CloudType.aws
+                ? t('universeForm.instanceConfig.throughputUnitAws')
+                : t('universeForm.instanceConfig.throughputUnit')}
             </span>
           </Box>
         </Grid>
