@@ -242,6 +242,8 @@ Result<consensus::ConsensusPtr> GetConsensusIfRunning(
   return std::move(*consensus_result);
 }
 
+} // namespace
+
 // Checks if the peer, whose consensus the caller has already fetched, is ready for servicing IOs.
 // allow_split_tablet specifies whether to reject requests to tablets which have been already
 // split.
@@ -272,8 +274,6 @@ Status CheckPeerIsReady(
   }
   return Status::OK();
 }
-
-} // namespace
 
 bool IsErrorCodeNotTheLeader(const Status& status) {
   auto code = TabletServerError::FromStatus(status);

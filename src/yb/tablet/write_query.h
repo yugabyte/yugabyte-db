@@ -116,6 +116,10 @@ class WriteQuery {
     return client_request_;
   }
 
+  // Returns true if req is an INSERT ... ON CONFLICT DO NOTHING that skips Raft when the
+  // lock-free check finds all its rows.
+  static bool CanSkipRaftOnConflict(const tserver::WriteRequestMsg& req);
+
   std::unique_ptr<WriteOperation> PrepareSubmit();
 
   void SetRequestStartUs(uint64_t request_start_us) { request_start_us_ = request_start_us; }
@@ -152,6 +156,9 @@ class WriteQuery {
 
   Result<bool> PrepareExecute();
   Status DoExecute();
+
+  // Returns true if every op in the batch is skipped because its row already exists.
+  Result<bool> TrySkipOnConflictWithoutLocks(Tablet& tablet);
 
   Status ExecuteUnlock();
 
@@ -236,6 +243,7 @@ class WriteQuery {
   RequestScope request_scope_;
   ReadHybridTime read_time_;
   bool allow_immediate_read_restart_ = false;
+  bool skipped_without_locks_ = false;
   std::unique_ptr<tserver::WriteRequestMsg> client_request_holder_;
   tserver::WriteResponseMsg* response_;
 

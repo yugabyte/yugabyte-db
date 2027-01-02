@@ -2884,6 +2884,21 @@ Status TabletServiceImpl::PerformWrite(
 
   auto tablet =
       VERIFY_RESULT(LookupLeaderTablet(server_->tablet_peer_lookup(), req->tablet_id(), resp));
+
+  // Refuse this request if the tablet has already split.
+  //
+  // After a split, the parent tablet stays around for a while, but new writes go to the child
+  // tablets, so the parent's rows can be stale. A client with an old tablet cache can still send
+  // requests to the parent. Raft refuses writes on a tablet once the split is in its log, so a
+  // normal write to the parent fails with TABLET_SPLIT and the client retries on the right child.
+  //
+  // A NON_TRANSACTIONAL INSERT ... ON CONFLICT DO NOTHING whose rows all exist is answered from
+  // the lock-free read, without Raft. So Raft never refuses it, and the parent could answer from
+  // stale rows. Refuse it here, before the read, with the same split check reads use.
+  if (tablet::WriteQuery::CanSkipRaftOnConflict(*req)) {
+    RETURN_NOT_OK(CheckPeerIsReady(*tablet.peer, AllowSplitTablet::kFalse));
+  }
+
   RETURN_NOT_OK(CheckWriteThrottling(req->rejection_score(), tablet.peer.get()));
 
   if (FLAGS_ysql_debug_log_write_requests) {
