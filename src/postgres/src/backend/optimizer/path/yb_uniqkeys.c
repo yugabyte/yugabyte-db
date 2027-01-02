@@ -406,11 +406,28 @@ yb_calculate_distinct_prefixlen(PlannerInfo *root, IndexOptInfo *index,
 }
 
 /*
+ * YB: yb_get_target_colrefs
+ *
+ * Returns the columns that the target list of the relation of 'index'
+ * references, for use with yb_is_index_expr_referenced.
+ */
+Bitmapset *
+yb_get_target_colrefs(IndexOptInfo *index)
+{
+	Bitmapset  *colrefs = NULL;
+
+	pull_varattnos_min_attr((Node *) index->rel->reltarget->exprs,
+							index->rel->relid, &colrefs,
+							YBFirstLowInvalidAttributeNumber + 1);
+	return colrefs;
+}
+
+/*
  * YB: yb_is_index_expr_referenced
  *
  * Returns true only when expr is a Var and is referenced in colrefs.
  */
-static bool
+bool
 yb_is_index_expr_referenced(Node *expr, Bitmapset *colrefs)
 {
 	if (expr == NULL)
@@ -445,10 +462,7 @@ yb_get_uniqkeys(IndexOptInfo *index, int prefixlen)
 	 * Also include target exprs that were not included in the prefix of the
 	 * distinct index scan because they were determined constant.
 	 */
-	colrefs = NULL;
-	pull_varattnos_min_attr((Node *) index->rel->reltarget->exprs,
-							index->rel->relid, &colrefs,
-							YBFirstLowInvalidAttributeNumber + 1);
+	colrefs = yb_get_target_colrefs(index);
 
 	foreach(lc, index->indextlist)
 	{

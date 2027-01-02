@@ -41,6 +41,33 @@
 \set query ':P :Q SELECT DISTINCT r2, r3 FROM r5n WHERE r1 IN (0, 1, 2, 3) ORDER BY r2, r3 LIMIT 5;'
 \i :run_query
 
+-- DISTINCT on an expression on the SAOP column (#40820)
+\set query ':P :Q SELECT DISTINCT r2, r3, r1 + 0 FROM r5n WHERE r1 IN (0, 1, 2, 3) ORDER BY r2, r3, r1 + 0 LIMIT 5;'
+\i :run_query
+
+-- DISTINCT on an expression on a SAOP column after the last merge sort column,
+-- =, sort, IN (#40820)
+-- Third hint is to force merge scan, which the planner does not pick here.
+\set query ':P :Q SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 = 1 AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;'
+\set Q3 '/*+IndexScan(r5n r5n_pkey(merge=on)) Set(yb_max_merge_scan_streams 64)*/'
+\i :run_query
+\unset Q3
+
+-- DISTINCT on an expression on a SAOP column after the last merge sort column,
+-- IN, sort, IN (#40820)
+\set query ':P :Q SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 IN (1, 2) AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;'
+\i :run_query
+
+-- DISTINCT on constant boolean columns, one of them a SAOP column
+-- The planner considers a merge scan with no column to compare for DISTINCT,
+-- and must not fail (#40820).
+CREATE TABLE bool_tbl (b1 bool, b2 bool, v int, PRIMARY KEY (b1 ASC, b2 ASC, v ASC));
+INSERT INTO bool_tbl SELECT i % 2 = 0, i % 3 = 0, i FROM generate_series(1, 300) i;
+ANALYZE bool_tbl;
+\set query ':P :Q SELECT DISTINCT NOT b1, b2 FROM bool_tbl WHERE b1 AND b1 IN (true, false) AND b2;'
+\i :run_query
+DROP TABLE bool_tbl;
+
 -- GROUP BY
 \set query ':P :Q SELECT COUNT(*), r2, r3 FROM r5n WHERE r1 IN (0, 1, 2, 3) GROUP BY r2, r3 ORDER BY r2, r3 LIMIT 5;'
 \i :run_query
