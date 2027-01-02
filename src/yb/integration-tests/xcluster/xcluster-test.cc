@@ -75,6 +75,7 @@
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
+#include "yb/tserver/tserver.messages.h"
 #include "yb/tserver/tserver_service.pb.h"
 #include "yb/tserver/xcluster_consumer.h"
 
@@ -89,6 +90,7 @@
 #include "yb/util/status_log.h"
 #include "yb/util/status.h"
 #include "yb/util/stopwatch.h"
+#include "yb/util/sync_point.h"
 
 using std::string;
 
@@ -128,6 +130,7 @@ DECLARE_int32(log_min_seconds_to_retain);
 DECLARE_int32(log_min_segments_to_retain);
 DECLARE_uint64(log_segment_size_bytes);
 DECLARE_int64(log_stop_retaining_min_disk_mb);
+DECLARE_uint64(max_clock_skew_usec);
 DECLARE_uint32(replication_failure_delay_exponent);
 DECLARE_int64(rpc_throttle_threshold_bytes);
 DECLARE_int32(tablet_report_limit);
@@ -1778,6 +1781,42 @@ TEST_P(XClusterTest, TestExternalWriteHybridTime) {
   ASSERT_OK(VerifyNumRecordsOnConsumer(1));
 
   ASSERT_OK(DeleteUniverseReplication());
+}
+
+// The source clock can be ahead of the target clock. The target must get it with the records, so
+// that the Raft hybrid times of its writes are not below the times of the records.
+TEST_F_EX(XClusterTest, SourceClockPropagatedToTarget, XClusterTestNoParam) {
+  constexpr int kNumRows = 5;
+  ASSERT_OK(SetUpWithParams({1}, /* replication_factor= */ 1));
+  ASSERT_OK(SetupReplication());
+  ASSERT_OK(CorrectlyPollingAllTablets(1));
+
+  std::atomic<size_t> num_records{0};
+  std::atomic<size_t> num_bad_records{0};
+  SyncPointScope sync_point;
+  sync_point->SetCallBack("TabletServiceImpl::PerformWrite", [&](void* arg) {
+    const auto& req = *static_cast<tserver::WriteRequestMsg*>(arg);
+    if (!req.xcluster_target_applied()) {
+      return;
+    }
+    for (const auto& write_pair : req.write_batch().write_pairs()) {
+      ++num_records;
+      if (req.propagated_hybrid_time() < write_pair.external_hybrid_time()) {
+        ++num_bad_records;
+        LOG(WARNING) << "Source clock is not propagated: " << req.ShortDebugString();
+      }
+    }
+  });
+  sync_point->EnableProcessing();
+
+  auto* source_clock = producer_cluster()->mini_tablet_server(0)->server()->Clock();
+  source_clock->Update(source_clock->Now().AddMicroseconds(
+      ANNOTATE_UNPROTECTED_READ(FLAGS_max_clock_skew_usec) * 4 / 5));
+  ASSERT_OK(InsertRowsInProducer(0, kNumRows));
+  ASSERT_OK(VerifyRowsMatch());
+
+  ASSERT_GE(num_records.load(), kNumRows);
+  ASSERT_EQ(num_bad_records.load(), 0);
 }
 
 TEST_P(XClusterTest, BiDirectionalWrites) {

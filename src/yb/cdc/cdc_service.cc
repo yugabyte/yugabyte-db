@@ -1891,6 +1891,7 @@ void CDCServiceImpl::GetChanges(
         .last_readable_opid_index = &last_readable_index,
     };
     status = GetChangesForXCluster(get_changes_context);
+    resp->set_propagated_hybrid_time(tablet_peer->clock_ptr()->Now().ToUint64());
 
     // Check AutoFlags version again if we are sending any records back.
     if (resp->records_size() > 0 && !ValidateAutoFlagsConfigVersion(*req, *resp, context)) {
