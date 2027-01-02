@@ -979,6 +979,58 @@ macro(yb_setup_odyssey)
   add_subdirectory(src/yb_conn_mgr/odyssey)
 endmacro()
 
+# Adds a target that builds Odyssey the way a project other than YugabyteDB would:
+# src/yb_conn_mgr/odyssey as the top-level CMake project, against an installed Postgres (the one
+# of this build), without anything that yb_setup_odyssey() passes. It is not part of "all", and not
+# a test because test workers have neither the source tree nor a compiler.
+#
+# This is a separate CMake run, so it inherits only what is passed here. Compiler flags are not
+# passed: those that src/yb_conn_mgr/odyssey sets itself are part of what is checked.
+function(yb_add_odyssey_standalone_check)
+  if(NOT "${YB_BUILD_TYPE}" MATCHES "^(debug|fastdebug|release)$")
+    # The static Postgres libraries of the other build types are instrumented, and only link into
+    # executables that are instrumented too.
+    return()
+  endif()
+
+  set(odyssey_dir "${YB_SRC_ROOT}/src/yb_conn_mgr/odyssey")
+  set(build_dir "${YB_BUILD_ROOT}/odyssey_standalone")
+  set(cmake_args
+      "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
+      # The OpenSSL that this Postgres was built with.
+      "-DOPENSSL_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}"
+      "-DOPENSSL_CRYPTO_LIBRARY=${OPENSSL_CRYPTO_LIBRARY}"
+      "-DOPENSSL_SSL_LIBRARY=${OPENSSL_SSL_LIBRARY}")
+  if(IS_CLANG)
+    # In LTO builds the static Postgres libraries contain bitcode, which the system linker cannot
+    # read.
+    list(APPEND cmake_args "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld")
+  endif()
+
+  add_custom_target(odyssey_standalone_check
+    # From scratch, because an existing CMake cache would hide problems of the configure step.
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${build_dir}"
+    COMMAND "${odyssey_dir}/scripts/build-standalone.sh"
+            --pg-config "${YB_BUILD_ROOT}/postgres/bin/pg_config"
+            --build-dir "${build_dir}"
+            ${cmake_args}
+    # Fails if a shared library such as libpq is not found at run time.
+    COMMAND "${build_dir}/sources/odyssey" --version
+    COMMAND "${odyssey_dir}/test/yb_check_standalone_startup.sh"
+            default "${build_dir}/sources/odyssey"
+    # The default host platform keeps the pooler from starting, so the other cases need another one.
+    # Reusing the build directory recompiles only that file.
+    COMMAND "${odyssey_dir}/scripts/build-standalone.sh"
+            --pg-config "${YB_BUILD_ROOT}/postgres/bin/pg_config"
+            --build-dir "${build_dir}"
+            "-DYB_OD_PLATFORM_SOURCES=${odyssey_dir}/test/yb_test_host_platform.c"
+            ${cmake_args}
+    COMMAND "${odyssey_dir}/test/yb_check_standalone_startup.sh"
+            test-host-platform "${build_dir}/sources/odyssey"
+    VERBATIM)
+  add_dependencies(odyssey_standalone_check postgres)
+endfunction()
+
 macro(add_cxx_no_sanitize_flag flag)
   if(NOT "${CXX_NO_SANITIZE_FLAG}" STREQUAL "")
     string(APPEND CXX_NO_SANITIZE_FLAG ",")

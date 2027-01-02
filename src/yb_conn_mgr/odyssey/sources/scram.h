@@ -7,7 +7,7 @@
  * Scalable PostgreSQL connection pooler.
  */
 
-#if PG_VERSION_NUM >= 180000
+#if PG_VERSION_NUM >= 160000
 #ifndef SCRAM_KEY_LEN
 #define SCRAM_KEY_LEN SCRAM_SHA_256_KEY_LEN
 #endif
@@ -64,7 +64,7 @@ typedef struct pg_hmac_ctx od_scram_ctx_t;
 
 #endif
 
-#if PG_VERSION_NUM >= 180000
+#if PG_VERSION_NUM >= 160000
 
 #define od_scram_H(input, len, result, errstr) \
 	scram_H(input, PG_SHA256, SCRAM_SHA_256_KEY_LEN, result, errstr)
