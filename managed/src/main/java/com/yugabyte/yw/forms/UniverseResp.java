@@ -18,6 +18,7 @@ import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.AllowedTasks;
 import com.yugabyte.yw.common.ConfigHelper;
+import com.yugabyte.yw.common.DnsManager;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
@@ -439,7 +440,8 @@ public class UniverseResp {
     if (dnsSuffix == null) {
       return null;
     }
-    return String.format("%s.%s.%s", name, customer.getCode(), dnsSuffix);
+    return String.format(
+        "%s.%s", DnsManager.getDomainNamePrefix(name, customer.getCode()), dnsSuffix);
   }
 
   /** Returns the command to run the sample apps in the universe. */
