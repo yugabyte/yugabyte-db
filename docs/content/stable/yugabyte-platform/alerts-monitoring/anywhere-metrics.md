@@ -283,15 +283,7 @@ DocDB uses a highly customized version of [RocksDB](https://rocksdb.org/), a log
 
 ## Advanced metrics
 
-[Advanced Observability](../#advanced-observability) provides additional charts.
-
-To enable Advanced Observability for the universe:
-
-1. Open the universe and click **Actions > More > Enable Performance Monitoring**.
-
-1. Under **Collection mode**, choose **Advanced observability** and click **Apply Changes**.
-
-Advanced Observability is a licensed feature and available in v2026.1.3.0 and later. If you do not already have a license, contact {{% support-platform %}}.
+[Advanced Observability](../#performance-monitoring) provides additional charts.
 
 To view advanced metrics, open the universe **Performance** tab and select **Metrics**.
 

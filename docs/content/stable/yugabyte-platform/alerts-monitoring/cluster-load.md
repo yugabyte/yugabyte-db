@@ -3,7 +3,7 @@ title: Cluster Load in YugabyteDB Anywhere
 headerTitle: Cluster Load
 linkTitle: Cluster Load
 description: See whether a universe was overloaded, and why.
-headcontent: See whether a universe was overloaded, and why
+headcontent: See which statements cause load and how plans change over time
 tags:
   feature: early-access
 menu:
@@ -14,21 +14,13 @@ menu:
 type: docs
 ---
 
-Use **Cluster Load** to see when a universe was idle, busy, or waiting, and which queries contributed.
+Use **Cluster Load** to see whether a universe was overloaded and why, which SQL statements caused the load, and how each statement's plans and metrics changed over time.
 
 The chart is built from [Active Session History](../../../launch-and-manage/monitor-and-alert/active-session-history-monitor/) (ASH). The same samples are what {{% support-platform %}} uses for cluster load analysis in a [support bundle](../../troubleshoot/universe-issues/#perf-advisor-metrics).
 
 ## Before you begin
 
-Cluster Load is part of [Advanced Observability](../#advanced-observability) (available in v2026.1.3.0 and later), which is a licensed feature. If you do not already have a license, contact {{% support-platform %}}.
-
-To enable Advanced Observability for the universe:
-
-1. Open the universe and click **Actions > More > Enable Performance Monitoring**.
-
-1. Under **Collection mode**, choose **Advanced observability** and click **Apply Changes**.
-
-Advanced Observability also provides additional metrics. See [Advanced metrics](../../alerts-monitoring/anywhere-metrics/#advanced-metrics).
+**Cluster Load** is available on universes where [Performance Monitoring](../#performance-monitoring) is enabled in Advanced Observability mode.
 
 ## View cluster load
 
