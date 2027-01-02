@@ -13,16 +13,21 @@
 
 #include "yb/docdb/bounded_rocksdb_iterator.h"
 
+#include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/key_bounds.h"
 
 #include "yb/rocksdb/db.h"
+
+#include "yb/util/logging.h"
 
 namespace yb::docdb {
 
 BoundedRocksDbIterator::BoundedRocksDbIterator(
     rocksdb::DB* rocksdb, const rocksdb::ReadOptions& read_opts,
     const KeyBounds* key_bounds)
-    : iterator_(rocksdb->NewIterator(read_opts)), key_bounds_(key_bounds) {
+    : iterator_(rocksdb->NewIterator(read_opts)), key_bounds_(key_bounds),
+      checks_filters_other_than_hash_or_first_range_(
+          ChecksFiltersOtherThanHashOrFirstRange(read_opts)) {
   CHECK_NOTNULL(key_bounds_);
   VLOG(3) << "key_bounds_ = " << AsString(key_bounds_);
 }
@@ -104,6 +109,23 @@ void BoundedRocksDbIterator::UpdateFilterKey(Slice user_key_for_filter, Slice se
   // seek_key unchanged, since it is used only to update the filter, not to position files.
   iterator_->UpdateFilterKey(
       user_key_for_filter, seek_key.empty() ? seek_key : ClampToLowerKeyBound(seek_key));
+}
+
+void BoundedRocksDbIterator::UpdateFilterKey(
+    UserKeyForFilter key_for_filter, Slice seek_key) {
+  UpdateFilterKey(key_for_filter.AsSlice(), seek_key);
+}
+
+void BoundedRocksDbIterator::UpdateFilterKey(
+    UserKeyForHashOrFirstRangeFilter key_for_filter, Slice seek_key) {
+  auto user_key = key_for_filter.AsSlice();
+  if (checks_filters_other_than_hash_or_first_range_) {
+    YB_LOG_EVERY_N_SECS(DFATAL, 60)
+        << "UserKeyForHashOrFirstRangeFilter reached an iterator that checks bloom filters other "
+        << "than kHashOrFirstRange: " << user_key.ToDebugHexString();
+    user_key = Slice();
+  }
+  UpdateFilterKey(user_key, seek_key);
 }
 
 Slice BoundedRocksDbIterator::ClampToLowerKeyBound(Slice key) const {

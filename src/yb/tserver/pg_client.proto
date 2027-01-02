@@ -526,6 +526,9 @@ message PgCreateTableRequestPB {
   // Used to setup the session in case the table is being created in a
   // transaction block with transactional ddl enabled i.e. use_regular_transaction_block is true.
   PgPerformOptionsPB options = 27;
+
+  // The yb_bloom_filter_prefix_columns storage parameter, only when the statement gives it.
+  optional int32 yb_bloom_filter_prefix_columns = 28;
 }
 
 message PgCreateTableResponsePB {

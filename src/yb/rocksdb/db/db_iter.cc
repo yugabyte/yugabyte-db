@@ -330,6 +330,10 @@ class DBIter final : public Iterator {
     UpdateEntryAfterRevalidation(iter_->UpdateFilterKey(user_key_for_filter, seek_key));
   }
 
+  const FilterPolicies& filter_policies() const override {
+    return iter_->filter_policies();
+  }
+
  private:
   void UpdateEntryAfterRevalidation(const KeyValueEntry& entry) {
     if (!entry) {
@@ -1119,6 +1123,10 @@ void ArenaWrappedDBIter::UseFastNext(bool value) {
 
 void ArenaWrappedDBIter::UpdateFilterKey(Slice user_key_for_filter, Slice seek_key) {
   return db_iter_->UpdateFilterKey(user_key_for_filter, seek_key);
+}
+
+const FilterPolicies& ArenaWrappedDBIter::filter_policies() const {
+  return db_iter_->filter_policies();
 }
 
 ArenaWrappedDBIter* NewArenaWrappedDbIterator(

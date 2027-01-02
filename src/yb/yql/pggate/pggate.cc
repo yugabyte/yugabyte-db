@@ -1145,6 +1145,11 @@ Status PgApiImpl::CreateTableSetNumTablets(PgStatement* handle, int32_t num_tabl
   return VERIFY_RESULT_REF(GetStatementAs<PgCreateTable>(handle)).SetNumTablets(num_tablets);
 }
 
+Status PgApiImpl::CreateTableSetBloomFilterPrefixColumns(PgStatement* handle, int32_t value) {
+  return VERIFY_RESULT_REF(GetStatementAs<PgCreateTable>(handle)).SetBloomFilterPrefixColumns(
+      value);
+}
+
 Status PgApiImpl::AddSplitBoundary(PgStatement* handle, PgExpr** exprs, int expr_count) {
   return VERIFY_RESULT_REF(GetStatementAs<PgCreateTableBase>(handle)).AddSplitBoundary(
     exprs, expr_count);

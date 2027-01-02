@@ -170,6 +170,10 @@ class BaseDeltaIterator final : public Iterator {
     base_iterator_->UpdateFilterKey(user_key_for_filter, seek_key);
   }
 
+  const FilterPolicies& filter_policies() const override {
+    return base_iterator_->filter_policies();
+  }
+
  private:
   void AssertInvariants() {
 #ifndef NDEBUG

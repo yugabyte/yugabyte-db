@@ -35,6 +35,7 @@
 #include <string>
 #include <boost/function.hpp>
 
+#include "yb/rocksdb/rocksdb_fwd.h"
 #include "yb/rocksdb/status.h"
 
 #include "yb/util/logging.h"
@@ -200,11 +201,15 @@ class Iterator : public Cleanable {
   }
 
   // Iterator could be created with filter in deferred mode specified via ReadOptions.
-  // In this case child iterators for all sources (SST files and MemTables) are created.
+  // In this case child iterators are created for MemTables and for all SST files that are not
+  // excluded by ReadOptions::file_filter or ReadOptions::common_user_key_for_filter. Excluded SST
+  // files are never read by this iterator, UpdateFilterKey can't add them back.
   //
   // UpdateFilterKey makes iterator only look into sources that may contain user_key_for_filter
   // based on filter (for example, bloom filter). It does not change current entry, but applied
   // during subsequent calls to Seek/Next.
+  //
+  // See ReadOptions::common_user_key_for_filter for which keys a caller may use.
   //
   // When `seek_key` is not empty, child iterators that are matching the updated filter and not yet
   // positioned to some key will be positioned to seek_key.
@@ -214,6 +219,11 @@ class Iterator : public Cleanable {
   // is not positioned to seek_key, SeekForward(seek_key) will incorrectly skip this key if other
   // child iterators are positioned after seek_key.
   virtual void UpdateFilterKey(Slice user_key_for_filter, Slice seek_key) = 0;
+
+  // Returns the filter policies of level 0 SST files that the iterator uses, each filter policy
+  // once. SST files of other levels are not covered. Empty if ReadOptions::collect_filter_policies
+  // is not set.
+  virtual const FilterPolicies& filter_policies() const;
 };
 
 class DataBlockAwareIndexIterator : public Iterator {

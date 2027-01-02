@@ -248,6 +248,12 @@ Status PgCreateTableBase::AddColumnImpl(
   return Status::OK();
 }
 
+Status PgCreateTableBase::SetBloomFilterPrefixColumns(int32_t value) {
+  SCHECK_GT(value, 0, InvalidArgument, "yb_bloom_filter_prefix_columns should be positive");
+  req_.set_yb_bloom_filter_prefix_columns(value);
+  return Status::OK();
+}
+
 Status PgCreateTableBase::SetNumTablets(int32_t num_tablets) {
   if (num_tablets < 0) {
     return STATUS(InvalidArgument, "num_tablets cannot be less than zero");

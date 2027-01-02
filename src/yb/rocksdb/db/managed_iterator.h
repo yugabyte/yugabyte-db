@@ -63,6 +63,9 @@ class ManagedIterator final : public Iterator {
   const KeyValueEntry& Seek(Slice target) override;
   const KeyValueEntry& Next() override;
   void UpdateFilterKey(Slice user_key_for_filter, Slice seek_key) override;
+  const FilterPolicies& filter_policies() const override {
+    return mutable_iter_->filter_policies();
+  }
 
   Status status() const override;
   void ReleaseIter(bool only_old);

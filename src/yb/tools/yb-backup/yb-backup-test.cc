@@ -1104,5 +1104,49 @@ TEST_F(YBBackupTestShortHistoryRetention, TestDroppedMiddleColumnSurvivesCompact
       "SELECT COUNT(*) FROM repro_tbl WHERE c = a * 1000", "100", /* tuples_only */ true));
 }
 
+class YBBackupBloomFilterPrefixTest : public YBBackupTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    YBBackupTest::UpdateMiniClusterOptions(options);
+    constexpr auto kFlag = "ysql_yb_enable_prefix_columns_bloom_filter";
+    options->extra_tserver_flags.push_back(Format("--allowed_preview_flags_csv=$0", kFlag));
+    options->extra_tserver_flags.push_back(Format("--$0=true", kFlag));
+  }
+};
+
+// The restored table can have another yb_bloom_filter_prefix_columns value than the one in the
+// snapshot. The restore should succeed and keep all rows.
+TEST_F(YBBackupBloomFilterPrefixTest,
+       YB_DISABLE_TEST_IN_SANITIZERS(RestoreWithDifferentPrefixColumns)) {
+  ASSERT_NO_FATALS(CreateTable(
+      "CREATE TABLE prefix_t (k1 INT, k2 INT, v INT, PRIMARY KEY (k1 ASC, k2 ASC) "
+      "WITH (yb_bloom_filter_prefix_columns = 2))"));
+  ASSERT_NO_FATALS(InsertRows(
+      "INSERT INTO prefix_t SELECT i % 10, i, i FROM generate_series(1, 100) i", 100));
+
+  const string backup_dir = GetTempDir("backup");
+  ASSERT_OK(RunBackupCommand(
+      {"--backup_location", backup_dir, "--keyspace", "ysql.yugabyte", "create"}));
+  ASSERT_OK(RunBackupCommand(
+      {"--backup_location", backup_dir, "--keyspace", "ysql.restored", "restore"}));
+
+  const auto prefix_columns = [this](const string& db) -> Result<std::optional<uint32_t>> {
+    const auto table_id = VERIFY_RESULT(GetTableId("prefix_t", db, db));
+    const auto info = VERIFY_RESULT(
+        client_->GetYBTableInfoById(table_id, /* include_hidden= */ false));
+    return info.schema.table_properties().bloom_filter_prefix_columns();
+  };
+  ASSERT_EQ(ASSERT_RESULT(prefix_columns("yugabyte")), 2);
+  // TODO(bloom_filter): expect 2 when ysql_dump prints the parameter for primary keys.
+  ASSERT_EQ(ASSERT_RESULT(prefix_columns("restored")), std::nullopt);
+
+  SetDbName("restored");
+  ASSERT_NO_FATALS(RunPsqlCommand(
+      "SELECT COUNT(*) FROM prefix_t WHERE k1 = k2 % 10 AND v = k2", "100",
+      /* tuples_only */ true));
+  ASSERT_NO_FATALS(RunPsqlCommand(
+      "SELECT v FROM prefix_t WHERE k1 = 3 AND k2 = 13", "13", /* tuples_only */ true));
+}
+
 }  // namespace tools
 }  // namespace yb

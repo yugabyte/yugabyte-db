@@ -180,6 +180,7 @@ struct DocReadContext {
   //
   // The result is a user key and not a bloom filter key: the bloom filter key is derived from it by
   // the filter policy of each data source, which differs between filter policy versions.
+  // Only used by reads that don't check DocKeyPrefixFilter.<k>.
   Result<std::optional<Slice>> UserKeyForFixedBloomFilter(Slice lower, Slice upper) const;
   size_t NumColumnsUsedByBloomFilterKey() const;
 
@@ -197,6 +198,12 @@ struct DocReadContext {
   }
 
   static DocReadContext TEST_Create(const Schema& schema, Index is_index = Index::kFalse);
+
+  // A context of the given table type, for tests of which bloom filters a read checks.
+  static DocReadContext TEST_Create(const Schema& schema, TableType table_type);
+
+  // Can read the preview flag, so an iterator should only call it once.
+  BloomFilterPolicyGroups GetEnabledBloomFilterPolicyGroups() const;
 
   const Index is_index;
 

@@ -1356,6 +1356,10 @@ ExplainOneUtility(Node *utilityStmt, IntoClause *into, ExplainState *es,
 			return;
 		}
 
+		/* YB: IF NOT EXISTS doesn't skip the statement. */
+		if (IsYugaByteEnabled())
+			YbCheckBloomFilterPrefixColumnsAfterLookup((Node *) ctas);
+
 		ctas_query = castNode(Query, copyObject(ctas->query));
 		if (IsQueryIdEnabled())
 			jstate = JumbleQuery(ctas_query);

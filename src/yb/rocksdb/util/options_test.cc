@@ -1924,6 +1924,7 @@ TEST_F(OptionsParserTest, BlockBasedTableOptionsAllFieldsSettable) {
       BLACKLIST_ENTRY(BlockBasedTableOptions, data_block_key_value_encoding_format),
       BLACKLIST_ENTRY(BlockBasedTableOptions, filter_policy),
       BLACKLIST_ENTRY(BlockBasedTableOptions, supported_filter_policies),
+      BLACKLIST_ENTRY(BlockBasedTableOptions, filter_policy_selector),
   };
 
   // In this test, we catch a new option of BlockBasedTableOptions that is not

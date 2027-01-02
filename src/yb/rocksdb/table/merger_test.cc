@@ -148,7 +148,7 @@ class MergerTest : public RocksDBTest {
       size_t subkeys_per_iterator) {
     MergeIteratorBuilder builder(BytewiseComparator(), &arena_);
 
-    builder.SetupIteratorFilter(&filter_, QueryOptions());
+    builder.SetupIteratorFilter(&filter_, QueryOptions(), FilterPolicies());
 
     std::vector<InternalIterator*> small_iterators;
     auto keys = GenerateStrings(strings_per_iterator * num_iterators, letters_per_string);

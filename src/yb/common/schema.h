@@ -362,7 +362,8 @@ class TableProperties {
 
     return default_time_to_live_ == other.default_time_to_live_ &&
            use_mangled_column_name_ == other.use_mangled_column_name_ &&
-           contain_counters_ == other.contain_counters_;
+           contain_counters_ == other.contain_counters_ &&
+           bloom_filter_prefix_columns_ == other.bloom_filter_prefix_columns_;
 
     // Ignoring num_tablets_.
     // Ignoring retain_delete_markers_.
@@ -396,6 +397,7 @@ class TableProperties {
     // Ignoring partitioning_version_.
     // Ignoring owns_vector_reverse_mapping_.
     // Ignoring writes_vector_reverse_mapping_.
+    // Ignoring bloom_filter_prefix_columns_.
     return true;
   }
 
@@ -507,6 +509,14 @@ class TableProperties {
     return ysql_replica_identity_.has_value();
   }
 
+  std::optional<uint32_t> bloom_filter_prefix_columns() const {
+    return bloom_filter_prefix_columns_;
+  }
+
+  void SetBloomFilterPrefixColumns(std::optional<uint32_t> value) {
+    bloom_filter_prefix_columns_ = value;
+  }
+
   void ToTablePropertiesPB(TablePropertiesPB *pb) const;
 
   void AlterFromTablePropertiesPB(const TablePropertiesPB& pb);
@@ -551,6 +561,10 @@ class TableProperties {
 
   // This is optional since its a ysql only field
   std::optional<PgReplicaIdentity> ysql_replica_identity_;
+
+  // Like default_time_to_live_, compared in operator== but ignored in Equivalent(), so xCluster
+  // doesn't fail when the values differ.
+  std::optional<uint32_t> bloom_filter_prefix_columns_;
 };
 
 // Provides missing, i.e. default, value for specified column if present.

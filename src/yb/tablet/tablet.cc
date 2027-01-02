@@ -870,6 +870,7 @@ Tablet::Tablet(const TabletInitData& data)
       is_sys_catalog_(data.is_sys_catalog),
       txns_enabled_(data.txns_enabled),
       is_transactional_table_(data.metadata->schema()->table_properties().is_transactional()),
+      colocated_(data.metadata->colocated()),
       allowed_history_cutoff_provider_(data.allowed_history_cutoff_provider),
       retention_policy_(std::make_shared<TabletRetentionPolicy>(
           clock_, [this](const auto&) { return AllowedHistoryCutoff(); }, metadata_.get(),
@@ -1338,6 +1339,19 @@ std::string Tablet::LogPrefix(docdb::StorageDbType db_type) const {
   return MakeTabletLogPrefix(tablet_id(), log_prefix_suffix_, db_type);
 }
 
+docdb::BloomFilterPolicyGroups Tablet::GetConflictCheckBloomFilterPolicyGroups(
+    const TableInfo& primary_table_info) const {
+  // DocReadContext can't detect this, because a colocation parent doesn't have a colocation id.
+  if (colocated_) {
+    return docdb::BloomFilterPolicyGroup::kHashOrFirstRange;
+  }
+  return primary_table_info.doc_read_context->GetEnabledBloomFilterPolicyGroups();
+}
+
+docdb::BloomFilterPolicyGroups Tablet::TEST_GetConflictCheckBloomFilterPolicyGroups() const {
+  return GetConflictCheckBloomFilterPolicyGroups(*metadata_->primary_table_info());
+}
+
 Status Tablet::OpenKeyValueTablet() {
   compactions_enabled_ = false;
   auto common_options = VERIFY_RESULT(CommonRocksDBOptions());
@@ -1446,9 +1460,15 @@ Status Tablet::OpenRegularDB(const rocksdb::Options& common_options) {
           VERIFY_RESULT(GetConfiguredKeyValueEncodingFormat(table_type_));
     }
     table_options.use_delta_encoding = UseDeltaEncoding(table_type_);
-    regular_rocksdb_options.table_factory = docdb::CreateRocksDBTableFactory(
-        tablet_options_, docdb::StorageDbType::kRegular, regular_rocksdb_options.info_log.get(),
-        std::move(table_options));
+    // Runs for each new SST file, so it follows schema and flag changes. The metadata outlives the
+    // regular DB.
+    regular_rocksdb_options.table_factory = docdb::CreateTabletRegularDBTableFactory(
+        tablet_options_, regular_rocksdb_options.info_log.get(), std::move(table_options),
+        [metadata = metadata_.get(), table_type = table_type_] {
+          return docdb::GetNumColumnsForPrefixBloomFilter(
+              table_type, docdb::Colocated(metadata->colocated()),
+              metadata->primary_table_info()->schema());
+        });
   }
 
   if (FLAGS_docdb_enable_sst_stats_collector) {

@@ -245,6 +245,10 @@ ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 	if (CreateTableAsRelExists(stmt))
 		return InvalidObjectAddress;
 
+	/* YB: IF NOT EXISTS doesn't skip the statement. */
+	if (IsYugaByteEnabled())
+		YbCheckBloomFilterPrefixColumnsAfterLookup((Node *) stmt);
+
 	/*
 	 * Create the tuple receiver object and insert info it will need
 	 */

@@ -65,6 +65,10 @@ class DBIteratorWrapper : public Iterator {
     wrapped_->UpdateFilterKey(user_key_for_filter, seek_key);
   }
 
+  const FilterPolicies& filter_policies() const override {
+    return wrapped_->filter_policies();
+  }
+
  protected:
   std::unique_ptr<Iterator> wrapped_;
 };

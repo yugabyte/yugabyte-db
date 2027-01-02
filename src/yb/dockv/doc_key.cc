@@ -26,6 +26,8 @@
 #include "yb/dockv/primitive_value.h"
 #include "yb/dockv/value_type.h"
 
+#include "yb/gutil/casts.h"
+
 #include "yb/util/compare_util.h"
 #include "yb/util/enums.h"
 #include "yb/util/format.h"
@@ -107,6 +109,18 @@ typename DecodePolicy<kDescribeErrors>::StatusType ConsumePrimitiveValuesFromKey
       result->emplace_back(begin, slice->data());
     }
     return Policy::Ok();
+  }, n_values_limit);
+}
+
+// Adds the number of consumed values to num_values.
+template <bool kDescribeErrors>
+typename DecodePolicy<kDescribeErrors>::StatusType ConsumePrimitiveValuesFromKey(
+    Slice* slice, AllowSpecial allow_special, size_t* num_values,
+    int n_values_limit = kNumValuesNoLimit) {
+  return ConsumePrimitiveValuesFromKey<kDescribeErrors>(
+      slice, allow_special, [slice, num_values] {
+    ++*num_values;
+    return KeyEntryValue::DecodeKey<kDescribeErrors>(slice, /* out= */ nullptr);
   }, n_values_limit);
 }
 
@@ -481,6 +495,41 @@ std::optional<std::pair<size_t, bool>> DocKey::TryGetEncodedSizeAndHashPresent(
   return std::make_pair(decoder.left_input().cdata() - initial_begin, hash_present);
 }
 
+namespace {
+
+class NumHashColumnsCallback : public DummyCallback {
+ public:
+  explicit NumHashColumnsCallback(size_t* num_hash_columns) : num_hash_columns_(num_hash_columns) {}
+
+  size_t* hashed_group() const {
+    return num_hash_columns_;
+  }
+
+ private:
+  size_t* num_hash_columns_;
+};
+
+} // namespace
+
+std::optional<size_t> DocKey::TryGetEncodedPrefixSize(Slice slice, size_t num_key_columns) {
+  DocKeyDecoder decoder(slice);
+  size_t num_decoded = 0;
+  // Everything before the range columns, including the hash group's end marker.
+  if (!DoDecode<false>(
+          &decoder, DocKeyPart::kUpToHash, AllowSpecial::kFalse,
+          NumHashColumnsCallback(&num_decoded)).ok() ||
+      num_decoded > num_key_columns) {
+    return std::nullopt;
+  }
+  if (!ConsumePrimitiveValuesFromKey<false>(
+          decoder.mutable_input(), AllowSpecial::kFalse, &num_decoded,
+          narrow_cast<int>(num_key_columns - num_decoded)).ok() ||
+      num_decoded < num_key_columns) {
+    return std::nullopt;
+  }
+  return decoder.ConsumedSizeFrom(slice.data());
+}
+
 Result<std::optional<size_t>> DocKey::EncodedHashGroupAndRangeComponentsSize(
     Slice slice, size_t num_components) {
   const auto* begin = slice.data();
@@ -499,6 +548,88 @@ Result<std::optional<size_t>> DocKey::EncodedHashGroupAndRangeComponentsSize(
     RETURN_NOT_OK(KeyEntryValue::DecodeKey(&slice, /* out= */ nullptr));
   }
   return slice.data() - begin;
+}
+
+namespace {
+
+struct SharedGroupComponents {
+  size_t count = 0;
+  // Whether both keys ended the group right after these components. The end markers are consumed.
+  bool both_ended = false;
+};
+
+// Counts the leading components of the current group that are equal in both keys. Stops at the
+// first special value.
+Result<SharedGroupComponents> SkipSharedGroupComponents(
+    DocKeyDecoder* lower_decoder, DocKeyDecoder* upper_decoder) {
+  auto& lower_input = *lower_decoder->mutable_input();
+  auto& upper_input = *upper_decoder->mutable_input();
+  SharedGroupComponents result;
+  while (!lower_input.empty() && !upper_input.empty() &&
+         !StartsWithSpecialKeyEntryType(lower_input) &&
+         !StartsWithSpecialKeyEntryType(upper_input)) {
+    const bool lower_ended = lower_input[0] == KeyEntryTypeAsChar::kGroupEnd;
+    const bool upper_ended = upper_input[0] == KeyEntryTypeAsChar::kGroupEnd;
+    if (lower_ended || upper_ended) {
+      if (lower_ended && upper_ended) {
+        lower_input.consume_byte();
+        upper_input.consume_byte();
+        result.both_ended = true;
+      }
+      break;
+    }
+    const auto* lower_start = lower_input.data();
+    const auto* upper_start = upper_input.data();
+    RETURN_NOT_OK(lower_decoder->DecodeKeyEntryValue());
+    RETURN_NOT_OK(upper_decoder->DecodeKeyEntryValue());
+    if (Slice(lower_start, lower_input.data()) != Slice(upper_start, upper_input.data())) {
+      break;
+    }
+    ++result.count;
+  }
+  return result;
+}
+
+} // namespace
+
+Result<size_t> DocKey::NumSharedLeadingKeyColumns(Slice lower, Slice upper) {
+  for (auto bound : {lower, upper}) {
+    // Otherwise we would count the id as a key column, and a scan could miss rows.
+    RSTATUS_DCHECK(
+        !bound.starts_with(KeyEntryTypeAsChar::kTableId) &&
+            !bound.starts_with(KeyEntryTypeAsChar::kColocationId),
+        IllegalState,
+        Format("Scan bound has a cotable or colocation id: $0", bound.ToDebugHexString()));
+  }
+  DocKeyDecoder lower_decoder(lower);
+  DocKeyDecoder upper_decoder(upper);
+  // An unbounded scan can have kLowest or kHighest instead of any part of the key.
+  if (StartsWithSpecialKeyEntryType(lower) || StartsWithSpecialKeyEntryType(upper)) {
+    return 0;
+  }
+  uint16_t lower_hash = 0, upper_hash = 0;
+  const bool lower_has_hash = VERIFY_RESULT(lower_decoder.DecodeHashCode(&lower_hash));
+  const bool upper_has_hash = VERIFY_RESULT(upper_decoder.DecodeHashCode(&upper_hash));
+  if (lower_has_hash != upper_has_hash || lower_hash != upper_hash) {
+    return 0;
+  }
+  size_t num_hash_columns = 0;
+  if (lower_has_hash) {
+    const auto hash_group = VERIFY_RESULT(
+        SkipSharedGroupComponents(&lower_decoder, &upper_decoder));
+    if (!hash_group.both_ended) {
+      return hash_group.count;
+    }
+    num_hash_columns = hash_group.count;
+  }
+  const auto range_group = VERIFY_RESULT(
+      SkipSharedGroupComponents(&lower_decoder, &upper_decoder));
+  return num_hash_columns + range_group.count;
+}
+
+size_t KeyColumnsToDocKeyComponents(size_t num_key_columns, size_t num_hash_key_columns) {
+  // The hash code is the first component of a DocKey with hash columns.
+  return num_key_columns + (num_hash_key_columns && num_key_columns ? 1 : 0);
 }
 
 Result<size_t> DocKey::EncodedHashGroupAndRangeComponentsSizeStrict(
@@ -939,8 +1070,7 @@ Status SubDocKey::DoDecode(rocksdb::Slice* slice,
 
   RETURN_NOT_OK(callback.DecodeDocKey(slice, allow_special));
   for (;;) {
-    if (allow_special && !slice->empty() &&
-        IsSpecialKeyEntryType(static_cast<KeyEntryType>(slice->cdata()[0]))) {
+    if (allow_special && StartsWithSpecialKeyEntryType(*slice)) {
       callback.doc_hybrid_time() = DocHybridTime::kInvalid;
       return Status::OK();
     }

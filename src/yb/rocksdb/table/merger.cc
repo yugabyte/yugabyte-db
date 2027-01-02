@@ -23,6 +23,7 @@
 
 #include "yb/rocksdb/table/merger.h"
 
+#include <type_traits>
 #include <vector>
 
 #include <boost/range/iterator_range.hpp>
@@ -83,7 +84,9 @@ template <class IteratorType>
 class VariableFilter {
  public:
   VariableFilter(
-      const IteratorFilter* filter, const QueryOptions& filter_options) {
+      const IteratorFilter* filter, const QueryOptions& filter_options,
+      const FilterPolicies& filter_policies)
+      : filter_policies_(filter_policies) {
     filter_context_.filter = DCHECK_NOTNULL(filter);
     filter_context_.options = filter_options;
   }
@@ -182,7 +185,12 @@ class VariableFilter {
     return iter.SeekToLast();
   }
 
+  const FilterPolicies& filter_policies() const {
+    return filter_policies_;
+  }
+
  private:
+  const FilterPolicies filter_policies_;
   UserKeyFilterContext filter_context_;
   int64_t checked_user_key_for_filter_version_ = 0;
   boost::container::small_vector<IteratorType*, kNumIterReserve> iterators_not_matching_filter_;
@@ -594,6 +602,14 @@ class MergingIteratorBase final
     return Entry();
   }
 
+  const FilterPolicies& filter_policies() const override {
+    if constexpr (std::is_same_v<ChildIteratorFilter, NoFilter>) {
+      return Base::filter_policies();
+    } else {
+      return child_iterator_filter_.filter_policies();
+    }
+  }
+
  private:
   template <class Children>
   void AllocateChildren(Arena* arena, const Children& children) {
@@ -750,7 +766,7 @@ InternalIterator* MergeIteratorBuilderBase<IteratorWrapperType>::Finish() {
     using FilterIteratorType = IteratorWithSeekBackwardCounter<IteratorWrapperType>;
     using Type = MergingIteratorBase<FilterIteratorType, VariableFilter<FilterIteratorType>>;
     return arena_->NewObject<Type>(
-        comparator_, arena_, iterators_, filter_, filter_options_);
+        comparator_, arena_, iterators_, filter_, filter_options_, filter_policies_);
   }
   using Type = MergingIteratorBase<IteratorWrapperType, NoFilter>;
   return arena_->NewObject<Type>(comparator_, arena_, iterators_);

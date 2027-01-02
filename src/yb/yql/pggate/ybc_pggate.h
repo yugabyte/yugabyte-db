@@ -359,6 +359,8 @@ YbcStatus YBCPgCreateTableAddColumn(YbcPgStatement handle, const char *attr_name
 
 YbcStatus YBCPgCreateTableSetNumTablets(YbcPgStatement handle, int32_t num_tablets);
 
+YbcStatus YBCPgCreateTableSetBloomFilterPrefixColumns(YbcPgStatement handle, int32_t value);
+
 YbcStatus YBCPgAddSplitBoundary(YbcPgStatement handle, YbcPgExpr *exprs, int expr_count);
 
 YbcStatus YBCPgExecCreateTable(YbcPgStatement handle);

@@ -115,6 +115,8 @@ class TestHashFilter : public FilterPolicy {
   }
 
   FilterType GetFilterType() const override { return kFullFilter; }
+
+  FilterGroupsMask GroupMask() const override { return kDefaultGroupMask; }
 };
 
 class PluginFullFilterBlockTest : public RocksDBTest {

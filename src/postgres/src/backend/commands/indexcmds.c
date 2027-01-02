@@ -1497,6 +1497,17 @@ DefineIndex(ParseState *pstate,
 		YbSyncSplitOptionsAndPresplit(&yb_stmt->split_options, &yb_stmt->options);
 	}
 
+	/* YB: YBCCreateTable() has already dropped it, with a NOTICE. */
+	if (IsYugaByteEnabled() && stmt->primary && stmt->yb_cloned &&
+		(is_colocated || rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP))
+	{
+		IndexStmt  *yb_stmt = unconstify(IndexStmt *, stmt);
+
+		yb_stmt->options =
+			list_delete_ptr(yb_stmt->options,
+							YbFindBloomFilterPrefixColumns(yb_stmt->options));
+	}
+
 	/*
 	 * Parse AM-specific options, convert to text array form, validate.
 	 */

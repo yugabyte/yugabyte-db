@@ -399,6 +399,7 @@ typedef struct StdRdOptions
 	Oid			row_type_oid;
 	int			yb_presplit_offset;	/* Offset to presplit config string */
 	YbAutoAnalyzeOpts yb_auto_analyze;	/* YB auto analyze options */
+	int			yb_bloom_filter_prefix_columns_offset;	/* Offset to its text */
 } StdRdOptions;
 
 #define HEAP_MIN_FILLFACTOR			10

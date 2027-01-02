@@ -93,8 +93,23 @@ std::unique_ptr<TableBuilder> BlockBasedTableFactory::NewTableBuilder(
   // or be nullptr in order to produce single SST file containing both data and metadata.
   DCHECK_ONLY_NOTNULL(base_file);
   DCHECK_NE(base_file, data_file);
+  if (table_options_.filter_policy_selector) {
+    // Only call the selector once, so all parts of the SST file use the same filter policy.
+    auto table_options = table_options_;
+    table_options.filter_policy = (*table_options_.filter_policy_selector)();
+    return DoNewTableBuilder(
+        table_builder_options, column_family_id, base_file, data_file, table_options);
+  }
+  return DoNewTableBuilder(
+      table_builder_options, column_family_id, base_file, data_file, table_options_);
+}
+
+std::unique_ptr<TableBuilder> BlockBasedTableFactory::DoNewTableBuilder(
+    const TableBuilderOptions& table_builder_options, uint32_t column_family_id,
+    WritableFileWriter* base_file, WritableFileWriter* data_file,
+    const BlockBasedTableOptions& table_options) const {
   return std::make_unique<BlockBasedTableBuilder>(
-      table_builder_options.ioptions, table_options_,
+      table_builder_options.ioptions, table_options,
       table_builder_options.internal_comparator,
       *table_builder_options.int_tbl_prop_collector_factories,
       column_family_id,
@@ -183,6 +198,10 @@ std::string BlockBasedTableFactory::GetPrintableTableOptions() const {
   snprintf(buffer, kBufferSize, "  filter_policy: %s\n",
            table_options_.filter_policy == nullptr ?
              "nullptr" : table_options_.filter_policy->Name());
+  ret.append(buffer);
+  snprintf(buffer, kBufferSize, "  filter_policy_selector: %s\n",
+           table_options_.filter_policy_selector ?
+             "set, new SST files don't use filter_policy" : "nullptr");
   ret.append(buffer);
   snprintf(buffer, kBufferSize, "  whole_key_filtering: %d\n",
            table_options_.whole_key_filtering);

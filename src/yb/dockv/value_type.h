@@ -333,6 +333,10 @@ constexpr inline KeyEntryType DecodeKeyEntryType(std::span<char> value) {
   return value.empty() ? KeyEntryType::kInvalid : DecodeKeyEntryType(value.front());
 }
 
+inline bool StartsWithSpecialKeyEntryType(Slice key) {
+  return IsSpecialKeyEntryType(DecodeKeyEntryType(key));
+}
+
 inline KeyEntryType ConsumeKeyEntryType(Slice* slice) {
   return slice->empty() ? KeyEntryType::kInvalid
                         : DecodeKeyEntryType(slice->consume_byte());
