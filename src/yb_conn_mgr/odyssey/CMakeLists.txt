@@ -115,11 +115,14 @@ elseif ("${OPENSSL_LIBRARIES}" STREQUAL "")
     add_definitions(-DUSE_SSL)
 endif ()
 
+# YB: Always call find_package() for PAM and LDAP, even if PAM_LIBRARY or
+# LDAP_LIBRARY is already set. Those are cached from an earlier configure, but
+# PAM_FOUND and LDAP_FOUND are not: skipping the call would leave them unset and
+# silently build the pooler without PAM and LDAP.
+
 # use PAM
 if(NOT OD_SKIP_PAM)
-    if("${PAM_LIBRARY}" STREQUAL "")
-        find_package(PAM)
-    endif()
+    find_package(PAM)
     if (PAM_FOUND)
         set(od_pam ${PAM_LIBRARY})
         include_directories(${PAM_INCLUDE_DIR})
@@ -127,9 +130,7 @@ if(NOT OD_SKIP_PAM)
     set(od_libraries ${od_libraries} ${od_pam})
 endif()
 
-if("${LDAP_LIBRARY}" STREQUAL "")
-    find_package(LDAP)
-endif()
+find_package(LDAP)
 if (LDAP_FOUND)
     set(od_ldap ${LDAP_LIBRARY})
     include_directories(${LDAP_INCLUDE_DIR})
