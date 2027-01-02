@@ -984,7 +984,11 @@ commit;
 
 #### Rollback of sub-transaction with conflicting write
 
-Suppose a transaction T1 is blocked on some operation of another transaction T2. If that blocking operation was part of a sub-transaction which is later rolled back, then T1 may proceed:
+Suppose a transaction T1 is blocked on some operation of another transaction T2. If that blocking operation was part of a sub-transaction which is later rolled back, then T1 may proceed.
+
+This does not apply to the read locks of a Serializable transaction. T2 keeps them until it ends, including the read locks an `UPDATE` or `DELETE` takes on the rows it reads. If T1 is blocked on one of them, it keeps waiting after the rollback.
+
+The following example uses Repeatable Read:
 
 <table class="no-alter-colors">
 <thead>
