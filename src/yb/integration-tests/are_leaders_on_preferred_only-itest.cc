@@ -30,6 +30,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/status_log.h"
+#include "yb/util/tsan_util.h"
 
 DECLARE_bool(transaction_tables_use_preferred_zones);
 
@@ -119,18 +120,24 @@ class AreLeadersOnPreferredOnlyTest : public MiniClusterTestWithClient<MiniClust
   }
 
   void WaitForLoadBalanceCompletion() {
+    // AreLeadersOnPreferredOnly ignores tables that are still being created.
+    for (const auto& table : ASSERT_RESULT(client_->ListTables())) {
+      ASSERT_OK(client_->WaitForCreateTableToFinish(table.table_id()));
+    }
+
+    // Don't wait for the load balancer to start: hinted elections may have already put every leader
+    // in its preferred zone, leaving it nothing to do.
     ASSERT_OK(WaitFor(
         [&]() -> Result<bool> {
-          bool is_idle = VERIFY_RESULT(client_->IsLoadBalancerIdle());
-          return !is_idle;
+          const auto status = LeadersAreOnPreferredOnly();
+          if (status.IsIllegalState()) {
+            return false;
+          }
+          RETURN_NOT_OK(status);
+          return client_->IsLoadBalancerIdle();
         },
-        MonoDelta::FromMilliseconds(30000) /* timeout */,
-        "Timeout waiting for load balancer to start"));
-
-    ASSERT_OK(WaitFor(
-        [&]() -> Result<bool> { return client_->IsLoadBalancerIdle(); },
-        MonoDelta::FromMilliseconds(30000) /* timeout */,
-        "Timeout waiting for load balancer to go idle"));
+        MonoDelta::FromSeconds(30 * kTimeMultiplier),
+        "Wait for leaders to be on preferred zones and load balancer to be idle"));
   }
 
   void CheckZoneOfLeadersOfTable(const std::string& table_name, const int intended_ts_index) {
