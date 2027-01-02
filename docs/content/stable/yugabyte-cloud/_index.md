@@ -56,6 +56,20 @@ Use [Distributed Postgres](distributed-postgres/) for production applications th
 | Scale | Resize the vCPU and memory of an endpoint | Add or remove nodes, or change vCPUs and disk size |
 | Network | Public endpoint with trusted IP addresses | VPC peering or a private link, plus IP allow lists |
 
+### How Serverless Postgres works
+
+Serverless Postgres and Distributed Postgres are built on the same resilient YugabyteDB storage foundation. They differ in how PostgreSQL runs on top of it.
+
+In Serverless Postgres, your application connects to standard PostgreSQL. Compute and storage are separate:
+
+- **One writer per database.** Each branch has a single read-write [endpoint](serverless/manage/#manage-endpoints), which runs PostgreSQL. You scale it by resizing its vCPU and memory, not by adding writers.
+- **Storage on the YugabyteDB foundation.** The endpoint keeps no data files of its own. Writes go to a write-ahead log service, and a page service stores the pages and serves them back to PostgreSQL. This storage layer replicates data for resilience, and keeps the history that [branches](serverless/manage/) fork from.
+- **No distribution to design for.** Because there is one writer, you don't choose shard keys, redesign the schema, or tune queries for a distributed database.
+
+Distributed Postgres runs YSQL, the PostgreSQL-compatible query layer of YugabyteDB, on every node of the cluster. Any node can accept writes, so write throughput grows as you add nodes, and the cluster stays available through node, zone, or region failures. In exchange, you design tables and indexes with data distribution in mind.
+
+Start with Serverless Postgres when a single writer can handle the workload. If an application outgrows one writer, or needs multi-region availability, move it to Distributed Postgres. Both are PostgreSQL-compatible, so your application and its queries carry over. Before you move, review the schema for distribution, such as the choice of [primary keys](/stable/develop/data-modeling/primary-keys-ysql/) and [indexes](/stable/develop/data-modeling/secondary-indexes-ysql/), and test the performance of your critical queries. Also check that the PostgreSQL features your application uses are supported; see [SQL feature support](/stable/api/ysql/sql-feature-support/).
+
 ## More resources
 
 {{< sections/3-boxes >}}
