@@ -103,6 +103,7 @@ public class CloudProviderHelper {
   @Inject private CloudQueryHelper queryHelper;
   @Inject private ConfigHelper configHelper;
   @Inject private DnsManager dnsManager;
+  @Inject private HostCloudDetector hostCloudDetector;
   @Inject private Environment environment;
   @Inject private KubernetesManagerFactory kubernetesManagerFactory;
   @Inject private ProviderValidator providerValidator;
@@ -541,6 +542,85 @@ public class CloudProviderHelper {
         }
         break;
       default:
+    }
+  }
+
+  /**
+   * Fills the subscription, resource group, client ID and tenant ID that a new Azure provider
+   * leaves blank from the VM YBA runs on, when the provider has no client secret and so
+   * authenticates as that VM's managed identity. Values given in the request are kept. This is for
+   * provider creation only: an edit must not replace what is stored.
+   */
+  public void maybeFillAzureCloudInfoFromHost(Provider provider) {
+    // Off Azure there is no host to read from, and the provider is created as it was given.
+    if (provider.getCloudCode() != CloudType.azu || !hostCloudDetector.isHostCloud(CloudType.azu)) {
+      return;
+    }
+    AzureCloudInfo cloudInfo = CloudInfoInterface.get(provider);
+    if (StringUtils.isNotBlank(cloudInfo.getAzuClientSecret())) {
+      return;
+    }
+    if (StringUtils.isBlank(cloudInfo.getAzuSubscriptionId())
+        || StringUtils.isBlank(cloudInfo.getAzuRG())) {
+      JsonNode hostInfo = queryHelper.getCurrentHostInfo(CloudType.azu);
+      JsonNode compute = hostInfo == null ? null : hostInfo.get("compute");
+      if (StringUtils.isBlank(cloudInfo.getAzuSubscriptionId())) {
+        cloudInfo.setAzuSubscriptionId(
+            hostValueOrBadRequest(
+                compute, "subscriptionId", "azuSubscriptionId", "instance metadata", hostInfo));
+      }
+      if (StringUtils.isBlank(cloudInfo.getAzuRG())) {
+        cloudInfo.setAzuRG(
+            hostValueOrBadRequest(
+                compute, "resourceGroupName", "azuRG", "instance metadata", hostInfo));
+      }
+    }
+    if (StringUtils.isBlank(cloudInfo.getAzuClientId())
+        || StringUtils.isBlank(cloudInfo.getAzuTenantId())) {
+      JsonNode identity = queryHelper.getAzureHostIdentity();
+      if (StringUtils.isBlank(cloudInfo.getAzuClientId())) {
+        cloudInfo.setAzuClientId(
+            hostValueOrBadRequest(
+                identity, "client_id", "azuClientId", "managed identity", identity));
+      }
+      if (StringUtils.isBlank(cloudInfo.getAzuTenantId())) {
+        cloudInfo.setAzuTenantId(
+            hostValueOrBadRequest(
+                identity, "tenant_id", "azuTenantId", "managed identity", identity));
+      }
+    }
+  }
+
+  private static String hostValueOrBadRequest(
+      JsonNode values, String key, String providerField, String source, JsonNode hostResponse) {
+    JsonNode value = values == null ? null : values.get(key);
+    if (value != null && value.isTextual() && StringUtils.isNotBlank(value.asText())) {
+      return value.asText();
+    }
+    // A failed lookup answers with the reason as a string, or as an "error" field.
+    String reason = null;
+    if (hostResponse != null) {
+      reason =
+          hostResponse.isTextual()
+              ? hostResponse.asText()
+              : hostResponse.path("error").asText(null);
+    }
+    throw new PlatformServiceException(
+        BAD_REQUEST,
+        String.format(
+            "%s is not set in the request and could not be read from the %s of the YBA host%s",
+            providerField, source, StringUtils.isBlank(reason) ? "" : ": " + reason));
+  }
+
+  /**
+   * Sets the SSH user of a new GCP provider that has none to the OS Login POSIX username of the
+   * provider's service account, if the provider opted in (see {@link
+   * CloudQueryHelper#getOsLoginSshUser}). Later node operations read the SSH user from the provider
+   * or its image bundles, so it is stored here instead of being looked up per node.
+   */
+  public void maybeUseOsLoginSshUser(Provider provider) {
+    if (StringUtils.isBlank(provider.getDetails().getSshUser())) {
+      queryHelper.getOsLoginSshUser(provider).ifPresent(provider.getDetails()::setSshUser);
     }
   }
 

@@ -5,22 +5,30 @@ package com.yugabyte.yw.common;
 import static com.yugabyte.yw.common.AssertHelper.assertErrorNodeValue;
 import static com.yugabyte.yw.common.AssertHelper.assertValue;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.provider.GCPCloudInfo;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
@@ -181,6 +189,104 @@ public class CloudQueryHelperTest extends FakeDBApplication {
     JsonNode json = cloudQueryHelper.getCurrentHostInfo(Common.CloudType.gcp);
     assertEquals("Unable to auto-discover GCP provider information", json.asText());
     verify(shellProcessHandler, never()).run(anyList(), any(ShellProcessContext.class));
+  }
+
+  @Test
+  public void testGetAzureHostIdentity() {
+    when(hostCloudDetector.isHostCloud(Common.CloudType.azu)).thenReturn(true);
+    List<String> command =
+        mockCommand(0, "{\"client_id\": \"host-client\", \"tenant_id\": \"host-tenant\"}");
+    JsonNode json = cloudQueryHelper.getAzureHostIdentity();
+    assertValue(json, "client_id", "host-client");
+    assertValue(json, "tenant_id", "host-tenant");
+    assertEquals(
+        ImmutableList.of(DevopsBase.YBCLOUD_SCRIPT, "azu", "query", "host-identity"), command);
+  }
+
+  @Test
+  public void testGetAzureHostIdentityOffAzureSkipsYbops() {
+    when(hostCloudDetector.isHostCloud(Common.CloudType.azu)).thenReturn(false);
+    JsonNode json = cloudQueryHelper.getAzureHostIdentity();
+    assertEquals("Unable to auto-discover AZU provider information", json.asText());
+    verify(shellProcessHandler, never()).run(anyList(), any(ShellProcessContext.class));
+  }
+
+  private Provider gcpProvider(boolean useHostCredentials) {
+    Provider provider = ModelFactory.gcpProvider(defaultCustomer);
+    GCPCloudInfo cloudInfo = CloudInfoInterface.get(provider);
+    cloudInfo.setUseHostCredentials(useHostCredentials);
+    cloudInfo.setGceProject("project");
+    return provider;
+  }
+
+  private List<String> mockCommand(int code, String message) {
+    List<String> command = new ArrayList<>();
+    when(shellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
+        .thenAnswer(
+            invocation -> {
+              command.addAll(invocation.getArgument(0));
+              return ShellResponse.create(code, message);
+            });
+    return command;
+  }
+
+  @Test
+  public void testGetOsLoginSshUser() {
+    Provider provider = gcpProvider(true);
+    when(mockConfGetter.getConfForScope(
+            any(Provider.class), eq(ProviderConfKeys.gcpUseOsLoginSshUser)))
+        .thenReturn(true);
+    List<String> command = mockCommand(0, "{\"username\": \"sa_1234567890\"}");
+    assertEquals(Optional.of("sa_1234567890"), cloudQueryHelper.getOsLoginSshUser(provider));
+    assertEquals(
+        ImmutableList.of(DevopsBase.YBCLOUD_SCRIPT, "gcp", "query", "os-login-user"), command);
+    ArgumentCaptor<ShellProcessContext> context =
+        ArgumentCaptor.forClass(ShellProcessContext.class);
+    verify(shellProcessHandler).run(anyList(), context.capture());
+    assertEquals("project", context.getValue().getExtraEnvVars().get("GCE_PROJECT"));
+  }
+
+  @Test
+  public void testGetOsLoginSshUserIsOffByDefault() {
+    Provider provider = gcpProvider(true);
+    when(mockConfGetter.getConfForScope(
+            any(Provider.class), eq(ProviderConfKeys.gcpUseOsLoginSshUser)))
+        .thenReturn(false);
+    assertEquals(Optional.empty(), cloudQueryHelper.getOsLoginSshUser(provider));
+    verify(shellProcessHandler, never()).run(anyList(), any(ShellProcessContext.class));
+  }
+
+  @Test
+  public void testGetOsLoginSshUserNeedsHostCredentials() {
+    Provider provider = gcpProvider(false);
+    assertEquals(Optional.empty(), cloudQueryHelper.getOsLoginSshUser(provider));
+    CloudInfoInterface.<GCPCloudInfo>get(provider).setUseHostCredentials(null);
+    assertEquals(Optional.empty(), cloudQueryHelper.getOsLoginSshUser(provider));
+    verify(shellProcessHandler, never()).run(anyList(), any(ShellProcessContext.class));
+  }
+
+  @Test
+  public void testGetOsLoginSshUserOfAnotherCloud() {
+    assertEquals(Optional.empty(), cloudQueryHelper.getOsLoginSshUser(defaultProvider));
+    verify(shellProcessHandler, never()).run(anyList(), any(ShellProcessContext.class));
+  }
+
+  @Test
+  public void testGetOsLoginSshUserFailure() {
+    Provider provider = gcpProvider(true);
+    when(mockConfGetter.getConfForScope(
+            any(Provider.class), eq(ProviderConfKeys.gcpUseOsLoginSshUser)))
+        .thenReturn(true);
+    mockCommand(1, "OS Login profile has no POSIX account");
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class, () -> cloudQueryHelper.getOsLoginSshUser(provider));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+    assertEquals(
+        "Could not read the OS Login POSIX username of the provider's service account: YBCloud"
+            + " command query (os-login-user) failed to execute. OS Login profile has no POSIX"
+            + " account",
+        e.getMessage());
   }
 
   @Test

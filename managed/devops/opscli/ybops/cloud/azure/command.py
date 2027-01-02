@@ -16,7 +16,8 @@ from ybops.cloud.azure.method import AzureNetworkBootstrapMethod, AzureProvision
     AzureDeleteDnsEntryMethod, AzureListDnsEntryMethod, AzureDeleteRootVolumesMethod, \
     AzurePauseInstancesMethod, AzureResumeInstancesMethod, AzureChangeInstanceTypeMethod, \
     AzureCreateRootVolumesMethod, AzureReplaceRootVolumeMethod, AzureHardRebootInstancesMethod, \
-    AzureQueryCurrentHostMethod, AzureQueryDeviceNames, AzureUpdateDiskMethod
+    AzureQueryCurrentHostMethod, AzureQueryDeviceNames, AzureUpdateDiskMethod, \
+    AzureQueryHostIdentityMethod
 from ybops.cloud.common.method import ConfigureInstancesMethod, ListInstancesMethod, \
     InitYSQLMethod, CronCheckMethod, AccessDeleteKeyMethod, \
     TransferXClusterCerts, VerifySSHConnection, RebootInstancesMethod, RunHooks, \
@@ -81,6 +82,7 @@ class AzureQueryCommand(QueryCommand):
         self.add_method(AzureQueryVnetMethod(self))
         self.add_method(AzureQueryUltraMethod(self))
         self.add_method(AzureQueryCurrentHostMethod(self))
+        self.add_method(AzureQueryHostIdentityMethod(self))
         self.add_method(AzureQueryDeviceNames(self))
 
 

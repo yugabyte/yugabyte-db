@@ -430,6 +430,19 @@ class AzureQueryCurrentHostMethod(AbstractMethod):
             print(json.dumps(get_exception_message(ye)))
 
 
+class AzureQueryHostIdentityMethod(AbstractMethod):
+    def __init__(self, base_command):
+        super(AzureQueryHostIdentityMethod, self).__init__(base_command, "host-identity")
+        # The identity comes from the metadata service, not from the provider's credentials.
+        self.need_validation = False
+
+    def callback(self, args):
+        try:
+            print(json.dumps(self.cloud.get_host_identity()))
+        except YBOpsRuntimeError as ye:
+            print(json.dumps(get_exception_message(ye)))
+
+
 class AzureQueryDeviceNames(AbstractMethod):
     def __init__(self, base_command):
         super(AzureQueryDeviceNames, self).__init__(base_command, "device_names")

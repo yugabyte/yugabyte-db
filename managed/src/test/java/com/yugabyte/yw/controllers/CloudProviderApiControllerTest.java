@@ -33,6 +33,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -82,6 +83,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
+import com.yugabyte.yw.models.helpers.provider.AzureCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.GCPCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.region.AWSRegionCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.region.AzureRegionCloudInfo;
@@ -95,6 +97,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
@@ -102,6 +105,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.slf4j.Logger;
@@ -286,6 +290,205 @@ public class CloudProviderApiControllerTest extends FakeDBApplication {
   public void testCreateProvider() {
     createProviderTest(
         buildProviderReq("azu", "Microsoft"), ImmutableList.of("region1", "region2"));
+  }
+
+  private void mockAzureHost(JsonNode hostInfo, JsonNode identity) {
+    when(mockHostCloudDetector.isHostCloud(CloudType.azu)).thenReturn(true);
+    when(mockCloudQueryHelper.getCurrentHostInfo(CloudType.azu)).thenReturn(hostInfo);
+    when(mockCloudQueryHelper.getAzureHostIdentity()).thenReturn(identity);
+  }
+
+  private void mockAzureHost() {
+    ObjectNode hostInfo = Json.newObject();
+    hostInfo
+        .putObject("compute")
+        .put("subscriptionId", "host-subscription")
+        .put("resourceGroupName", "host-rg");
+    mockAzureHost(
+        hostInfo, Json.newObject().put("client_id", "host-client").put("tenant_id", "host-tenant"));
+  }
+
+  private Provider buildAzureProviderReq(
+      String subscriptionId, String resourceGroup, String clientId, String tenantId) {
+    Provider provider = buildProviderReq("azu", "Microsoft");
+    AzureCloudInfo cloudInfo = CloudInfoInterface.get(provider);
+    cloudInfo.setAzuSubscriptionId(subscriptionId);
+    cloudInfo.setAzuRG(resourceGroup);
+    cloudInfo.setAzuClientId(clientId);
+    cloudInfo.setAzuTenantId(tenantId);
+    return provider;
+  }
+
+  private void assertAzureCloudInfo(
+      Provider provider,
+      String subscriptionId,
+      String resourceGroup,
+      String clientId,
+      String tenantId) {
+    AzureCloudInfo cloudInfo = CloudInfoInterface.get(provider);
+    assertEquals(subscriptionId, cloudInfo.getAzuSubscriptionId());
+    assertEquals(resourceGroup, cloudInfo.getAzuRG());
+    assertEquals(clientId, cloudInfo.getAzuClientId());
+    assertEquals(tenantId, cloudInfo.getAzuTenantId());
+  }
+
+  @Test
+  public void testCreateAzureProviderFillsBlankFieldsFromHost() {
+    mockAzureHost();
+    Provider provider =
+        createProviderTest(buildProviderReq("azu", "Microsoft"), ImmutableList.of("region1"));
+    assertAzureCloudInfo(provider, "host-subscription", "host-rg", "host-client", "host-tenant");
+    // ybops gets them as it does for a provider that was given them.
+    Map<String, String> envVars = CloudInfoInterface.fetchEnvVars(provider);
+    assertEquals("host-subscription", envVars.get("AZURE_SUBSCRIPTION_ID"));
+    assertEquals("host-rg", envVars.get("AZURE_RG"));
+    assertEquals("host-client", envVars.get("AZURE_CLIENT_ID"));
+    assertEquals("host-tenant", envVars.get("AZURE_TENANT_ID"));
+    assertFalse(envVars.containsKey("AZURE_CLIENT_SECRET"));
+  }
+
+  @Test
+  public void testCreateAzureProviderKeepsValuesFromRequest() {
+    mockAzureHost();
+    Provider provider =
+        createProviderTest(
+            buildAzureProviderReq("req-subscription", "", "req-client", null),
+            ImmutableList.of("region1"));
+    assertAzureCloudInfo(provider, "req-subscription", "host-rg", "req-client", "host-tenant");
+  }
+
+  @Test
+  public void testCreateAzureProviderWithAllFieldsDoesNotReadHost() {
+    mockAzureHost();
+    Provider provider =
+        createProviderTest(
+            buildAzureProviderReq("req-subscription", "req-rg", "req-client", "req-tenant"),
+            ImmutableList.of("region1"));
+    assertAzureCloudInfo(provider, "req-subscription", "req-rg", "req-client", "req-tenant");
+    verify(mockCloudQueryHelper, never()).getCurrentHostInfo(CloudType.azu);
+    verify(mockCloudQueryHelper, never()).getAzureHostIdentity();
+  }
+
+  @Test
+  public void testCreateAzureProviderWithClientSecretIsNotFilled() {
+    mockAzureHost();
+    Provider reqProvider = buildAzureProviderReq(null, null, "req-client", "req-tenant");
+    CloudInfoInterface.<AzureCloudInfo>get(reqProvider).setAzuClientSecret("req-secret");
+    Provider provider = createProviderTest(reqProvider, ImmutableList.of("region1"));
+    assertAzureCloudInfo(provider, null, null, "req-client", "req-tenant");
+    verify(mockCloudQueryHelper, never()).getCurrentHostInfo(CloudType.azu);
+    verify(mockCloudQueryHelper, never()).getAzureHostIdentity();
+  }
+
+  @Test
+  public void testCreateAzureProviderOffAzureIsNotFilled() {
+    Provider provider =
+        createProviderTest(buildProviderReq("azu", "Microsoft"), ImmutableList.of("region1"));
+    assertAzureCloudInfo(provider, null, null, null, null);
+    verify(mockCloudQueryHelper, never()).getCurrentHostInfo(CloudType.azu);
+    verify(mockCloudQueryHelper, never()).getAzureHostIdentity();
+  }
+
+  @Test
+  public void testCreateAzureProviderFailsWithoutHostMetadata() {
+    mockAzureHost(
+        Json.newObject().put("error", "metadata service timed out"),
+        Json.newObject().put("client_id", "host-client").put("tenant_id", "host-tenant"));
+    Result result =
+        assertPlatformException(
+            () -> createProvider(Json.toJson(buildProviderReq("azu", "Microsoft"))));
+    assertBadRequest(
+        result,
+        "azuSubscriptionId is not set in the request and could not be read from the instance"
+            + " metadata of the YBA host: metadata service timed out");
+    assertNull(Provider.get(customer.getUuid(), "Microsoft", CloudType.azu));
+  }
+
+  @Test
+  public void testCreateAzureProviderFailsWithoutHostIdentity() {
+    mockAzureHost();
+    when(mockCloudQueryHelper.getAzureHostIdentity())
+        .thenReturn(Json.toJson("Unable to get a managed identity token for the host: HTTP 400"));
+    Result result =
+        assertPlatformException(
+            () -> createProvider(Json.toJson(buildProviderReq("azu", "Microsoft"))));
+    assertBadRequest(
+        result,
+        "azuClientId is not set in the request and could not be read from the managed identity"
+            + " of the YBA host: Unable to get a managed identity token for the host: HTTP 400");
+    assertNull(Provider.get(customer.getUuid(), "Microsoft", CloudType.azu));
+  }
+
+  @Test
+  public void testCreateAzureProviderFailsWhenIdentityHasNoTenant() {
+    mockAzureHost();
+    ObjectNode identity = Json.newObject().put("client_id", "host-client");
+    identity.putNull("tenant_id");
+    when(mockCloudQueryHelper.getAzureHostIdentity()).thenReturn(identity);
+    Result result =
+        assertPlatformException(
+            () -> createProvider(Json.toJson(buildProviderReq("azu", "Microsoft"))));
+    assertBadRequest(
+        result,
+        "azuTenantId is not set in the request and could not be read from the managed identity"
+            + " of the YBA host");
+  }
+
+  @Test
+  public void testEditAzureProviderDoesNotReadHost() {
+    mockAzureHost();
+    Provider provider =
+        Provider.create(
+            customer.getUuid(),
+            CloudType.azu,
+            "Microsoft",
+            buildAzureProviderReq("subscription", "rg", "client", "tenant").getDetails());
+    AccessKey.create(provider.getUuid(), "access-key-code", new AccessKey.KeyInfo());
+    ObjectNode editJson = (ObjectNode) Json.toJson(provider);
+    ((ObjectNode) editJson.get("details").get("cloudInfo").get("azu")).remove("azuTenantId");
+    assertOk(editProvider(editJson, provider.getUuid(), false));
+    verify(mockCloudQueryHelper, never()).getCurrentHostInfo(CloudType.azu);
+    verify(mockCloudQueryHelper, never()).getAzureHostIdentity();
+  }
+
+  @Test
+  public void testCreateGCPProviderUsesOsLoginSshUser() {
+    when(mockCloudQueryHelper.getOsLoginSshUser(any())).thenReturn(Optional.of("sa_1234567890"));
+    Provider provider = buildProviderReq("gcp", "Google");
+    CloudInfoInterface.setCloudProviderInfoFromConfig(
+        provider, ImmutableMap.of("use_host_credentials", "true"));
+    provider = createProviderTest(provider, ImmutableList.of("region1"));
+    assertEquals("sa_1234567890", provider.getDetails().getSshUser());
+    // The access key and the default image bundle take the SSH user from the bootstrap params.
+    ArgumentCaptor<CloudBootstrap.Params> params =
+        ArgumentCaptor.forClass(CloudBootstrap.Params.class);
+    verify(mockCommissioner).submit(eq(TaskType.CloudBootstrap), params.capture());
+    assertEquals("sa_1234567890", params.getValue().sshUser);
+  }
+
+  @Test
+  public void testCreateGCPProviderFailsWithoutOsLoginSshUser() {
+    when(mockCloudQueryHelper.getOsLoginSshUser(any()))
+        .thenThrow(new PlatformServiceException(BAD_REQUEST, "no OS Login profile"));
+    Provider provider = buildProviderReq("gcp", "Google");
+    CloudInfoInterface.setCloudProviderInfoFromConfig(
+        provider, ImmutableMap.of("use_host_credentials", "true"));
+    Result result = assertPlatformException(() -> createProvider(Json.toJson(provider)));
+    assertBadRequest(result, "no OS Login profile");
+    // The lookup runs after the insert, which must not survive its failure.
+    assertNull(Provider.get(customer.getUuid(), "Google", CloudType.gcp));
+  }
+
+  @Test
+  public void testCreateGCPProviderKeepsSshUserFromRequest() {
+    when(mockCloudQueryHelper.getOsLoginSshUser(any())).thenReturn(Optional.of("sa_1234567890"));
+    Provider provider = buildProviderReq("gcp", "Google");
+    CloudInfoInterface.setCloudProviderInfoFromConfig(
+        provider, ImmutableMap.of("use_host_credentials", "true"));
+    provider.getDetails().setSshUser("centos");
+    provider = createProviderTest(provider, ImmutableList.of("region1"));
+    assertEquals("centos", provider.getDetails().getSshUser());
+    verify(mockCloudQueryHelper, never()).getOsLoginSshUser(any());
   }
 
   @Test
