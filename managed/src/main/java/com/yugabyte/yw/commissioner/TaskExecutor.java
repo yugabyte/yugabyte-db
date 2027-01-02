@@ -1337,9 +1337,13 @@ public class TaskExecutor {
         runnableTasks.remove(taskUUID);
         // Empty the cache.
         taskCache.clear();
-        // Update the customer task to a completed state.
+        // Update the customer task to a completed state. A task aborted by the YBA shutdown is
+        // left incomplete so that CustomerTaskManager.handleAllPendingTasks picks it up on
+        // startup, which resumes YBC backups and restores. Tasks that end otherwise during the
+        // shutdown drain are completed as usual.
         CustomerTask customerTask = CustomerTask.findByTaskUUID(taskUUID);
-        if (customerTask != null) {
+        boolean abortedByShutdown = isShutdown.get() && getTaskState() == TaskInfo.State.Aborted;
+        if (customerTask != null && !abortedByShutdown) {
           customerTask.markAsCompleted();
         }
 
