@@ -140,6 +140,30 @@ Write temporary files (PR bodies, commit messages, lint logs, etc.) to **`/tmp/c
 - Keep lists of `DECLARE_xxx(yyy)` flag declarations in alphabetical order.
 - Keep lists of forward declarations in alphabetical order.
 
+## Metric names
+
+Before you add or rename a metric, read [METRIC_NAMING.md](yb/util/METRIC_NAMING.md). It defines
+rules MN1-MN8, and [yb/REVIEW.md](yb/REVIEW.md#metric-names) says which ones block a PR.
+
+A name says what is measured, plus the unit. A *value* (statement type, thread pool, table, command,
+enum number) goes in a label. Ask of each token after the base name: is it a value of a shared
+dimension (a label), or a different quantity (a separate metric)?
+
+- **Hand-written names only, for now.** The rules apply to a metric you define yourself, and to new
+  code that builds names: a `Format()` call, a macro, a generator. They do not apply to the names
+  existing generators stamp when you add an RPC, service, thread category, mem tracker or the like
+  ([full list](yb/util/METRIC_NAMING.md#scope-hand-written-names-for-now)). Those need a generator
+  change first, which is not part of your PR.
+- **Use whichever label mechanism the exporter has.** Server metrics take labels from
+  `MetricEntity` attributes; the YSQL exporter passes them to `PrometheusWriter` directly. Both are
+  fine. METRIC_NAMING.md has an example of each to copy.
+- **A rename breaks dashboards and alerts**, and folding a family into labels renames every metric in
+  it. Don't do either as a side effect of another change.
+
+Before you finish, run `python3 build-support/metric_name_lint.py --files <changed files>`, and list
+the metric names you added or changed in the PR description. Don't add a baseline entry or a
+`metric-name-lint: allow(...)` suppression unless the user asks for one.
+
 ## Prose discipline
 
 Comment the *why* when it isn't obvious: an invariant, a cross-component contract, a

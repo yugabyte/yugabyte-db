@@ -29,3 +29,7 @@ Assign hook:
 Any code:
 
 - **Only the GUC machinery changes a GUC's value.** Never write its C variable. `RESET`, `RESET ALL`, `DISCARD ALL`, `ROLLBACK`, parallel workers, `pg_settings` and the client all miss the change. Example: `yb_enable_base_scans_cost_model`'s assign hook writing `yb_enable_cbo`'s variable, which `RESET ALL` then leaves at `legacy_mode`.
+
+## Metric names
+
+For metrics added or renamed in `yb-extensions/yb_pg_metrics`, use the checks and severity in [src/yb/REVIEW.md](../yb/REVIEW.md#metric-names).

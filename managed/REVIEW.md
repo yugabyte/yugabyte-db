@@ -324,6 +324,23 @@ that keeps state in local files must work after a failover, or the PR must say i
 - A change to a health check or alert must not fire on healthy universes, and must not stop firing
   on the failure it watches. False alerts and missing alerts have both reached customers.
 
+## Metric names
+
+Check added and renamed metrics against rules MN1-MN8 in
+[METRIC_NAMING.md](../src/yb/util/METRIC_NAMING.md). A value in a metric name is expensive to take
+out later, so report these at **HIGH**:
+
+- **MN1:** a collector name built from a variable (`"ts_" + type + "_status"`, `fmt.Sprintf`).
+- **MN2, MN4:** a new `PlatformMetrics` constant per server type, check or task, including a new
+  `HEALTH_CHECK_MASTER_*` or `HEALTH_CHECK_TSERVER_*`, instead of one constant and a label.
+- **MN6:** a label with unbounded values that the PR description doesn't justify. For removing label
+  values, see [Memory and resource leaks](#memory-and-resource-leaks).
+- **MN8:** an existing metric is renamed, or a family is folded into labels, and the PR description
+  doesn't list the old and new names, the consumers checked (YBA dashboards and alerts, YBM, Perf
+  Advisor, customer dashboards) and how they move over.
+
+Don't flag changes to existing metrics that add no new name.
+
 ## Secrets
 
 A sensitive value is redacted everywhere it is stored or printed, not only in the code the PR
