@@ -25,14 +25,19 @@
 #include "yb/master/master_tserver.h"
 #include "yb/master/sys_catalog_constants.h"
 #include "yb/rocksdb/db.h"
+#include "yb/tablet/operations/write_operation.h"
+#include "yb/tablet/tablet.h"
 #include "yb/tserver/ts_tablet_manager.h"
+#include "yb/util/countdown_latch.h"
 #include "yb/util/flags.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/yql/pgwrapper/logical_replication_test_utils.h"
 
 DECLARE_bool(TEST_disable_wal_retention_time);
+DECLARE_bool(TEST_pause_ddl_rollback);
 DECLARE_int32(log_min_segments_to_retain);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
 
@@ -8237,6 +8242,255 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestAckTransactionWithNoChangesTo
       "SELECT (confirmed_flush_lsn - '0/0')::bigint FROM pg_replication_slots "
       "WHERE slot_name = '$0'", kSlotName)));
   ASSERT_GT(static_cast<uint64_t>(confirmed_flush_lsn), acknowledged_lsn);
+}
+
+// Inserts a row while ALTER TABLE ADD COLUMN has changed the tablet schema but not yet committed,
+// from a session that already uses the new tablet schema. Asserts that the slot streams this row
+// without the new column and a later row with it.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestAddColumnWithStaleWriterCommitBeforeDdlCommit) {
+  const auto kTimeout = MonoDelta::FromSeconds(60) * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
+  ToggleDDLMode(/* use_legacy = */ true);
+
+  ASSERT_OK(SetUpWithParams(1, 1, false /* colocated */, true));
+  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, 1));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", kTableName));
+  constexpr auto kPubName = "pub";
+  ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR TABLE $1", kPubName, kTableName));
+  constexpr auto kSlotName = "test_slot";
+  ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(kSlotName));
+
+  auto ddl_conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  // Holds the commit of the DDL transaction until the row below has committed.
+  CountDownLatch row_committed(1);
+  SyncPointScope sync_point;
+  sync_point->SetCallBack(
+      "PgClientSession::FinishTransaction:BeforeDdlCommit",
+      [&row_committed, kTimeout](void*) { row_committed.WaitFor(kTimeout); });
+  sync_point->EnableProcessing();
+  std::atomic<bool> ddl_done{false};
+  TestThreadHolder ddl_thread;
+  ddl_thread.AddThreadFunctor([&ddl_conn, &ddl_done] {
+    ASSERT_OK(ddl_conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN c1 INT DEFAULT 1", kTableName));
+    ddl_done = true;
+  });
+
+  // After the mismatch, the next write of this session uses the new tablet schema.
+  ASSERT_OK(WaitFor(
+      [&conn]() -> Result<bool> {
+        RETURN_NOT_OK(conn.Execute("BEGIN"));
+        auto status = conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", kTableName);
+        RETURN_NOT_OK(conn.Execute("ROLLBACK"));
+        return status.ToString().find("schema version mismatch") != std::string::npos;
+      },
+      kTimeout, "Waiting for the tablets to get the new schema"));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (2, 2)", kTableName));
+  // Otherwise the insert committed after the ALTER.
+  ASSERT_FALSE(ddl_done);
+  row_committed.CountDown();
+  ddl_thread.JoinAll();
+  constexpr auto kNewColumnValue = 987654;
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (3, 3, $1)", kTableName, kNewColumnValue));
+
+  const auto conn_str = Format(
+      "host=$0 port=$1 dbname=$2 user=postgres", test_cluster_.pg_host_port_.host(),
+      test_cluster_.pg_host_port_.port(), test_namespace_name);
+  std::vector<std::string> inserted_rows;
+  ASSERT_OK(
+      pgwrapper::StreamSlotAndAcknowledge(
+          conn_str, kSlotName, kPubName, std::to_string(kNewColumnValue),
+          kTimeout, &inserted_rows));
+  ASSERT_EQ(inserted_rows, (std::vector<std::string>{"2,2", Format("3,3,$0", kNewColumnValue)}));
+}
+
+// Inserts a row while ALTER TABLE RENAME COLUMN has changed the tablet schema but not yet
+// committed. Asserts that the slot streams this row and a row inserted after the rename.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestRenameColumnWithCommitBeforeDdlCommit) {
+  const auto kTimeout = MonoDelta::FromSeconds(60) * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
+  ToggleDDLMode(/* use_legacy = */ true);
+
+  ASSERT_OK(SetUpWithParams(1, 1, false /* colocated */, true));
+  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, 1));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", kTableName));
+  constexpr auto kPubName = "pub";
+  ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR TABLE $1", kPubName, kTableName));
+  constexpr auto kSlotName = "test_slot";
+  ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(kSlotName));
+
+  auto ddl_conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  // Holds the commit of the DDL transaction until the row below has committed.
+  CountDownLatch row_committed(1);
+  SyncPointScope sync_point;
+  sync_point->SetCallBack(
+      "PgClientSession::FinishTransaction:BeforeDdlCommit",
+      [&row_committed, kTimeout](void*) { row_committed.WaitFor(kTimeout); });
+  sync_point->EnableProcessing();
+  std::atomic<bool> ddl_done{false};
+  TestThreadHolder ddl_thread;
+  ddl_thread.AddThreadFunctor([&ddl_conn, &ddl_done] {
+    ASSERT_OK(ddl_conn.ExecuteFormat(
+        "ALTER TABLE $0 RENAME COLUMN $1 TO renamed", kTableName, kValueColumnName));
+    ddl_done = true;
+  });
+
+  ASSERT_OK(WaitFor(
+      [&conn]() -> Result<bool> {
+        RETURN_NOT_OK(conn.Execute("BEGIN"));
+        auto status = conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", kTableName);
+        RETURN_NOT_OK(conn.Execute("ROLLBACK"));
+        return status.ToString().find("schema version mismatch") != std::string::npos;
+      },
+      kTimeout, "Waiting for the tablets to get the new schema"));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (2, 2)", kTableName));
+  // Otherwise the insert committed after the ALTER.
+  ASSERT_FALSE(ddl_done);
+  row_committed.CountDown();
+  ddl_thread.JoinAll();
+  constexpr auto kValue = 987654;
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO $0 ($1, renamed) VALUES (3, $2)", kTableName, kKeyColumnName, kValue));
+
+  const auto conn_str = Format(
+      "host=$0 port=$1 dbname=$2 user=postgres", test_cluster_.pg_host_port_.host(),
+      test_cluster_.pg_host_port_.port(), test_namespace_name);
+  std::vector<std::string> inserted_rows;
+  ASSERT_OK(
+      pgwrapper::StreamSlotAndAcknowledge(
+          conn_str, kSlotName, kPubName, std::to_string(kValue),
+          kTimeout, &inserted_rows));
+  ASSERT_EQ(inserted_rows, (std::vector<std::string>{"2,2", Format("3,$0", kValue)}));
+}
+
+// Inserts a row after ALTER TABLE DROP COLUMN has committed but before the tablets have removed
+// the column. Asserts that the slot streams this row without the dropped column.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestDropColumnWithCommitBeforeColumnRemoval) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
+  ToggleDDLMode(/* use_legacy = */ true);
+
+  ASSERT_OK(SetUpWithParams(1, 1, false /* colocated */, true));
+  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, 1));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN c1 INT", kTableName));
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", kTableName));
+  constexpr auto kPubName = "pub";
+  ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR TABLE $1", kPubName, kTableName));
+  constexpr auto kSlotName = "test_slot";
+  ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(kSlotName));
+
+  // The master removes the column in the background after the commit. Hold that.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_ddl_rollback) = true;
+  auto ddl_conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(ddl_conn.ExecuteFormat("ALTER TABLE $0 DROP COLUMN c1", kTableName));
+
+  constexpr auto kValue = 987654;
+  // The first attempts fail with a schema version mismatch.
+  ASSERT_OK(WaitFor(
+      [&conn, kValue]() -> Result<bool> {
+        return conn.ExecuteFormat("INSERT INTO $0 VALUES (1, $1)", kTableName, kValue).ok();
+      },
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, "Waiting for an insert to succeed"));
+
+  const auto conn_str = Format(
+      "host=$0 port=$1 dbname=$2 user=postgres", test_cluster_.pg_host_port_.host(),
+      test_cluster_.pg_host_port_.port(), test_namespace_name);
+  std::vector<std::string> inserted_rows;
+  ASSERT_OK(
+      pgwrapper::StreamSlotAndAcknowledge(
+          conn_str, kSlotName, kPubName, std::to_string(kValue),
+          MonoDelta::FromSeconds(60) * kTimeMultiplier, &inserted_rows));
+  ASSERT_EQ(inserted_rows, (std::vector<std::string>{Format("1,$0", kValue)}));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_ddl_rollback) = false;
+}
+
+// Commits a transaction that wrote with the old tablet schema while ALTER TABLE ADD COLUMN has
+// changed the tablet schema but not yet committed. Asserts that the slot streams a later row that
+// has the new column.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestAddColumnWithOldSchemaCommitBeforeDdlCommit) {
+  const auto kTimeout = MonoDelta::FromSeconds(60) * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
+  ToggleDDLMode(/* use_legacy = */ true);
+
+  ASSERT_OK(SetUpWithParams(1, 1, false /* colocated */, true));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, 1));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, nullptr));
+  const auto tablet_id = tablets[0].tablet_id();
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", kTableName));
+  constexpr auto kPubName = "pub";
+  ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR TABLE $1", kPubName, kTableName));
+  constexpr auto kSlotName = "test_slot";
+  ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(kSlotName));
+
+  // Holds the next write to the table between replication and apply until the schema change has
+  // aborted the active transactions. Without the hold this gap is too short to hit at RF 1.
+  CountDownLatch write_held(1);
+  CountDownLatch active_txns_aborted(1);
+  std::atomic<bool> hold_write{true};
+  SyncPointScope sync_point;
+  sync_point->SetCallBack("WriteOperation::ApplyOperation", [&](void* arg) {
+    auto tablet = static_cast<tablet::WriteOperation*>(arg)->tablet_safe();
+    if (!tablet.ok() || (*tablet)->tablet_id() != tablet_id || !hold_write.exchange(false)) {
+      return;
+    }
+    write_held.CountDown();
+    active_txns_aborted.WaitFor(kTimeout);
+  });
+  sync_point->SetCallBack(
+      "TabletServiceAdminImpl::AlterSchema:AfterAbortingActiveTxns",
+      [&active_txns_aborted](void*) { active_txns_aborted.CountDown(); });
+  // Holds the commit of the DDL transaction until old_schema_writer has committed.
+  CountDownLatch writer_committed(1);
+  sync_point->SetCallBack(
+      "PgClientSession::FinishTransaction:BeforeDdlCommit",
+      [&writer_committed, kTimeout](void*) { writer_committed.WaitFor(kTimeout); });
+  sync_point->EnableProcessing();
+
+  auto old_schema_writer = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(old_schema_writer.Execute("BEGIN"));
+  TestThreadHolder writer_thread;
+  writer_thread.AddThreadFunctor([&old_schema_writer] {
+    ASSERT_OK(old_schema_writer.ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", kTableName));
+  });
+  ASSERT_TRUE(write_held.WaitFor(kTimeout));
+
+  auto ddl_conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  std::atomic<bool> ddl_done{false};
+  TestThreadHolder ddl_thread;
+  ddl_thread.AddThreadFunctor([&ddl_conn, &ddl_done] {
+    ASSERT_OK(ddl_conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN c1 INT", kTableName));
+    ddl_done = true;
+  });
+
+  // A write with the old schema fails once the tablets have the new one.
+  ASSERT_OK(WaitFor(
+      [&conn]() -> Result<bool> {
+        RETURN_NOT_OK(conn.Execute("BEGIN"));
+        auto status = conn.ExecuteFormat("INSERT INTO $0 VALUES (2, 2)", kTableName);
+        RETURN_NOT_OK(conn.Execute("ROLLBACK"));
+        return status.ToString().find("schema version mismatch") != std::string::npos;
+      },
+      kTimeout, "Waiting for the tablets to get the new schema"));
+  writer_thread.JoinAll();
+  ASSERT_OK(old_schema_writer.Execute("COMMIT"));
+  // Otherwise the transaction committed after the ALTER.
+  ASSERT_FALSE(ddl_done);
+  writer_committed.CountDown();
+  ddl_thread.JoinAll();
+
+  constexpr auto kNewColumnValue = 987654;
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (3, 3, $1)", kTableName, kNewColumnValue));
+
+  const auto conn_str = Format(
+      "host=$0 port=$1 dbname=$2 user=postgres", test_cluster_.pg_host_port_.host(),
+      test_cluster_.pg_host_port_.port(), test_namespace_name);
+  ASSERT_OK(
+      pgwrapper::StreamSlotAndAcknowledge(
+          conn_str, kSlotName, kPubName, std::to_string(kNewColumnValue), kTimeout,
+          nullptr /* inserted_rows */));
 }
 
 // Releasing a paused slot lets it stream as a pub-refresh slot again. A paused slot whose catalog

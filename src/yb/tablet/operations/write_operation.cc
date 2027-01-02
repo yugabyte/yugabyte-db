@@ -105,6 +105,7 @@ Status WriteOperation::ApplyOperation(int64_t leader_term, bool skip_opid_update
   } else {
     TEST_PAUSE_IF_FLAG(TEST_tablet_pause_apply_write_ops);
   }
+  TEST_SYNC_POINT_CALLBACK("WriteOperation::ApplyOperation", this);
 
   RETURN_NOT_OK(VERIFY_RESULT(tablet_safe())
                     ->ApplyRowOperations(

@@ -1437,6 +1437,7 @@ void TabletServiceAdminImpl::AlterSchema(const tablet::ChangeMetadataRequestPB* 
             &context);
         return;
       }
+      TEST_SYNC_POINT("TabletServiceAdminImpl::AlterSchema:AfterAbortingActiveTxns");
     }
   }
   auto operation = std::make_unique<ChangeMetadataOperation>(

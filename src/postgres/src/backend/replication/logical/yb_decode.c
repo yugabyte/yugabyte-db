@@ -54,6 +54,9 @@ static void YbQlValueToDatum(const YbcPgDatumMessage *col, bool after_op,
 							 TupleDesc tupdesc, int attr_idx, Datum *datum,
 							 bool *is_null);
 static void YBHandleRelcacheRefresh(LogicalDecodingContext *ctx, XLogReaderState *record);
+static bool YbFindAttributeIndexByName(Relation relation, TupleDesc tupdesc,
+									   const char *column_name, int *attr_idx);
+static bool YbRecordHasColumnMissingInRelcache(const YbVirtualWalRecord *yb_record);
 static bool YbDmlHistoricalReadParams(const YbVirtualWalRecord *yb_record,
 									  uint64_t *read_time,
 									  uint64_t *in_txn_limit,
@@ -663,6 +666,47 @@ YBFindAttributeIndexInDescriptor(Relation relation, TupleDesc tupdesc,
 		return attr_num - 1;
 	}
 
+	if (YbFindAttributeIndexByName(relation, tupdesc, column_name, &attr_idx))
+		return attr_idx;
+
+	/*
+	 * The tablets and the catalog do not change together. ADD COLUMN and
+	 * RENAME COLUMN change the tablets before the DDL transaction commits,
+	 * and DROP COLUMN removes the column from the tablets only after it
+	 * commits. A row that commits in between has a column that the catalog as
+	 * of its commit time, which YBHandleRelcacheRefresh has loaded by now,
+	 * does not have. Decode it the way a scan at that time reads it: a scan
+	 * requests columns by attribute number, so it sees neither an added nor a
+	 * dropped column, and it sees a renamed column under the name the catalog
+	 * has.
+	 */
+	if (col->column_attr_num > tupdesc->natts)
+		return -1;
+	if (col->column_attr_num > 0)
+	{
+		Form_pg_attribute attr = TupleDescAttr(tupdesc, col->column_attr_num - 1);
+
+		if (attr->attisdropped)
+			return -1;
+		if (col->type_entity && col->type_entity->type_oid == attr->atttypid)
+			return col->column_attr_num - 1;
+	}
+
+	ereport(ERROR,
+			(errcode(ERRCODE_INTERNAL_ERROR),
+			 errmsg("could not find column with name %s in tuple"
+					" descriptor", column_name)));
+	return -1;					/* keep compiler quiet */
+}
+
+/*
+ * Looks the column up by name. Returns false if the descriptor has no such
+ * column. Sets attr_idx to -1 for a column the caller should skip.
+ */
+static bool
+YbFindAttributeIndexByName(Relation relation, TupleDesc tupdesc,
+						   const char *column_name, int *attr_idx)
+{
 	/*
 	 * Column name is null when both new and old values are omitted. If this
 	 * were to happen here, this would indicate that an empty column value was
@@ -676,22 +720,24 @@ YBFindAttributeIndexInDescriptor(Relation relation, TupleDesc tupdesc,
 	 */
 	if (YBGetTablePrimaryKeyBms(relation) == NULL &&
 		strcmp(column_name, "ybrowid") == 0)
-		return -1;
-
-	for (attr_idx = 0; attr_idx < tupdesc->natts; attr_idx++)
 	{
-		if (TupleDescAttr(tupdesc, attr_idx)->attisdropped)
-			continue;
-
-		if (!strcmp(TupleDescAttr(tupdesc, attr_idx)->attname.data, column_name))
-			return attr_idx;
+		*attr_idx = -1;
+		return true;
 	}
 
-	ereport(ERROR,
-			(errcode(ERRCODE_INTERNAL_ERROR),
-			 errmsg("could not find column with name %s in tuple"
-					" descriptor", column_name)));
-	return -1;					/* keep compiler quiet */
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		if (TupleDescAttr(tupdesc, i)->attisdropped)
+			continue;
+
+		if (!strcmp(TupleDescAttr(tupdesc, i)->attname.data, column_name))
+		{
+			*attr_idx = i;
+			return true;
+		}
+	}
+
+	return false;
 }
 
 /*
@@ -804,6 +850,20 @@ YBHandleRelcacheRefresh(LogicalDecodingContext *ctx, XLogReaderState *record)
 								HASH_REMOVE, &found);
 					Assert(found);
 				}
+				else if (yb_read_time < record->yb_virtual_wal_record->commit_time_ht &&
+						 YbRecordHasColumnMissingInRelcache(record->yb_virtual_wal_record))
+				{
+					/*
+					 * The DDL record carries the time the tablets got the new
+					 * schema. A DML that commits between that and the commit
+					 * of the DDL transaction takes the refresh above, which
+					 * then reads the catalog from before the DDL. A column
+					 * the relcache does not have is the sign of that, so
+					 * refresh again at this record's commit time (#38595).
+					 */
+					YBCUpdateYbReadTimeAndInvalidateRelcache(record->yb_virtual_wal_record->commit_time_ht);
+					YBReorderBufferSchemaChange(ctx->reorder, table_oid);
+				}
 				break;
 			}
 
@@ -817,6 +877,29 @@ YBHandleRelcacheRefresh(LogicalDecodingContext *ctx, XLogReaderState *record)
 		case YB_PG_ROW_MESSAGE_ACTION_PUBLICATION_REFRESH:
 			return;
 	}
+}
+
+static bool
+YbRecordHasColumnMissingInRelcache(const YbVirtualWalRecord *yb_record)
+{
+	Relation	relation = RelationIdGetRelation(yb_record->table_oid);
+	bool		missing = false;
+
+	if (!RelationIsValid(relation))
+		return false;
+
+	for (int col_idx = 0; col_idx < yb_record->col_count && !missing; col_idx++)
+	{
+		int			attr_idx;
+
+		missing = !YbFindAttributeIndexByName(relation,
+											  RelationGetDescr(relation),
+											  yb_record->cols[col_idx].column_name,
+											  &attr_idx);
+	}
+
+	RelationClose(relation);
+	return missing;
 }
 
 static bool
