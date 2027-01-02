@@ -576,6 +576,55 @@ public class DestroyKubernetesUniverseTest extends CommissionerBaseTest {
   }
 
   @Test
+  public void testDestroyKubernetesUniverseDeletesUnusedNamespacesOutsidePlacement() {
+    setupUniverseMultiAZ(/* update in progress */ false, /* skip provider config */ true);
+    defaultUniverse.updateConfig(
+        ImmutableMap.of(Universe.HELM2_LEGACY, Universe.HelmLegacy.V3.toString()));
+    defaultUniverse.save();
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getUniverseDetails().useNewHelmNamingStyle = true);
+    Map<String, String> firstCluster = ImmutableMap.of("KUBECONFIG", "test-kc-1");
+    Map<String, String> secondCluster = ImmutableMap.of("KUBECONFIG", "test-kc-2");
+    Map<String, String> providerNamespace =
+        ImmutableMap.of("KUBECONFIG", "test-kc-3", "KUBENAMESPACE", "provider-ns");
+    for (AvailabilityZone az : ImmutableList.of(az1, az2, az3)) {
+      az.updateConfig(firstCluster);
+      az.save();
+    }
+    // Zones of the provider that are not in the universe's placement: one in the K8s cluster of the
+    // placement, two in a second K8s cluster, and one with its own namespace.
+    int zone = 4;
+    for (Map<String, String> zoneConfig :
+        ImmutableList.of(firstCluster, secondCluster, secondCluster, providerNamespace)) {
+      String code = "az-" + zone++;
+      AvailabilityZone az =
+          AvailabilityZone.createOrThrow(az1.getRegion(), code, "Placement " + code, "subnet");
+      az.updateConfig(zoneConfig);
+      az.save();
+    }
+    // An unreachable K8s cluster must not fail the destroy.
+    doThrow(new RuntimeException("connection refused"))
+        .when(mockKubernetesManager)
+        .deleteNamespaceIfUnused(any(), any(), any());
+
+    DestroyKubernetesUniverse.Params taskParams = new DestroyKubernetesUniverse.Params();
+    taskParams.isForceDelete = false;
+    taskParams.isDeleteBackups = false;
+    taskParams.customerUUID = defaultCustomer.getUuid();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams);
+
+    assertEquals(Success, taskInfo.getTaskState());
+    verify(mockKubernetesManager, times(1)).deleteNamespaceIfUnused(any(), any(), any());
+    verify(mockKubernetesManager, times(1))
+        .deleteNamespaceIfUnused(defaultUniverse.getUniverseUUID(), secondCluster, NODE_PREFIX);
+    // The placement's own namespace is deleted whatever is in it, as before.
+    verify(mockKubernetesManager, times(3)).deleteNamespace(firstCluster, NODE_PREFIX);
+    verify(mockKubernetesManager, times(3)).deleteNamespace(any(), any());
+  }
+
+  @Test
   public void testDestroyKubernetesUniverseFailsOnStorageDeleteError() {
     setupUniverse(false);
     defaultUniverse.updateConfig(

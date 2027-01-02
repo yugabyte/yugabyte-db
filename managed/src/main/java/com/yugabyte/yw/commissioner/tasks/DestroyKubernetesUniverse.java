@@ -37,6 +37,7 @@ import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -271,6 +272,26 @@ public class DestroyKubernetesUniverse extends DestroyUniverse {
                     cluster.clusterType == ClusterType.ASYNC));
           }
         }
+      }
+
+      if (universe.getUniverseDetails().useNewHelmNamingStyle) {
+        // Namespaces left in K8s clusters that earlier edits removed the universe from.
+        List<Map<String, String>> placementConfigs = new ArrayList<>();
+        List<Map<String, String>> otherZoneConfigs = new ArrayList<>();
+        for (UniverseDefinitionTaskParams.Cluster cluster :
+            universe.getUniverseDetails().clusters) {
+          Map<UUID, Map<String, String>> azToConfig =
+              KubernetesUtil.getConfigPerAZ(cluster.placementInfo);
+          placementConfigs.addAll(azToConfig.values());
+          KubernetesUtil.getConfigPerProviderZone(Util.getSingleProvider(cluster))
+              .forEach(
+                  (azUUID, config) -> {
+                    if (!azToConfig.containsKey(azUUID)) {
+                      otherZoneConfigs.add(config);
+                    }
+                  });
+        }
+        addUnusedNamespaceDeletes(namespaceDeletes, universe, otherZoneConfigs, placementConfigs);
       }
 
       getRunnableTask().addSubTaskGroup(namespacedServicesDelete);

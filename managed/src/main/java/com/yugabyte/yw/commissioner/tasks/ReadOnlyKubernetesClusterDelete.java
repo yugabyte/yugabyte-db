@@ -239,9 +239,8 @@ public class ReadOnlyKubernetesClusterDelete extends KubernetesTaskBase {
 
       // Delete the namespaces of the deployments only if those were
       // created by us.
-      // We don't delete the namespace in case of new naming style,
-      // as it is shared by primary cluster deployments (Helm
-      // releases) and read replica deployments.
+      // In case of new naming style the namespace can be shared with
+      // the primary cluster, so it is handled after this loop.
       if (namespace == null && !newNamingStyle) {
         namespaceDeletes.addSubTask(
             createDestroyKubernetesTask(
@@ -254,6 +253,16 @@ public class ReadOnlyKubernetesClusterDelete extends KubernetesTaskBase {
                 newNamingStyle,
                 /*isReadOnlyCluster*/ true));
       }
+    }
+
+    if (newNamingStyle) {
+      addUnusedNamespaceDeletes(
+          namespaceDeletes,
+          universe,
+          azToConfig.values(),
+          KubernetesUtil.getConfigPerAZ(
+                  universe.getUniverseDetails().getPrimaryCluster().placementInfo)
+              .values());
     }
 
     getRunnableTask().addSubTaskGroup(helmDeletes);
