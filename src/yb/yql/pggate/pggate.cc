@@ -2887,8 +2887,9 @@ Status PgApiImpl::ReleaseAllAdvisoryLocks(uint32_t db_oid) {
 //------------------------------------------------------------------------------------------------
 
 Status PgApiImpl::AcquireObjectLock(
-    const YbcObjectLockId& lock_id, YbcObjectLockMode mode, bool is_session_lock) {
-  return pg_session_->AcquireObjectLock(lock_id, mode, is_session_lock);
+    const YbcObjectLockId& lock_id, YbcObjectLockMode mode, bool is_session_lock,
+    bool for_next_txn) {
+  return pg_session_->AcquireObjectLock(lock_id, mode, is_session_lock, for_next_txn);
 }
 
 Status PgApiImpl::ReleaseSessionObjectLock(const YbcObjectLockId& lock_id, bool release_all) {

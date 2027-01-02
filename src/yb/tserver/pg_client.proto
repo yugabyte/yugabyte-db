@@ -1663,6 +1663,10 @@ message PgAcquireObjectLockRequestPB {
   reserved 5; // ASH metadata is now passed in RequestHeader PB
 
   bool is_session_lock = 6 [(yb.rpc.trace) = {enabled: true}];
+
+  // Take the lock for the plain transaction that follows the current one. When the current one
+  // commits, the following one starts with these locks held. When it aborts, they are released.
+  bool for_next_transaction = 7 [(yb.rpc.trace) = {enabled: true}];
 }
 
 message PgAcquireObjectLockResponsePB {

@@ -227,7 +227,8 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
   Status ReleaseAllAdvisoryLocks(uint32_t db_oid);
 
   Status AcquireObjectLock(
-      const YbcObjectLockId& lock_id, YbcObjectLockMode mode, bool is_session_lock);
+      const YbcObjectLockId& lock_id, YbcObjectLockMode mode, bool is_session_lock,
+      bool for_next_txn = false);
   Status ReleaseSessionObjectLock(const YbcObjectLockId& lock_id, bool release_all);
   Status WaitForLockersMultiple(
       const YbcObjectLockId* lock_ids, YbcObjectLockMode lock_mode, int num_locks);
