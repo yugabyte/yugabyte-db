@@ -38,6 +38,8 @@ import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
+import com.yugabyte.yw.common.TableSpaceStructures.TableSpaceInfo;
+import com.yugabyte.yw.common.TableSpaceUtil;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -104,6 +106,9 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
   static final int DEFAULT_WAIT_TIME_MS = 10000;
   private final OperatorStatusUpdater kubernetesStatus;
   private final YbcManager ybcManager;
+
+  /** Whether the primary's step left the rollback checkpoint to the read replica's step. */
+  private boolean primaryLeftCheckpoint = false;
 
   /** Task runtime info, inherited by a retry of this task. */
   public static class RuntimeInfo {
@@ -1054,20 +1059,41 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       }
     }
 
-    // Rollback checkpoint: the placement update on the master leader starts data migration /
-    // blacklisting of existing tservers (mirrors the VM EditUniverse checkpoint before
-    // createPlacementInfoTask). New-pod scale-up above stays in the safe window.
-    createMarkRollbackUnsafeTaskOnce();
-    // Runs even when nothing was blacklisted above: an earlier attempt may have stopped between
-    // the checkpoint and this removal.
-    if (!newTservers.isEmpty()) {
-      createModifyBlackListTask(
-              null /* addNodes */, newTservers /* removeNodes */, false /* isLeaderBlacklist */)
-          .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+    // The placement push and the namespaced services step cover every cluster, so they end the
+    // rollback-safe window for all of them. A primary this edit doesn't change leaves them, its
+    // tablespaces and the checkpoint to the read replica's step, which runs next and always does
+    // them. That step starts its new pods before the checkpoint, unless it resizes disks or fully
+    // moves pods, which need the checkpoint first.
+    boolean leaveCheckpointToReadReplica =
+        !isReadOnlyCluster
+            && CollectionUtils.isNotEmpty(taskParams().getReadOnlyClusters())
+            && mastersToAddAzMap.isEmpty()
+            && mastersToRemoveAzMap.isEmpty()
+            && tserversToAddAzMap.isEmpty()
+            && tserversToRemoveAzMap.isEmpty()
+            && azToDiskSizeChangeMap.isEmpty()
+            && !restartAllPods
+            && !instanceTypeChanged
+            && !masterAddressesChanged
+            && !changesCheckpointedSettings(curCluster, newCluster);
+    if (leaveCheckpointToReadReplica) {
+      primaryLeftCheckpoint = true;
+    } else {
+      // Rollback checkpoint: the placement update on the master leader starts data migration /
+      // blacklisting of existing tservers (mirrors the VM EditUniverse checkpoint before
+      // createPlacementInfoTask). New-pod scale-up above stays in the safe window.
+      createMarkRollbackUnsafeTaskOnce();
+      // Runs even when nothing was blacklisted above: an earlier attempt may have stopped between
+      // the checkpoint and this removal.
+      if (!newTservers.isEmpty()) {
+        createModifyBlackListTask(
+                null /* addNodes */, newTservers /* removeNodes */, false /* isLeaderBlacklist */)
+            .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+      }
+      // Update the blacklist servers on master leader.
+      createPlacementInfoTask(tserversToRemove, taskParams().clusters)
+          .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
     }
-    // Update the blacklist servers on master leader.
-    createPlacementInfoTask(tserversToRemove, taskParams().clusters)
-        .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
 
     // If the tservers have been removed, move the data.
     if (!tserversToRemove.isEmpty()) {
@@ -1080,19 +1106,22 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       createWaitForLoadBalanceTask().setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
     }
 
-    if (newCluster.isGeoPartitioned() && newCluster.userIntent.enableYSQL) {
-      // Currently we rely on user to modify partitions correctly after doing edit.
-      // So we don't check tablespace placement, only the existence.
-      createTablespacesTasks(newCluster.getPartitions(), true);
-    }
+    if (!leaveCheckpointToReadReplica) {
+      Cluster partitionedCluster = primaryLeftCheckpoint ? primaryCluster : newCluster;
+      if (partitionedCluster.isGeoPartitioned() && partitionedCluster.userIntent.enableYSQL) {
+        // Currently we rely on user to modify partitions correctly after doing edit.
+        // So we don't check tablespace placement, only the existence.
+        createTablespacesTasks(partitionedCluster.getPartitions(), true);
+      }
 
-    // Handle Namespaced services ownership change/delete
-    addHandleKubernetesNamespacedServices(
-            false /* readReplicaDelete */,
-            taskParams(),
-            taskParams().getUniverseUUID(),
-            true /* handleOwnershipChanges */)
-        .setSubTaskGroupType(SubTaskGroupType.KubernetesHandleNamespacedService);
+      // Handle Namespaced services ownership change/delete
+      addHandleKubernetesNamespacedServices(
+              false /* readReplicaDelete */,
+              taskParams(),
+              taskParams().getUniverseUUID(),
+              true /* handleOwnershipChanges */)
+          .setSubTaskGroupType(SubTaskGroupType.KubernetesHandleNamespacedService);
+    }
 
     String universeOverrides = primaryCluster.userIntent.universeOverrides;
     Map<String, String> azOverrides = primaryCluster.userIntent.azOverrides;
@@ -1276,6 +1305,29 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     }
 
     return masterAddressesChanged;
+  }
+
+  /**
+   * Whether the edit changes a primary setting, other than its pods and their resources, that is
+   * applied after the rollback checkpoint: the pushed placement, the tablespaces, the expose
+   * service setting, or what decides its namespaced services.
+   */
+  private static boolean changesCheckpointedSettings(Cluster curCluster, Cluster newCluster) {
+    UserIntent curIntent = curCluster.userIntent, newIntent = newCluster.userIntent;
+    return !EditUniverseTaskBase.isPushedPlacementSame(curCluster, newCluster)
+        || !tablespaces(curCluster).equals(tablespaces(newCluster))
+        || curIntent.enableExposingService != newIntent.enableExposingService
+        || curIntent.defaultServiceScopeAZ != newIntent.defaultServiceScopeAZ
+        || !StringUtils.defaultString(curIntent.universeOverrides)
+            .equals(StringUtils.defaultString(newIntent.universeOverrides))
+        || !MapUtils.emptyIfNull(curIntent.azOverrides)
+            .equals(MapUtils.emptyIfNull(newIntent.azOverrides));
+  }
+
+  private static List<TableSpaceInfo> tablespaces(Cluster cluster) {
+    return CollectionUtils.emptyIfNull(cluster.getPartitions()).stream()
+        .map(TableSpaceUtil::partitionToTablespace)
+        .collect(Collectors.toList());
   }
 
   /**
