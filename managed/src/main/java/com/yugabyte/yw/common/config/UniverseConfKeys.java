@@ -1290,6 +1290,20 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " you can increase this runtime config to alleviate the issue",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> xclusterReplicationPausedWaitTimeout =
+      new ConfKeyInfo<>(
+          "yb.xcluster.replication_paused_wait_timeout",
+          ScopeType.UNIVERSE,
+          "Maximum timeout for a paused xCluster replication to stop before a DR failover",
+          "A DR failover that restores with PITR waits for every stream of the paused"
+              + " replication to report that it has stopped before it reads the xCluster safe"
+              + " time to restore to. If they do not stop before this timeout, the failover fails"
+              + " on YBDB 2026.2 or later; on older versions, where a stream may never report it"
+              + " while the source universe is unreachable, the failover continues. If it is set"
+              + " to zero, the failover does not wait. A failover that does not wait for the"
+              + " streams to stop can restore to a safe time that is not final.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Duration>
       xclusterDbScopedDeleteReplicationOnSourceTimeoutDuringFailover =
           new ConfKeyInfo<>(

@@ -22,6 +22,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.BootstrapProducer;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.CheckBootstrapRequired;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.CreateOutboundReplicationGroup;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.DeleteRemnantStreams;
+import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.FetchXClusterSafetime;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.ReplicateNamespaces;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.SetReplicationPaused;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.SetRestoreTime;
@@ -610,6 +611,26 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
   protected SubTaskGroup createSetReplicationPausedTask(
       XClusterConfig xClusterConfig, String status) {
     return createSetReplicationPausedTask(xClusterConfig, status.equals("Paused"));
+  }
+
+  /**
+   * Creates a subtask that reads the safetime of the namespaces from the target universe for the
+   * subtasks after it. To get the final safetime, add it after the subtask that pauses the
+   * replication.
+   */
+  protected SubTaskGroup createFetchXClusterSafetimeTask(
+      XClusterConfig xClusterConfig, Set<String> namespaceIds) {
+    SubTaskGroup subTaskGroup = createSubTaskGroup("FetchXClusterSafetime");
+    FetchXClusterSafetime.Params params = new FetchXClusterSafetime.Params();
+    params.setUniverseUUID(xClusterConfig.getTargetUniverseUUID());
+    params.xClusterConfig = xClusterConfig;
+    params.namespaceIds = namespaceIds;
+
+    FetchXClusterSafetime task = createTask(FetchXClusterSafetime.class);
+    task.initialize(params);
+    subTaskGroup.addSubTask(task);
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
+    return subTaskGroup;
   }
 
   /**
