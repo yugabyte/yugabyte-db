@@ -2754,22 +2754,21 @@ load_hba(const char *yb_validate_conf_file)
 
 	const char *yb_filename = yb_validate_conf_file
 		? yb_validate_conf_file : HbaFileName;
-	int			yb_elevel = yb_validate_conf_file ? ERROR : LOG;
 
 	Assert(!yb_validate_conf_file || IsUnderPostmaster);
-	file = open_auth_file(yb_filename, yb_elevel, 0, NULL);
+	file = open_auth_file(yb_filename, LOG, 0, NULL);
 	if (file == NULL)
 	{
 		/* error already logged */
 		return false;
 	}
 
-	tokenize_auth_file(yb_filename, file, &hba_lines, yb_elevel, 0);
+	tokenize_auth_file(yb_filename, file, &hba_lines, LOG, 0);
 
 	/* YB: Add hardcoded hba config lines in front of user-defined ones. */
 	List	   *hba_lines_hardcoded = NIL;
 
-	yb_tokenize_hardcoded(&hba_lines_hardcoded, yb_elevel);
+	yb_tokenize_hardcoded(&hba_lines_hardcoded, LOG);
 	hba_lines = list_concat(hba_lines_hardcoded, hba_lines);
 
 	/* Now parse all the lines */
@@ -2792,7 +2791,7 @@ load_hba(const char *yb_validate_conf_file)
 			continue;
 		}
 
-		if ((newline = parse_hba_line(tok_line, yb_elevel)) == NULL)
+		if ((newline = parse_hba_line(tok_line, LOG)) == NULL)
 		{
 			/* Parse error; remember there's trouble */
 			ok = false;
@@ -2815,7 +2814,7 @@ load_hba(const char *yb_validate_conf_file)
 	 */
 	if (ok && new_parsed_lines == NIL)
 	{
-		ereport(yb_elevel,
+		ereport(LOG,
 				(errcode(ERRCODE_CONFIG_FILE_ERROR),
 				 errmsg("configuration file \"%s\" contains no entries",
 						yb_filename)));
@@ -3172,17 +3171,16 @@ load_ident(MemoryContext yb_ident_context,
 	Assert(!yb_validate_conf_file || IsUnderPostmaster);
 	const char *yb_filename = yb_validate_conf_file
 		? yb_validate_conf_file : IdentFileName;
-	int			yb_elevel = yb_validate_conf_file ? ERROR : LOG;
 
 	/* not FATAL ... we just won't do any special ident maps */
-	file = open_auth_file(yb_filename, yb_elevel, 0, NULL);
+	file = open_auth_file(yb_filename, LOG, 0, NULL);
 	if (file == NULL)
 	{
 		/* error already logged */
 		return false;
 	}
 
-	tokenize_auth_file(yb_filename, file, &ident_lines, yb_elevel, 0);
+	tokenize_auth_file(yb_filename, file, &ident_lines, LOG, 0);
 
 	/*
 	 * Now parse all the lines
@@ -3211,7 +3209,7 @@ load_ident(MemoryContext yb_ident_context,
 			continue;
 		}
 
-		if ((newline = parse_ident_line(tok_line, yb_elevel)) == NULL)
+		if ((newline = parse_ident_line(tok_line, LOG)) == NULL)
 		{
 			/* Parse error; remember there's trouble */
 			ok = false;
