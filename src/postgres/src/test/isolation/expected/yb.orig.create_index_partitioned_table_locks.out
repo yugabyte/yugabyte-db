@@ -1,0 +1,95 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_begin s1_insert_part s2_index_part s1_lock_partition s1_commit s2_noop s3_indexes
+step s1_begin: BEGIN;
+step s1_insert_part: INSERT INTO part VALUES (2);
+step s2_index_part: CREATE INDEX idx ON part (id); <waiting ...>
+step s1_lock_partition: LOCK TABLE part_2 IN SHARE MODE;
+step s1_commit: COMMIT;
+step s2_index_part: <... completed>
+step s2_noop: ;
+step s3_indexes: 
+  SELECT indrelid::regclass, c.relkind AS table_kind, indisvalid
+  FROM pg_index JOIN pg_class c ON c.oid = indrelid
+  WHERE c.relname IN ('part', 'part_1', 'part_2', 'plain') ORDER BY c.relname;
+
+indrelid|table_kind|indisvalid
+--------+----------+----------
+part    |p         |t         
+part_1  |r         |t         
+part_2  |r         |t         
+(3 rows)
+
+
+starting permutation: s1_begin s1_lock_plain s2_index_plain s3_waiting_locks s1_commit s2_noop s3_indexes
+step s1_begin: BEGIN;
+step s1_lock_plain: LOCK TABLE plain IN SHARE UPDATE EXCLUSIVE MODE;
+step s2_index_plain: CREATE INDEX idx ON plain (id); <waiting ...>
+step s3_waiting_locks: 
+  SELECT relation::regclass, mode FROM pg_locks
+  WHERE NOT granted AND locktype = 'relation' ORDER BY 1, 2;
+
+relation|mode                    
+--------+------------------------
+plain   |ShareUpdateExclusiveLock
+(1 row)
+
+step s1_commit: COMMIT;
+step s2_index_plain: <... completed>
+step s2_noop: ;
+step s3_indexes: 
+  SELECT indrelid::regclass, c.relkind AS table_kind, indisvalid
+  FROM pg_index JOIN pg_class c ON c.oid = indrelid
+  WHERE c.relname IN ('part', 'part_1', 'part_2', 'plain') ORDER BY c.relname;
+
+indrelid|table_kind|indisvalid
+--------+----------+----------
+plain   |r         |t         
+(1 row)
+
+
+starting permutation: s1_begin s1_swap_names s2_index_part s1_commit s2_noop s3_indexes
+step s1_begin: BEGIN;
+step s1_swap_names: 
+  ALTER TABLE part RENAME TO tmp;
+  ALTER TABLE plain RENAME TO part;
+  ALTER TABLE tmp RENAME TO plain;
+
+step s2_index_part: CREATE INDEX idx ON part (id); <waiting ...>
+step s1_commit: COMMIT;
+step s2_index_part: <... completed>
+step s2_noop: ;
+step s3_indexes: 
+  SELECT indrelid::regclass, c.relkind AS table_kind, indisvalid
+  FROM pg_index JOIN pg_class c ON c.oid = indrelid
+  WHERE c.relname IN ('part', 'part_1', 'part_2', 'plain') ORDER BY c.relname;
+
+indrelid|table_kind|indisvalid
+--------+----------+----------
+part    |r         |t         
+(1 row)
+
+
+starting permutation: s1_begin s1_swap_names s2_index_plain s1_commit s2_noop s3_indexes
+step s1_begin: BEGIN;
+step s1_swap_names: 
+  ALTER TABLE part RENAME TO tmp;
+  ALTER TABLE plain RENAME TO part;
+  ALTER TABLE tmp RENAME TO plain;
+
+step s2_index_plain: CREATE INDEX idx ON plain (id); <waiting ...>
+step s1_commit: COMMIT;
+step s2_index_plain: <... completed>
+step s2_noop: ;
+step s3_indexes: 
+  SELECT indrelid::regclass, c.relkind AS table_kind, indisvalid
+  FROM pg_index JOIN pg_class c ON c.oid = indrelid
+  WHERE c.relname IN ('part', 'part_1', 'part_2', 'plain') ORDER BY c.relname;
+
+indrelid|table_kind|indisvalid
+--------+----------+----------
+part_1  |r         |t         
+part_2  |r         |t         
+plain   |p         |t         
+(3 rows)
+

@@ -74,6 +74,7 @@
 #include "commands/yb_tablegroup.h"
 #include "libpq/libpq-be.h"
 #include "pg_yb_utils.h"
+#include "storage/lmgr.h"
 #include "utils/backend_status.h"
 
 /* Hook for plugins to get control in ProcessUtility() */
@@ -1599,6 +1600,8 @@ ProcessUtilitySlow(ParseState *pstate,
 					int			nparts = -1;
 					bool		is_alter_table;
 
+					bool		yb_implicit_concurrent;
+
 					if (stmt->concurrent != YB_CONCURRENCY_DISABLED)
 					{
 						/*
@@ -1634,14 +1637,54 @@ ProcessUtilitySlow(ParseState *pstate,
 					 * important that we take the strongest lock that will
 					 * eventually be needed here, so the lockmode calculation
 					 * needs to match what DefineIndex() does.
+					 *
+					 * YB: An implicitly concurrent build becomes nonconcurrent
+					 * on a partitioned table, and so needs the stronger lock.
+					 * Hence look at the relation before locking it.  The name
+					 * can move to another relation until we have the lock, so
+					 * check again then, and start over if the build mode does
+					 * not suit the relation that we locked.  (If CONCURRENTLY
+					 * is explicitly specified, DefineIndex() throws an error
+					 * for a partitioned table.)
 					 */
-					lockmode = (stmt->concurrent != YB_CONCURRENCY_DISABLED) ? ShareUpdateExclusiveLock
-						: ShareLock;
-					relid =
-						RangeVarGetRelidExtended(stmt->relation, lockmode,
-												 0,
-												 RangeVarCallbackOwnsRelation,
-												 NULL);
+					yb_implicit_concurrent =
+						(stmt->concurrent == YB_CONCURRENCY_IMPLICIT_ENABLED &&
+						 IsYugaByteEnabled() &&
+						 !IsBootstrapProcessingMode());
+					for (;;)
+					{
+						if (yb_implicit_concurrent)
+						{
+							relid = RangeVarGetRelid(stmt->relation, NoLock, true);
+							stmt->concurrent =
+								(get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE) ?
+								YB_CONCURRENCY_DISABLED :
+								YB_CONCURRENCY_IMPLICIT_ENABLED;
+						}
+
+						lockmode = (stmt->concurrent != YB_CONCURRENCY_DISABLED) ? ShareUpdateExclusiveLock
+							: ShareLock;
+						relid =
+							RangeVarGetRelidExtended(stmt->relation, lockmode,
+													 0,
+													 RangeVarCallbackOwnsRelation,
+													 NULL);
+
+						if (!yb_implicit_concurrent ||
+							(stmt->concurrent == YB_CONCURRENCY_DISABLED) ==
+							(get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE))
+							break;
+
+						UnlockRelationOid(relid, lockmode);
+					}
+
+					if (yb_implicit_concurrent &&
+						stmt->concurrent == YB_CONCURRENCY_DISABLED)
+						ereport(DEBUG1,
+								(errmsg("making create index on "
+										"partitioned table \"%s\" "
+										"nonconcurrent",
+										stmt->relation->relname)));
 
 					/*
 					 * CREATE INDEX on partitioned tables (but not regular
@@ -1653,8 +1696,6 @@ ProcessUtilitySlow(ParseState *pstate,
 					 * avoid building some indexes only to fail later.  While
 					 * at it, also count the partitions, so that DefineIndex
 					 * needn't do a duplicative find_all_inheritors search.
-					 *
-					 * YB: We also transparently make it nonconcurrent.
 					 */
 					if (stmt->relation->inh &&
 						get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
@@ -1687,28 +1728,6 @@ ProcessUtilitySlow(ParseState *pstate,
 						/* count direct and indirect children, but not rel */
 						nparts = list_length(inheritors) - 1;
 						list_free(inheritors);
-					}
-
-					/* YB: handle concurrent for partitioned tables */
-					if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
-					{
-						/*
-						 * If CONCURRENTLY is explicitly specified, an error
-						 * will be thrown during the DefineIndex() subroutine.
-						 * If concurrency is implicitly enabled, transparently switch
-						 * to nonconcurrent index build.
-						 */
-						if (stmt->concurrent == YB_CONCURRENCY_IMPLICIT_ENABLED &&
-							IsYugaByteEnabled() &&
-							!IsBootstrapProcessingMode())
-						{
-							ereport(DEBUG1,
-									(errmsg("making create index on "
-											"partitioned table \"%s\" "
-											"nonconcurrent",
-											stmt->relation->relname)));
-							stmt->concurrent = YB_CONCURRENCY_DISABLED;
-						}
 					}
 
 					/*
