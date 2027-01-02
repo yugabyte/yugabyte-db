@@ -2151,9 +2151,9 @@ SELECT * FROM pk_comp WHERE (a, b) >= (4294967297, 'p') ORDER BY a, b;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b) > (0, NULL) ORDER BY a, b;
-                            QUERY PLAN                            
-------------------------------------------------------------------
- Index Scan using pk_comp_pkey on pk_comp (actual rows=1 loops=1)
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=1.00 loops=1)
    Index Cond: (ROW(a, b) > ROW(0, NULL::text))
    Rows Removed by Index Recheck: 1
 (3 rows)
@@ -2169,9 +2169,9 @@ SELECT * FROM pk_comp WHERE (a, b) > (0, NULL) ORDER BY a, b;
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b) <= (0, NULL) ORDER BY a, b;
-                            QUERY PLAN                            
-------------------------------------------------------------------
- Index Scan using pk_comp_pkey on pk_comp (actual rows=2 loops=1)
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=2.00 loops=1)
    Index Cond: (ROW(a, b) <= ROW(0, NULL::text))
    Rows Removed by Index Recheck: 1
 (3 rows)
