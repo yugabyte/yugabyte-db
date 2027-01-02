@@ -103,9 +103,9 @@ public class LokiConfig extends TelemetryProviderConfig {
   }
 
   /**
-   * The OTLP path is POST-only, so a GET reaching it answers 405, not 200. A 404 is the one
-   * definitive "no OTLP endpoint" signal; anything else that is not an auth rejection or a
-   * transient server error is treated as served rather than enumerating proxy behaviour.
+   * Loki answers the empty probe POST with 422 (no streams), not 2xx. A 404 is the one definitive
+   * "no OTLP endpoint" signal; anything else that is not an auth rejection or a transient server
+   * error is treated as served rather than enumerating proxy behaviour.
    */
   @VisibleForTesting
   static ProbeVerdict classifyProbeStatus(int statusCode) {
@@ -136,8 +136,14 @@ public class LokiConfig extends TelemetryProviderConfig {
         // a base path the exporter keeps, and any divergence here is a false-green config.
         URI readyUri = URI.create(endpoint + TelemetryProviderService.LOKI_OTLP_LOGS_ENDPOINT);
 
-        HttpResponse<String> response =
-            client.send(authorizedRequest(readyUri), HttpResponse.BodyHandlers.ofString());
+        // POST, not GET: Loki 3.2+ answers a GET here with 404 or 405 depending on its route
+        // registration order at startup. An empty push writes nothing.
+        HttpRequest probe =
+            authorizedRequest(readyUri)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                .build();
+        HttpResponse<String> response = client.send(probe, HttpResponse.BodyHandlers.ofString());
 
         int statusCode = response.statusCode();
         String body = response.body();
@@ -204,18 +210,17 @@ public class LokiConfig extends TelemetryProviderConfig {
   }
 
   /**
-   * Rejects bad credentials, which the OTLP probe alone cannot see: Grafana Cloud answers
-   * /otlp/v1/logs with 405 before it authenticates, so a served OTLP path says nothing about
-   * whether the credentials work. The labels endpoint does authenticate. Only an explicit auth
-   * failure is fatal here - any other status (including a 404 on some future Loki that drops this
-   * endpoint) is not a credential problem and must not fail validation.
+   * Rejects bad credentials, which the OTLP probe may not see: a gateway can answer /otlp/v1/logs
+   * before it authenticates. The labels endpoint does authenticate. Only an explicit auth failure
+   * is fatal here - any other status (including a 404 on some future Loki that drops this endpoint)
+   * is not a credential problem and must not fail validation.
    */
   private void verifyCredentials(HttpClient client) {
     int statusCode;
     try {
       HttpResponse<String> response =
           client.send(
-              authorizedRequest(URI.create(endpoint + LOKI_LABELS_ENDPOINT)),
+              authorizedRequest(URI.create(endpoint + LOKI_LABELS_ENDPOINT)).GET().build(),
               HttpResponse.BodyHandlers.ofString());
       statusCode = response.statusCode();
     } catch (Exception e) {
@@ -233,10 +238,9 @@ public class LokiConfig extends TelemetryProviderConfig {
     }
   }
 
-  /** A GET carrying the same auth and tenant headers the collector's exporter sends. */
-  private HttpRequest authorizedRequest(URI uri) {
-    HttpRequest.Builder builder =
-        HttpRequest.newBuilder().uri(uri).timeout(Duration.ofSeconds(3)).GET();
+  /** A request carrying the same auth and tenant headers the collector's exporter sends. */
+  private HttpRequest.Builder authorizedRequest(URI uri) {
+    HttpRequest.Builder builder = HttpRequest.newBuilder().uri(uri).timeout(Duration.ofSeconds(3));
     // Without the tenant header a multi-tenant Loki's rejection looks like a missing path.
     if (organizationID != null && !organizationID.isEmpty()) {
       builder.header("X-Scope-OrgID", organizationID);
@@ -244,7 +248,7 @@ public class LokiConfig extends TelemetryProviderConfig {
     if (authType == AuthCredentials.AuthType.BasicAuth) {
       builder.header("Authorization", "Basic " + basicAuthCredential());
     }
-    return builder.build();
+    return builder;
   }
 
   @Override
