@@ -14,7 +14,9 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include <boost/asio/ip/tcp.hpp>
@@ -256,11 +258,51 @@ using PgSessionObjectLockData = RobustLentObject<docdb::ObjectLockSharedState>;
 
 YB_STRONGLY_TYPED_BOOL(Create);
 
+// Wakes one PG session worker (see pg_session_worker.h) on behalf of many sessions. Lives in its
+// own shared memory segment. A backend rings the slot of its session after it has put a request
+// into the session's exchange, so the worker does not need a waiting thread for each session.
+class PgSessionDoorbellHolder {
+ public:
+  static constexpr size_t kNumSlots = 4096;
+
+  // The tserver creates the segment, backends open it.
+  static Result<PgSessionDoorbellHolder> Make(
+      const std::string& instance_id, size_t worker_index, Create create);
+
+  PgSessionDoorbellHolder(PgSessionDoorbellHolder&&);
+  PgSessionDoorbellHolder& operator=(PgSessionDoorbellHolder&&);
+  ~PgSessionDoorbellHolder();
+
+  // Wakes the worker to look at the exchange of the slot.
+  Status Ring(size_t slot);
+  // Wakes the worker without a slot.
+  Status Wake();
+  // Waits for Ring or Wake. Returns at the deadline at the latest, could return earlier.
+  void Wait(CoarseTimePoint deadline);
+  // Calls the functor for each rung slot. Returns whether there was any.
+  bool TakeRung(const std::function<void(size_t)>& functor);
+
+ private:
+  class Impl;
+  explicit PgSessionDoorbellHolder(std::unique_ptr<Impl> impl);
+
+  std::unique_ptr<Impl> impl_;
+};
+
+// Identifies the doorbell that a session should ring.
+struct PgSessionDoorbellId {
+  size_t worker_index;
+  size_t slot;
+};
+
 class SharedExchangeHeader;
 
 class SharedExchange {
  public:
   SharedExchange(SharedExchangeHeader& header, size_t exchange_size);
+
+  // Requests ring this doorbell instead of posting the semaphore of the exchange.
+  void SetDoorbell(PgSessionDoorbellHolder&& doorbell, size_t slot);
 
   std::byte* Obtain(size_t required_size);
   Status SendRequest();
@@ -271,10 +313,14 @@ class SharedExchange {
   void ResetBusy();
   void Respond(size_t size);
   Result<size_t> Poll();
+  // Same as Poll, but does not wait: fails when there is no request.
+  Result<size_t> TryPoll();
   void SignalStop();
 
  private:
   SharedExchangeHeader& header_;
+  std::optional<PgSessionDoorbellHolder> doorbell_;
+  size_t doorbell_slot_ = 0;
   size_t exchange_size_;
   size_t last_size_;
   bool failed_previous_request_ = false;
@@ -327,6 +373,10 @@ class PgSessionSharedMemoryManager {
 
   const std::string& instance_id() const;
   uint64_t session_id() const;
+
+  // Called by the tserver before the session id is sent to the backend, which then rings this
+  // doorbell for each request.
+  void UseDoorbell(const PgSessionDoorbellId& id);
 
   SharedExchange& exchange();
 
