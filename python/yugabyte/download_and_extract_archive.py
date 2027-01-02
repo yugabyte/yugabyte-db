@@ -28,6 +28,7 @@ import glob
 import logging
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -66,7 +67,7 @@ def run_cmd(args: List[str]) -> None:
 
 
 def validate_sha256sum(checksum_str: str) -> None:
-    if not re.match(r'^[0-9a-f]{64}$', checksum_str):
+    if not re.fullmatch(r'[0-9a-f]{64}', checksum_str):
         raise ValueError("Invalid SHA256 checksum: '%s', expected 64 hex characters", checksum_str)
 
 
@@ -269,6 +270,9 @@ def download_and_extract(
             run_cmd(['rm', '-rf', tmp_dir])
 
     atexit.register(cleanup)
+    # Python doesn't run atexit functions on SIGTERM. Callers can't rely on SIGINT to stop us,
+    # because background processes may ignore it.
+    signal.signal(signal.SIGTERM, lambda signal_number, frame: sys.exit(128 + signal_number))
 
     for cache_dir in [local_cache_dir, nfs_cache_dir]:
         cached_tar_gz_path = os.path.join(cache_dir, tar_gz_name)

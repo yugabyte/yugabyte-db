@@ -64,6 +64,12 @@ class TestConfig:
     # instead of receiving it through Spark. Set by the driver once the archive is there (uploaded,
     # or found from an earlier run); None otherwise.
     archive_storage_url: Optional[str]
+    # File name to contents for build root files, if the tree is not on this host. Otherwise None,
+    # and the driver reads them from build_root.
+    recorded_files: Optional[Dict[str, str]]
+    # Whether workers should check that the build can run there before running tests. If it can't,
+    # the tests are reported as not run instead of failed.
+    check_build_runs: bool
 
     def __init__(
             self,
@@ -82,6 +88,8 @@ class TestConfig:
         self.archive_sha256sum = archive_sha256sum
         self.compiler_type = compiler_type
         self.archive_storage_url = None
+        self.recorded_files = None
+        self.check_build_runs = False
 
     def get_run_test_script_path(self) -> str:
         return os.path.join(self.yb_src_root, 'build-support', 'run-test.sh')
@@ -113,6 +121,8 @@ class WorkerSetupTimes:
     # with the tree already in place it only checks it.
     extract_sec: float = 0.0
     extracted: bool = False
+    # Seconds in the build check (TestConfig.check_build_runs), including the thirdparty install.
+    build_check_sec: float = 0.0
 
 
 @dataclasses.dataclass
@@ -137,10 +147,14 @@ class TestResult:
     # execution's exit code is, the test has failed in this build.
     failed_in_earlier_task_attempt: bool = False
 
+    # The test did not run, because its build can't run on the worker (TestConfig.check_build_runs).
+    # exit_code is from the failed step, so callers should not count this as a test failure.
+    build_unrunnable: bool = False
+
     # Where and when the test ran and what its Spark task did on the worker before it, for
     # run_tests_on_spark.summarize_worker_time. worker_uptime_sec is how long the worker had been
     # up when the task turned to this test, before that setup, where it can be read. None on a
-    # result not built by a task.
+    # result not built by a task, and all but worker_host on one with build_unrunnable.
     worker_host: Optional[str] = None
     start_time_sec: Optional[float] = None
     worker_uptime_sec: Optional[float] = None
@@ -394,7 +408,7 @@ def create_archive_for_workers(conf: TestConfig, mvn_local_repo: str) -> None:
 # script should not depend on any Python modules.
 
 def validate_sha256sum(checksum_str: str) -> None:
-    if not re.match(r'^[0-9a-f]{64}$', checksum_str):
+    if not re.fullmatch(r'[0-9a-f]{64}', checksum_str):
         raise ValueError("Invalid SHA256 checksum: '%s', expected 64 hex characters", checksum_str)
 
 
