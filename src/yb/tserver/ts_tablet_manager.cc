@@ -2621,6 +2621,8 @@ Status TSTabletManager::OpenTabletMeta(const string& tablet_id,
   RETURN_NOT_OK_PREPEND(load_result,
                         Format("Failed to load tablet metadata for tablet id $0", tablet_id));
   TRACE("Metadata loaded");
+  RETURN_NOT_OK_PREPEND((**load_result).RefreshTiers(),
+                        Format("Failed to refresh tiers of tablet $0", tablet_id));
   metadata->swap(*load_result);
   return Status::OK();
 }
