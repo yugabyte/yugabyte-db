@@ -1,0 +1,116 @@
+# PLAT-24334: create the S3, GCS, Azure, and NFS storage configs through yba-mcp.
+# Storage-config creates finish in the call; there is no task to wait for.
+name: PLAT-24334 storage configs
+defaults:
+  NFS_BACKUP_LOCATION: /tmp/yba-flowtest-nfs
+steps:
+  - name: list storage configs
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [storage-config, list]
+      fields: [configName, name, state]
+
+  - name: a secret flag is refused before the confirmation
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [storage-config, s3, create]
+      flags: {name: "ft-${RUN_ID}-refused", backup-location: "s3://none",
+        access-key-id: not-a-real-key}
+    expect: {error: takes a secret}
+
+  # S3: needs YBA_MCP_AWS_ACCESS_KEY_ID and YBA_MCP_AWS_SECRET_ACCESS_KEY.
+  - name: create the S3 storage config
+    tags: [aws]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [storage-config, s3, create]
+      flags: {name: "ft-${RUN_ID}-s3", backup-location: "s3://${S3_BUCKET}/ft-${RUN_ID}"}
+    confirm: accept
+    expect:
+      contains: [the write ran]
+      confirm_contains: ["yba storage-config s3 create",
+        "YBA_MCP_AWS_ACCESS_KEY_ID, YBA_MCP_AWS_SECRET_ACCESS_KEY"]
+  - name: describe the S3 storage config
+    tags: [aws]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [storage-config, describe]
+      flags: {name: "ft-${RUN_ID}-s3"}
+      fields: [configName, name, state]
+    expect: {contains: ["ft-${RUN_ID}-s3"]}
+
+  # GCS: needs YBA_MCP_GOOGLE_APPLICATION_CREDENTIALS (path to the service account file).
+  - name: create the GCS storage config
+    tags: [gcp]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [storage-config, gcs, create]
+      flags: {name: "ft-${RUN_ID}-gcs", backup-location: "gs://${GCS_BUCKET}/ft-${RUN_ID}"}
+    confirm: accept
+    expect:
+      contains: [the write ran]
+      confirm_contains: ["yba storage-config gcs create",
+        "YBA_MCP_GOOGLE_APPLICATION_CREDENTIALS"]
+  - name: describe the GCS storage config
+    tags: [gcp]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [storage-config, describe]
+      flags: {name: "ft-${RUN_ID}-gcs"}
+      fields: [configName, name, state]
+    expect: {contains: ["ft-${RUN_ID}-gcs"]}
+
+  # Azure: needs YBA_MCP_AZURE_STORAGE_SAS_TOKEN. The confirmation names the host it goes to.
+  - name: create the Azure storage config
+    tags: [azure]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [storage-config, azure, create]
+      flags:
+        name: "ft-${RUN_ID}-azure"
+        backup-location: "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_CONTAINER}"
+    confirm: accept
+    expect:
+      contains: [the write ran]
+      confirm_contains: ["yba storage-config azure create",
+        "YBA_MCP_AZURE_STORAGE_SAS_TOKEN",
+        "AZURE_STORAGE_SAS_TOKEN goes to --backup-location https://${AZURE_STORAGE_ACCOUNT}"]
+  - name: describe the Azure storage config
+    tags: [azure]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [storage-config, describe]
+      flags: {name: "ft-${RUN_ID}-azure"}
+      fields: [configName, name, state]
+    expect: {contains: ["ft-${RUN_ID}-azure"]}
+
+  # NFS: no credentials. The path is on the DB nodes, so a local YBA can create it.
+  - name: create the NFS storage config
+    tags: [nfs, local]
+    tool: yba_run_write
+    args:
+      target: "${TARGET}"
+      command: [storage-config, nfs, create]
+      flags: {name: "ft-${RUN_ID}-nfs", backup-location: "${NFS_BACKUP_LOCATION}"}
+    confirm: accept
+    expect:
+      contains: [the write ran]
+      confirm_contains: ["yba storage-config nfs create",
+        "--backup-location=${NFS_BACKUP_LOCATION}"]
+  - name: describe the NFS storage config
+    tags: [nfs, local]
+    tool: yba_run_read
+    args:
+      target: "${TARGET}"
+      command: [storage-config, describe]
+      flags: {name: "ft-${RUN_ID}-nfs"}
+      fields: [configName, name, state]
+    expect: {contains: ["ft-${RUN_ID}-nfs"]}

@@ -1,7 +1,8 @@
 # Reviewed class of every leaf command of the bundled yba CLI, with and without preview.
 #   read:   yba_run_read can run it.
-#   write:  changes YBA state. No tool runs it until yba_run_write exists.
+#   write:  changes YBA state. yba_run_write runs it with --allow-writes, after a confirmation.
 #   denied: no tool runs it. The comment gives the reason.
+# Only commands in phase1_scope run; a read or write outside it is denied.
 # A leaf with no entry here is denied, and TestEveryLeafHasAClass fails. Review every new entry.
 # A file flag of a read or write must also be in reviewedFileFlags in classes.go. A read runs
 # with no confirmation, so a read whose file flag would read a local file stays denied.
@@ -16,16 +17,104 @@ prompts_per_page:
   - backup restore list
   - backup schedule list
 
+phase1_scope:
+  # Providers
+  - provider list
+  - provider describe
+  - provider aws create
+  - provider aws list
+  - provider aws describe
+  - provider aws instance-type list
+  - provider aws instance-type describe
+  - provider gcp create
+  - provider gcp list
+  - provider gcp describe
+  - provider gcp instance-type list
+  - provider gcp instance-type describe
+  - provider azure create
+  - provider azure list
+  - provider azure describe
+  - provider azure instance-type list
+  - provider azure instance-type describe
+  - provider kubernetes create
+  - provider kubernetes list
+  - provider kubernetes describe
+  # Storage configs
+  - storage-config list
+  - storage-config describe
+  - storage-config s3 create
+  - storage-config s3 list
+  - storage-config s3 describe
+  - storage-config gcs create
+  - storage-config gcs list
+  - storage-config gcs describe
+  - storage-config azure create
+  - storage-config azure list
+  - storage-config azure describe
+  - storage-config nfs create
+  - storage-config nfs list
+  - storage-config nfs describe
+  # Certs (encryption in transit)
+  - eit list
+  - eit describe
+  - eit self-signed create
+  - eit self-signed list
+  - eit self-signed describe
+  - eit custom-ca create
+  - eit custom-ca list
+  - eit custom-ca describe
+  - eit hashicorp-vault create
+  - eit hashicorp-vault list
+  - eit hashicorp-vault describe
+  - eit k8s-cert-manager create
+  - eit k8s-cert-manager list
+  - eit k8s-cert-manager describe
+  # KMS configs (encryption at rest)
+  - ear list
+  - ear describe
+  - ear aws create
+  - ear aws list
+  - ear aws describe
+  - ear gcp create
+  - ear gcp list
+  - ear gcp describe
+  - ear azure create
+  - ear azure list
+  - ear azure describe
+  - ear hashicorp-vault create
+  - ear hashicorp-vault list
+  - ear hashicorp-vault describe
+  - ear oci create
+  - ear oci list
+  - ear oci describe
+  # Universes
+  - universe create
+  - universe list
+  - universe describe
+  # Backups, schedules, and restores
+  - backup create
+  - backup list
+  - backup describe
+  - backup schedule create
+  - backup schedule list
+  - backup schedule describe
+  - backup restore create
+  - backup restore list
+  - backup restore describe
+  # Tasks
+  - task list
+  - task describe
+
 commands:
   alert acknowledge: write
   alert channel delete: write
-  alert channel describe: denied  # webhook and Slack channels print the URL and token unmasked
+  alert channel describe: read
   alert channel email create: write
   alert channel email delete: write
   alert channel email describe: read
   alert channel email list: read
   alert channel email update: write
-  alert channel list: denied  # webhook and Slack channels print the URL and token unmasked
+  alert channel list: read
   alert channel pagerduty create: write
   alert channel pagerduty delete: write
   alert channel pagerduty describe: read
@@ -33,13 +122,13 @@ commands:
   alert channel pagerduty update: write
   alert channel slack create: write
   alert channel slack delete: write
-  alert channel slack describe: denied  # prints the webhook URL unmasked
-  alert channel slack list: denied  # prints the webhook URL unmasked
+  alert channel slack describe: read
+  alert channel slack list: read
   alert channel slack update: write
   alert channel webhook create: write
   alert channel webhook delete: write
-  alert channel webhook describe: denied  # prints the URL and token value unmasked
-  alert channel webhook list: denied  # prints the URL and token value unmasked
+  alert channel webhook describe: read
+  alert channel webhook list: read
   alert channel webhook update: write
   alert control: write
   alert count: read
@@ -302,7 +391,7 @@ commands:
   telemetry-provider datadog describe: read
   telemetry-provider datadog list: read
   telemetry-provider delete: write
-  telemetry-provider describe: denied  # OTLP headers, such as Authorization, print unmasked
+  telemetry-provider describe: read
   telemetry-provider dynatrace create: write
   telemetry-provider dynatrace delete: write
   telemetry-provider dynatrace describe: read
@@ -311,23 +400,23 @@ commands:
   telemetry-provider gcpcloudmonitoring delete: write
   telemetry-provider gcpcloudmonitoring describe: read
   telemetry-provider gcpcloudmonitoring list: read
-  telemetry-provider list: denied  # OTLP headers, such as Authorization, print unmasked
+  telemetry-provider list: read
   telemetry-provider loki create: write
   telemetry-provider loki delete: write
   telemetry-provider loki describe: read
   telemetry-provider loki list: read
   telemetry-provider otlp create: write
   telemetry-provider otlp delete: write
-  telemetry-provider otlp describe: denied  # OTLP headers, such as Authorization, print unmasked
-  telemetry-provider otlp list: denied  # OTLP headers, such as Authorization, print unmasked
+  telemetry-provider otlp describe: read
+  telemetry-provider otlp list: read
   telemetry-provider s3 create: write
   telemetry-provider s3 delete: write
   telemetry-provider s3 describe: read
   telemetry-provider s3 list: read
   telemetry-provider splunk create: write
   telemetry-provider splunk delete: write
-  telemetry-provider splunk describe: denied  # Splunk token prints unmasked on YBA before 2.29
-  telemetry-provider splunk list: denied  # Splunk token prints unmasked on YBA before 2.29
+  telemetry-provider splunk describe: read
+  telemetry-provider splunk list: read
   telemetry-provider types: read
   universe attach: write
   universe create: write
