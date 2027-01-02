@@ -195,14 +195,18 @@ extern void assign_yb_otel_log_throttle_interval_secs(int newval, void *extra);
 extern bool check_yb_conn_mgr_client_addr(char **newval, void **extra,
 										  GucSource source);
 extern void assign_yb_conn_mgr_client_addr(const char *newval, void *extra);
+extern const char *show_yb_conn_mgr_client_addr(void);
 extern bool check_yb_conn_mgr_client_hostname(char **newval, void **extra,
 											  GucSource source);
 extern void assign_yb_conn_mgr_client_hostname(const char *newval, void *extra);
+extern const char *show_yb_conn_mgr_client_hostname(void);
 extern bool check_yb_conn_mgr_client_port(int *newval, void **extra,
 										  GucSource source);
 extern void assign_yb_conn_mgr_client_port(int newval, void *extra);
 extern bool check_yb_conn_mgr_server_addr(char **newval, void **extra,
 										  GucSource source);
+extern void assign_yb_conn_mgr_server_addr(const char *newval, void *extra);
+extern const char *show_yb_conn_mgr_server_addr(void);
 extern bool check_yb_conn_mgr_server_port(int *newval, void **extra,
 										  GucSource source);
 

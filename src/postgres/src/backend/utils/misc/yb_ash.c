@@ -945,15 +945,15 @@ YbAshSetClientAddr(void)
 	 * still parsed, as pg_stat_activity and inet_client_addr() do for the
 	 * same address, so that ASH needs no change once it does.
 	 */
-	if (inet_pton(AF_INET, yb_ycm_internal_client_addr,
+	if (inet_pton(AF_INET, yb_ycm_logical_client_info.client_addr,
 				  metadata->client_addr) == 1)
 		metadata->addr_family = AF_INET;
-	else if (inet_pton(AF_INET6, yb_ycm_internal_client_addr,
+	else if (inet_pton(AF_INET6, yb_ycm_logical_client_info.client_addr,
 					   metadata->client_addr) == 1)
 		metadata->addr_family = AF_INET6;
 
-	if (yb_ycm_internal_client_port >= 0)
-		metadata->client_port = yb_ycm_internal_client_port;
+	if (yb_ycm_logical_client_info.client_port >= 0)
+		metadata->client_port = yb_ycm_logical_client_info.client_port;
 }
 
 void

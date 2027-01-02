@@ -148,6 +148,14 @@ struct od_client {
 	 * auth backend mode, so that no further error is sent for the same login.
 	 */
 	bool yb_startup_rejected;
+
+	/*
+	 * YB: The logical client info that Postgres built for this client at
+	 * authentication, kept as opaque bytes to replay on a backend at
+	 * attach. Valid only when yb_has_ycm_logical_client_info is set.
+	 */
+	bool yb_has_ycm_logical_client_info;
+	YbYcmLogicalClientInfo yb_ycm_logical_client_info;
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -220,6 +228,7 @@ static inline void od_client_init(od_client_t *client)
 	client->yb_startup_rejected = false;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
+	client->yb_has_ycm_logical_client_info = false;
 	client->yb_ycm_server_addr[0] = '\0';
 	client->yb_ycm_server_port[0] = '\0';
 }

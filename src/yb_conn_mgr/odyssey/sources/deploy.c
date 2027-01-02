@@ -12,6 +12,30 @@
 #define YB_ENABLED TRUE
 
 /*
+ * Read the packet in which Postgres returns the info of the logical client it
+ * has just authenticated, and store that info on the client. Returns -1 on a
+ * malformed packet.
+ */
+int yb_handle_ycm_logical_client_info_pkt(od_client_t *client,
+					  machine_msg_t *msg)
+{
+	char *info;
+	uint32_t info_len;
+
+	if (kiwi_fe_read_yb_ycm_logical_client_info(
+		    machine_msg_data(msg), machine_msg_size(msg), &info,
+		    &info_len) == -1)
+		return -1;
+
+	if (info_len != sizeof(client->yb_ycm_logical_client_info))
+		return -1;
+
+	memcpy(&client->yb_ycm_logical_client_info, info, info_len);
+	client->yb_has_ycm_logical_client_info = true;
+	return 0;
+}
+
+/*
  * Set the client context on a given server connection.
  * This 'server' should be attached to 'client' (given as input parameters).
  * If there is any error, it returns -1, else number of packets to be ignored
@@ -131,6 +155,58 @@ static int yb_send_guc_state(od_client_t *client, od_server_t *server,
 	return 1;
 }
 
+/*
+ * Send the logical client info as a 'G' packet of subtype 'C', unless the
+ * backend already holds the same bytes. Postgres sends no reply to it, so it
+ * adds no packet to ignore. Returns 0, or -1 on error.
+ */
+static int yb_send_ycm_logical_client_info(od_client_t *client,
+					   od_server_t *server)
+{
+	od_instance_t *instance = client->global->instance;
+	machine_msg_t *msg;
+	char data[1 + sizeof(client->yb_ycm_logical_client_info)];
+	int rc;
+
+	/*
+	 * Nothing to send when the client has no info, or when it matches
+	 * the one last sent to this backend.
+	 */
+	if (!client->yb_has_ycm_logical_client_info ||
+	    (server->yb_has_ycm_logical_client_info &&
+	     memcmp(&client->yb_ycm_logical_client_info,
+		    &server->yb_ycm_logical_client_info,
+		    sizeof(client->yb_ycm_logical_client_info)) == 0))
+		return 0;
+
+	data[0] = 'C';
+	memcpy(data + 1, &client->yb_ycm_logical_client_info,
+	       sizeof(client->yb_ycm_logical_client_info));
+
+	msg = yb_kiwi_fe_write_guc_packet(NULL, data, sizeof(data),
+					  KIWI_FE_GUC_STATE);
+	if (msg == NULL) {
+		od_error(&instance->logger, "deploy", client, server,
+			 "failed to create logical client info packet");
+		return -1;
+	}
+
+	rc = od_write(&server->io, &msg);
+	if (rc == -1) {
+		od_error(&instance->logger, "deploy", client, server,
+			 "failed to send logical client info packet");
+		return -1;
+	}
+
+	server->yb_ycm_logical_client_info = client->yb_ycm_logical_client_info;
+	server->yb_has_ycm_logical_client_info = true;
+
+	od_debug(&instance->logger, "deploy", client, server,
+		 "sent logical client info packet");
+
+	return 0;
+}
+
 static int yb_send_reset_query(od_server_t *server)
 {
 	int rc = yb_send_reset_backend_default_query(server);
@@ -187,6 +263,11 @@ int od_deploy(od_client_t *client, char *context)
 			return -2;
 		}
 		yb_reset = 1;
+	}
+
+	rc = yb_send_ycm_logical_client_info(client, server);
+	if (rc == -1) {
+		return -1;
 	}
 
 	rc = yb_send_guc_state(client, server, &client->yb_vars_startup,

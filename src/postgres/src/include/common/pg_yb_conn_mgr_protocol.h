@@ -25,6 +25,8 @@
 #ifndef PG_YB_CONN_MGR_PROTOCOL_H
 #define PG_YB_CONN_MGR_PROTOCOL_H
 
+#include "pg_config_manual.h"	/* for NAMEDATALEN */
+
 #define YB_PARAM_STATUS_REPORT_ENABLED					(1 << 0)
 #define YB_PARAM_STATUS_SOURCE_STARTUP					(1 << 1)
 #define YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION (1 << 2)
@@ -35,6 +37,20 @@
 /* Constants used by Connection Manager and also required in Postgres */
 
 #define YB_LOGICAL_CLIENT_VERSION_STR "yb_logical_client_version"
+
+/*
+ * Details of a logical client that stay fixed for its whole session. Compared
+ * with memcmp, so it must have no padding.
+ */
+typedef struct YbYcmLogicalClientInfo
+{
+	/* The ports are -1, and the strings "", when unknown. */
+	int32_t		client_port;
+	int32_t		server_port;	/* port the client connected to */
+	char		client_addr[64];
+	char		client_hostname[NAMEDATALEN];
+	char		server_addr[64];	/* address the client connected to */
+} YbYcmLogicalClientInfo;
 
 /* Values of the type field of the YbParse packet */
 

@@ -121,17 +121,6 @@ static const char *yb_conn_mgr_skip_check_name = NULL;
  */
 static bool yb_conn_mgr_client_guc_report_enabled = true;
 
-/*
- * YB: GUC storage variables for CM logical-client metadata.
- * Written by Odyssey on every client attach via the 'G' packet; read back
- * by pg_stat_activity through the PgBackendStatus shared memory entry.
- */
-char	   *yb_ycm_internal_client_addr;
-int			yb_ycm_internal_client_port;
-char	   *yb_conn_mgr_client_hostname;
-char	   *yb_ycm_internal_server_addr;
-int			yb_ycm_internal_server_port;
-
 static int	GUC_check_errcode_value;
 
 static List *reserved_class_prefix = NIL;
@@ -2991,6 +2980,14 @@ BeginReportingGUCOptions(void)
 			}
 		}
 	}
+
+	/*
+	 * YB: The GUCs that carry a logical client's details are not reported to
+	 * Ysql Connection Manager. The backend that authenticates the client
+	 * sends their values together, as the logical client info.
+	 */
+	if (YbIsPerformingConnMgrAuth())
+		YbSendYcmLogicalClientInfo();
 }
 
 /*
