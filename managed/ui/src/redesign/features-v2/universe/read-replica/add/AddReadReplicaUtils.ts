@@ -12,9 +12,9 @@ import {
   RRPlacementRegionForm,
   RRRegionsAndAZSettings
 } from './steps/RRRegionsAndAZ/dtos';
-import { getClusterByType } from '../../edit-universe/EditUniverseUtils';
+import { getClusterByType, getClusterProviderSpec } from '../../edit-universe/EditUniverseUtils';
 import {
-  getClusterPlacementRegions,
+  getClusterPlacementClouds,
   getReadOnlyCluster
 } from '@app/redesign/utils/universeUtils';
 import {
@@ -22,7 +22,10 @@ import {
   readReplicaHardwareMatchesPrimary
 } from '../readReplicaUtils';
 
-export function getRRSteps(t: TFunction, options?: { editPlacementOnly?: boolean }) {
+export function getRRSteps(
+  t: TFunction,
+  options?: { editPlacementOnly?: boolean; editAddsProvider?: boolean }
+) {
   const placementStep = {
     groupTitle: t('placement'),
     subSteps: [
@@ -32,21 +35,24 @@ export function getRRSteps(t: TFunction, options?: { editPlacementOnly?: boolean
     ]
   };
 
+  const hardwareStep = {
+    groupTitle: t('hardware'),
+    subSteps: [
+      {
+        title: t('instanceSettings')
+      }
+    ]
+  };
+
   // Editing an existing read replica only changes placement; hide hardware/database/review.
+  // Placing it in a new cloud also needs that cloud's hardware.
   if (options?.editPlacementOnly) {
-    return [placementStep];
+    return options.editAddsProvider ? [placementStep, hardwareStep] : [placementStep];
   }
 
   return [
     placementStep,
-    {
-      groupTitle: t('hardware'),
-      subSteps: [
-        {
-          title: t('instanceSettings')
-        }
-      ]
-    },
+    hardwareStep,
     {
       groupTitle: t('database'),
       subSteps: [
@@ -108,13 +114,16 @@ export function getRegionsAndAZFromReadReplicaCluster(
   cluster: ClusterSpec,
   primaryRf: number
 ): RRRegionsAndAZSettings | null {
-  const placementRegions = getClusterPlacementRegions(cluster);
+  const placementRegions = getClusterPlacementClouds(cluster).flatMap((cloud) =>
+    (cloud.region_list ?? []).map((region) => ({ region, providerUuid: cloud.uuid ?? null }))
+  );
   if (!placementRegions.length) {
     return null;
   }
   const rf = Math.max(1, primaryRf || 1);
-  const regions: RRPlacementRegionForm[] = placementRegions.map((pr) => ({
+  const regions: RRPlacementRegionForm[] = placementRegions.map(({ region: pr, providerUuid }) => ({
     regionUuid: pr.uuid ?? null,
+    providerUuid,
     isNew: false,
     zones: (pr.az_list ?? []).map((az) => ({
       zoneUuid: az.uuid ?? null,
@@ -150,7 +159,7 @@ export const getInitialValues = (data: UniverseRespResponse): Partial<AddRRConte
       : {
           inheritPrimaryInstance: true,
           arch,
-          imageBundleUUID: primaryClusterSpec?.provider_spec?.image_bundle_uuid ?? null,
+          imageBundleUUID: getClusterProviderSpec(primaryClusterSpec)?.image_bundle_uuid ?? null,
           instanceType: primaryClusterSpec?.node_spec?.instance_type ?? null,
           useSpotInstance: primaryClusterSpec?.use_spot_instance ?? false,
           deviceInfo: null,
@@ -180,6 +189,7 @@ export const getInitialValues = (data: UniverseRespResponse): Partial<AddRRConte
     },
     regionsAndAZ,
     regionsAndAZBaseline: _.cloneDeep(regionsAndAZ),
+    regionsAndAZInitial: _.cloneDeep(regionsAndAZ),
     readReplicaPlacementFromUniverse: Boolean(fromReplica),
     isEditPlacementOnly: Boolean(asyncCluster),
     ...(Boolean(arch) && {

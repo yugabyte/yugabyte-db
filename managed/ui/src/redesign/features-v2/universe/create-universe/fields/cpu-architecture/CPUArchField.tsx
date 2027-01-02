@@ -11,6 +11,11 @@ const { Box, styled, Typography } = mui;
 interface CPUArchFieldProps {
   disabled: boolean;
   supportedArchs: ArchitectureType[];
+  /**
+   * The value is fixed (a read replica must match its primary): never switch it to a supported
+   * architecture, show an error instead when the provider has no image for it.
+   */
+  locked?: boolean;
 }
 
 const StyledSubText = styled(Typography)(({ theme }) => ({
@@ -20,7 +25,11 @@ const StyledSubText = styled(Typography)(({ theme }) => ({
   color: theme.palette.grey[600]
 }));
 
-export const CPUArchField: FC<CPUArchFieldProps> = ({ disabled, supportedArchs }) => {
+export const CPUArchField: FC<CPUArchFieldProps> = ({
+  disabled,
+  supportedArchs,
+  locked = false
+}) => {
   const { control, watch, setValue } = useFormContext<InstanceSettingProps>();
   const { t } = useTranslation('translation', { keyPrefix: 'createUniverseV2.instanceSettings' });
   const fieldValue = watch(CPU_ARCH_FIELD);
@@ -40,11 +49,14 @@ export const CPUArchField: FC<CPUArchFieldProps> = ({ disabled, supportedArchs }
     }
   ];
 
+  const unsupported =
+    supportedArchs.length > 0 && !!fieldValue && !supportedArchs.includes(fieldValue);
+
   useEffect(() => {
-    if (supportedArchs.length && fieldValue && !supportedArchs.includes(fieldValue)) {
+    if (!locked && unsupported) {
       setValue(CPU_ARCH_FIELD, supportedArchs[0]);
     }
-  }, [fieldValue, supportedArchs, setValue]);
+  }, [locked, unsupported, supportedArchs, setValue]);
 
   return (
     <Box sx={{ display: 'flex', width: '100%', flexDirection: 'column' }}>
@@ -61,6 +73,15 @@ export const CPUArchField: FC<CPUArchFieldProps> = ({ disabled, supportedArchs }
         dataTestId="cpu-architecture-field"
         disabled={disabled}
       />
+      {locked && unsupported && (
+        <Typography
+          role="alert"
+          data-testid="cpu-architecture-locked-error"
+          sx={{ fontSize: 11.5, lineHeight: '16px', color: (theme) => theme.palette.error[500] }}
+        >
+          {t('cpuArchLockedUnsupported')}
+        </Typography>
+      )}
     </Box>
   );
 };

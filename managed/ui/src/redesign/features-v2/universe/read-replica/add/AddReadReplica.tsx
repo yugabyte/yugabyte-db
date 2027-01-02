@@ -65,10 +65,11 @@ export const AddReadReplica: FC<AddRRProps> = (props) => {
   });
 
   const [addRRContext, addRRMethods] = addRRContextData;
-  const { activeStep, isEditPlacementOnly } = addRRContext;
+  // editAddsProvider follows the live Placement form (see RRRegionsAndAZ).
+  const { activeStep, isEditPlacementOnly, editAddsProvider } = addRRContext;
   const steps = useMemo(
-    () => getRRSteps(t, { editPlacementOnly: isEditPlacementOnly }),
-    [t, isEditPlacementOnly]
+    () => getRRSteps(t, { editPlacementOnly: isEditPlacementOnly, editAddsProvider }),
+    [t, isEditPlacementOnly, editAddsProvider]
   );
   const totalSubSteps = useMemo(
     () => steps.reduce((count, step) => count + step.subSteps.length, 0),
@@ -170,7 +171,7 @@ export const AddReadReplica: FC<AddRRProps> = (props) => {
                         {t('cancel', { keyPrefix: 'common' })}
                       </YBButton>
                       <Grid container alignItems="center" justifyContent="flex-end" spacing={2}>
-                        {!isEditPlacementOnly && (
+                        {(!isEditPlacementOnly || activeStep > 1) && (
                           <YBButton
                             onClick={() => {
                               currentStepRef.current?.onPrev();

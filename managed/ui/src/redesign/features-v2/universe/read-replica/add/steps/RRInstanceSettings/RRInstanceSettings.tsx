@@ -31,7 +31,19 @@ import {
 import { ENABLE_EBS_CONFIG_FIELD } from '@app/redesign/features-v2/universe/create-universe/fields/FieldNames';
 import { RRInstanceSettingsValidationSchema } from './ValidationSchema';
 import { useRuntimeConfigValues } from '@app/redesign/features-v2/universe/create-universe/helpers/utils';
-import { getClusterByType } from '@app/redesign/features-v2/universe/edit-universe/EditUniverseUtils';
+import {
+  getClusterByType,
+  getClusterProviderUuids
+} from '@app/redesign/features-v2/universe/edit-universe/EditUniverseUtils';
+import { getClusterPlacementClouds } from '@app/redesign/utils/universeUtils';
+import { useRRProviderRegions } from '../../useRRProviderRegions';
+import {
+  getPlacedProviderUuids,
+  getProvidersAddedByEdit,
+  usesPerProviderInstances
+} from '../../rrInstanceByProvider';
+import { useSubmitReadReplica } from '../../useSubmitReadReplica';
+import { RRMultiProviderInstanceSettings } from './RRMultiProviderInstanceSettings';
 import { ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { CloudType } from '@app/redesign/features/universe/universe-form/utils/dto';
 import { ProviderType } from '@app/redesign/features-v2/universe/create-universe/steps/general-settings/dtos';
@@ -59,7 +71,84 @@ export type RRInstanceSettingsProps = Partial<InstanceSettingProps> & {
   inheritPrimaryInstance: boolean;
 };
 
+/**
+ * Picks the per-provider step when usesPerProviderInstances says so (multi-provider UI on, and
+ * the primary uses provider_specs, the read replica spans providers, or it uses a provider the
+ * primary has no nodes on), or when an edit adds clouds; otherwise the single form below.
+ * Switching to the single form drops per-provider settings so the request doesn't send stale
+ * provider_specs.
+ */
 export const RRInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
+  const [rrContext, { saveInstanceByProvider }] = useContext(
+    AddRRContext
+  ) as unknown as AddRRContextMethods;
+  const { universeData, regionsAndAZ, instanceByProvider, isEditPlacementOnly } = rrContext;
+  const { providers, regions, isLoading, enableMultiProviderUi } =
+    useRRProviderRegions(universeData);
+  const { submit } = useSubmitReadReplica();
+  const primaryCluster = universeData
+    ? getClusterByType(universeData, ClusterSpecClusterType.PRIMARY)
+    : undefined;
+  const existingReadReplica = universeData
+    ? getClusterByType(universeData, ClusterSpecClusterType.ASYNC)
+    : undefined;
+  const placedProviderUuids = useMemo(
+    () => getPlacedProviderUuids(regionsAndAZ, regions),
+    [regionsAndAZ, regions]
+  );
+  // Editing reaches this step only when the placement adds clouds; only those need hardware.
+  const addedByEdit = useMemo(
+    () =>
+      isEditPlacementOnly ? getProvidersAddedByEdit(placedProviderUuids, existingReadReplica) : [],
+    [isEditPlacementOnly, placedProviderUuids, existingReadReplica]
+  );
+  const perProvider =
+    !isLoading &&
+    (addedByEdit.length > 0 ||
+      usesPerProviderInstances(
+        primaryCluster,
+        placedProviderUuids,
+        providers,
+        enableMultiProviderUi
+      ));
+
+  useEffect(() => {
+    if (!isLoading && !perProvider && instanceByProvider) {
+      saveInstanceByProvider(undefined);
+    }
+  }, [isLoading, perProvider, instanceByProvider, saveInstanceByProvider]);
+
+  if (isLoading) {
+    return (
+      <Box display="flex" alignItems="center" justifyContent="center" width="100%" py={4}>
+        <CircularProgress />
+      </Box>
+    );
+  }
+  return perProvider ? (
+    <RRMultiProviderInstanceSettings
+      ref={forwardRef}
+      placedProviderUuids={addedByEdit.length ? addedByEdit : placedProviderUuids}
+      providers={providers}
+      regions={regions}
+      edit={
+        addedByEdit.length && existingReadReplica
+          ? {
+              existingReadReplica,
+              onApply: (instances) =>
+                submit({ ...rrContext, instanceByProvider: instances }, regions)
+            }
+          : undefined
+      }
+    />
+  ) : (
+    <RRSingleProviderInstanceSettings ref={forwardRef} />
+  );
+});
+
+RRInstanceSettings.displayName = 'RRInstanceSettings';
+
+const RRSingleProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
   const [
     { instanceSettings, universeData, regionsAndAZ },
     { moveToNextPage, moveToPreviousPage, saveInstanceSettings, setActiveStep }
@@ -70,8 +159,12 @@ export const RRInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
   const totalNodes = regionsAndAZ ? sumReadReplicaNodeCounts(regionsAndAZ) : 0;
   const goToPlacementRegions = () => setActiveStep(AddReadReplicaSteps.REGIONS_AND_AZ);
 
-  const providerUuid = primaryCluster?.provider_spec.provider ?? '';
-  const providerCode = (primaryCluster?.placement_spec?.cloud_list[0].code ?? '') as CloudType;
+  // Reached for a single-provider primary with its read replica on that provider, or with the
+  // multi-provider UI off; either way it edits the primary's first provider.
+  const providerUuid = getClusterProviderUuids(primaryCluster)[0] ?? '';
+  const providerCode = (getClusterPlacementClouds(primaryCluster).find(
+    (cloud) => cloud.uuid === providerUuid
+  )?.code ?? '') as CloudType;
 
   const { data: providers, isLoading: isProvidersLoading } = useQuery(
     QUERY_KEY.getProvidersList,
@@ -269,4 +362,4 @@ export const RRInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
   );
 });
 
-RRInstanceSettings.displayName = 'RRInstanceSettings';
+RRSingleProviderInstanceSettings.displayName = 'RRSingleProviderInstanceSettings';

@@ -1,8 +1,13 @@
 import _ from 'lodash';
-import { ClusterSpec, UniverseRespResponse } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import {
+  ClusterSpec,
+  ClusterStorageSpec,
+  UniverseRespResponse
+} from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import type { DeviceInfo, K8NodeSpec } from '@app/redesign/features/universe/universe-form/utils/dto';
 import { StorageType } from '@app/redesign/helpers/dtos';
 import { EditUniverseTabs } from '../edit-universe/EditUniverseContext';
+import { getClusterProviderSpec } from '../edit-universe/EditUniverseUtils';
 import { getEditUniverseSettingsRoute } from '../edit-universe/editUniverseTabUtils';
 import type { RRInstanceSettingsProps } from './add/steps/RRInstanceSettings/RRInstanceSettings';
 
@@ -51,20 +56,14 @@ export function getK8TserverResourceFromNodeSpec(
   return { cpuCoreCount, memoryGib };
 }
 
-export function buildRRInstanceSettingsFromCluster(
-  cluster: ClusterSpec,
-  arch: RRInstanceSettingsProps['arch'],
-  inheritPrimaryInstance: boolean
-): RRInstanceSettingsProps {
-  const storageSpec = cluster.node_spec?.storage_spec;
+/** A storage_spec as instance-form fields, volume encryption included. */
+export function storageSpecToFormFields(storageSpec: ClusterStorageSpec | undefined): {
+  deviceInfo: DeviceInfo | null;
+  enableEbsVolumeEncryption: boolean;
+  ebsKmsConfigUUID: string | null;
+} {
   const cloudVolumeEncryption = storageSpec?.cloud_volume_encryption;
-  const k8 = getK8TserverResourceFromNodeSpec(cluster.node_spec);
   return {
-    inheritPrimaryInstance,
-    arch,
-    imageBundleUUID: cluster.provider_spec?.image_bundle_uuid ?? null,
-    instanceType: cluster.node_spec?.instance_type ?? null,
-    useSpotInstance: cluster.use_spot_instance ?? false,
     deviceInfo: storageSpec
       ? ({
           volumeSize: storageSpec.volume_size,
@@ -76,7 +75,23 @@ export function buildRRInstanceSettingsFromCluster(
         } satisfies DeviceInfo)
       : null,
     enableEbsVolumeEncryption: cloudVolumeEncryption?.enable_volume_encryption ?? false,
-    ebsKmsConfigUUID: cloudVolumeEncryption?.kms_config_uuid ?? null,
+    ebsKmsConfigUUID: cloudVolumeEncryption?.kms_config_uuid ?? null
+  };
+}
+
+export function buildRRInstanceSettingsFromCluster(
+  cluster: ClusterSpec,
+  arch: RRInstanceSettingsProps['arch'],
+  inheritPrimaryInstance: boolean
+): RRInstanceSettingsProps {
+  const k8 = getK8TserverResourceFromNodeSpec(cluster.node_spec);
+  return {
+    inheritPrimaryInstance,
+    arch,
+    imageBundleUUID: getClusterProviderSpec(cluster)?.image_bundle_uuid ?? null,
+    instanceType: cluster.node_spec?.instance_type ?? null,
+    useSpotInstance: cluster.use_spot_instance ?? false,
+    ...storageSpecToFormFields(cluster.node_spec?.storage_spec),
     ...(k8 ? { tserverK8SNodeResourceSpec: k8 } : {})
   };
 }

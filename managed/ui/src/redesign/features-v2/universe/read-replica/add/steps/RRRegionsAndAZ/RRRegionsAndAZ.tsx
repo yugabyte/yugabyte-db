@@ -1,16 +1,17 @@
 import {
   forwardRef,
+  useCallback,
   useContext,
   useEffect,
   useImperativeHandle,
   useMemo,
   useRef,
-  useState
+  useState,
+  type ReactNode
 } from 'react';
 import { useForm, FormProvider, useFieldArray, useWatch } from 'react-hook-form';
 import { yupResolver } from '@hookform/resolvers/yup';
 import { useTranslation, Trans } from 'react-i18next';
-import { useQuery } from 'react-query';
 import { isEqual, omit } from 'lodash';
 import { IconButton } from '@material-ui/core';
 import CloseRounded from '@app/redesign/assets/close-large.svg';
@@ -29,8 +30,12 @@ import {
   UniverseRespResponse
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { CloudType, Region } from '@app/redesign/features/universe/universe-form/utils/dto';
-import { api, QUERY_KEY } from '@app/redesign/features/universe/universe-form/utils/api';
 import { getClusterByType } from '../../../../edit-universe/EditUniverseUtils';
+import { getClusterPlacementClouds } from '@app/redesign/utils/universeUtils';
+import { ProviderGlyph } from '../../../../edit-universe/edit-provider/ProviderGlyph';
+import { UniverseProvider } from '../../../../edit-universe/edit-provider/providerEditUtils';
+import { useRRProviderRegions } from '../../useRRProviderRegions';
+import { getPlacedProviderUuids, getProvidersAddedByEdit } from '../../rrInstanceByProvider';
 import { RRBreadCrumbs } from '../../ReadReplicaBreadCrumbs';
 import {
   StepsRef,
@@ -48,7 +53,10 @@ import {
 import { RRRegionsAndAZValidationSchema } from './ValidationSchema';
 import { RRRegionCard } from './RRRegionCard';
 import { NodeInstanceDetails } from '@app/redesign/features-v2/universe/geo-partition/add/NodeInstanceDetails';
-import { sumReadReplicaNodeCounts } from '../../addReadReplicaClusterPayload';
+import {
+  sumReadReplicaNodeCounts,
+  sumReadReplicaNodeCountsByProvider
+} from '../../addReadReplicaClusterPayload';
 import { useSubmitReadReplica } from '../../useSubmitReadReplica';
 import { useYBToast } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 
@@ -96,9 +104,7 @@ export function getPrimaryMapPins(
 ): MapPin[] {
   if (!universeData) return [];
   const primary = getClusterByType(universeData, ClusterSpecClusterType.PRIMARY);
-  const regionList = (
-    primary?.placement_spec?.cloud_list?.[0] as { region_list?: { uuid?: string; name?: string }[] }
-  )?.region_list;
+  const regionList = getClusterPlacementClouds(primary).flatMap((cloud) => cloud.region_list ?? []);
   if (!regionList?.length) return [];
   const byUuid = new Map(providerRegions.map((r) => [r.uuid, r]));
   const out: MapPin[] = [];
@@ -116,12 +122,32 @@ export function getPrimaryMapPins(
   return out;
 }
 
+/** Map legend marker followed by the logos of the providers it covers. */
+export const LegendIcon = ({
+  marker,
+  codes
+}: {
+  marker: ReactNode;
+  codes: (string | undefined)[];
+}) => (
+  <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
+    {marker}
+    {[...new Set(codes.filter((c): c is string => !!c))].map((code) => (
+      <ProviderGlyph key={code} code={code} size={14} />
+    ))}
+  </Box>
+);
+
 function RRPlacementMap({
   universeData,
-  providerRegions
+  providerRegions,
+  providers = [],
+  isMultiProvider = false
 }: {
   universeData?: UniverseRespResponse;
   providerRegions: Region[];
+  providers?: UniverseProvider[];
+  isMultiProvider?: boolean;
 }) {
   const { t } = useTranslation('translation', { keyPrefix: 'readReplica.addRR' });
   const watchRegions = useWatch({ name: 'regions' }) as
@@ -209,12 +235,30 @@ function RRPlacementMap({
             [
               <MapLegendItem
                 key="primary-legend"
-                icon={<>{primaryIcon.normal}</>}
+                icon={
+                  <LegendIcon
+                    marker={primaryIcon.normal}
+                    codes={
+                      isMultiProvider ? providers.filter((p) => p.inUse).map((p) => p.code) : []
+                    }
+                  />
+                }
                 label={t('legendPrimaryCluster')}
               />,
               <MapLegendItem
                 key="rr-legend"
-                icon={<>{rrIcon.normal}</>}
+                icon={
+                  <LegendIcon
+                    marker={rrIcon.normal}
+                    codes={
+                      isMultiProvider
+                        ? (watchRegions ?? []).map(
+                            (row) => providers.find((p) => p.uuid === row?.providerUuid)?.code
+                          )
+                        : []
+                    }
+                  />
+                }
                 label={t('legendReadReplica')}
               />
             ] as any
@@ -240,7 +284,8 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
     moveToNextPage,
     moveToPreviousPage,
     saveRegionsAndAZSettings,
-    spliceRegionsAndAZBaseline
+    spliceRegionsAndAZBaseline,
+    setEditAddsProvider
   } = rrMethods;
 
   const { submit } = useSubmitReadReplica();
@@ -250,20 +295,27 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
 
   const [bannerVisible, setBannerVisible] = useState(true);
   const toast = useYBToast();
-  // Baseline is spliced on region remove; keep the open-time snapshot for change detection.
-  const initialPlacementRef = useRef(regionsAndAZBaseline);
+  // Baseline is spliced on region remove; compare against the open-time snapshot, which the
+  // context keeps unspliced because this step remounts after a visit to the Instance step.
+  const initialPlacementRef = useRef(rrContext.regionsAndAZInitial ?? regionsAndAZBaseline);
 
   const primaryCluster = universeData
     ? getClusterByType(universeData, ClusterSpecClusterType.PRIMARY)
     : undefined;
-  const providerUUID = primaryCluster?.provider_spec?.provider ?? '';
   const useDedicatedNodes = Boolean(primaryCluster?.node_spec?.dedicated_nodes);
-  const isK8s = primaryCluster?.placement_spec?.cloud_list?.[0]?.code === CloudType.kubernetes;
+  const isK8s = getClusterPlacementClouds(primaryCluster).some(
+    (cloud) => cloud.code === CloudType.kubernetes
+  );
 
-  const { data: regionsList = [], isLoading: isRegionsLoading } = useQuery(
-    [QUERY_KEY.getRegionsList, providerUUID],
-    () => api.getRegionsList(providerUUID),
-    { enabled: Boolean(providerUUID) }
+  const {
+    regions: regionsList,
+    providers,
+    isLoading: isRegionsLoading,
+    isMultiProvider
+  } = useRRProviderRegions(universeData);
+  const providerCodes = useMemo(
+    () => providers.map((p) => p.code).filter((c): c is string => !!c),
+    [providers]
   );
 
   const defaultValues = useMemo<RRRegionsAndAZFormValues>(
@@ -282,10 +334,36 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
   const { control, handleSubmit, reset } = methods;
 
   const watchedRegions = useWatch({ control, name: 'regions' });
+  const existingReadReplica = universeData
+    ? getClusterByType(universeData, ClusterSpecClusterType.ASYNC)
+    : undefined;
+  const addsProviderFor = useCallback(
+    (regions: RRRegionsAndAZFormValues['regions'] | undefined) =>
+      Boolean(isEditPlacementOnly) &&
+      getProvidersAddedByEdit(
+        getPlacedProviderUuids({ regions: regions ?? [] }, regionsList),
+        existingReadReplica
+      ).length > 0,
+    [isEditPlacementOnly, regionsList, existingReadReplica]
+  );
+  // The stepper and the Next button label follow the form as it stands, as Next does.
+  const liveAddsProvider = addsProviderFor(watchedRegions);
+  useEffect(() => {
+    if (Boolean(rrContext.editAddsProvider) !== liveAddsProvider) {
+      setEditAddsProvider(liveAddsProvider);
+    }
+  }, [liveAddsProvider, rrContext.editAddsProvider, setEditAddsProvider]);
   const totalPlacementNodes = useMemo(
     () => sumReadReplicaNodeCounts({ regions: watchedRegions ?? [] }),
     [watchedRegions]
   );
+  const nodesByProvider = useMemo(() => {
+    if (!isMultiProvider) return [];
+    const counts = sumReadReplicaNodeCountsByProvider({ regions: watchedRegions ?? [] });
+    return providers
+      .map((provider) => ({ provider, count: counts.get(provider.uuid) ?? 0 }))
+      .filter(({ count }) => count > 0);
+  }, [isMultiProvider, providers, watchedRegions]);
 
   const {
     fields: regionFields,
@@ -319,8 +397,17 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
           }
           saveRegionsAndAZSettings(data);
           if (isEditPlacementOnly) {
-            // Placement-only edit: submit from this page using fresh form data (context update is async).
-            return submit({ ...rrContext, regionsAndAZ: data }, regionsList as Region[]);
+            // A new cloud needs hardware, so the edit goes on to the Instance step.
+            if (addsProviderFor(data.regions)) {
+              moveToNextPage();
+              return;
+            }
+            // Placement-only edit: submit from this page using fresh form data (context update is
+            // async). Per-provider settings from a visit to the Instance step no longer apply.
+            return submit(
+              { ...rrContext, regionsAndAZ: data, instanceByProvider: undefined },
+              regionsList
+            );
           }
           moveToNextPage();
         })();
@@ -338,6 +425,7 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
       submit,
       rrContext,
       regionsList,
+      addsProviderFor,
       toast,
       t
     ]
@@ -404,7 +492,9 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
                   <RRRegionCard
                     key={field.id}
                     regionIndex={index}
-                    regionsList={regionsList as Region[]}
+                    regionsList={regionsList}
+                    isMultiProvider={isMultiProvider}
+                    providerCodes={providerCodes}
                     baselineRegion={regionsAndAZBaseline?.regions?.[index]}
                     allowAzUndo={Boolean(readReplicaPlacementFromUniverse)}
                     useDedicatedNodes={useDedicatedNodes}
@@ -459,6 +549,43 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
                   >
                     {totalPlacementNodes}
                   </Typography>
+                  {nodesByProvider.length > 0 && (
+                    <Box
+                      sx={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 1,
+                        pl: 1.5,
+                        ml: 0.5,
+                        borderLeft: (theme) => `1px solid ${theme.palette.grey[300]}`
+                      }}
+                      data-testid="rr-total-nodes-by-provider"
+                    >
+                      {nodesByProvider.map(({ provider, count }, idx) => (
+                        <Box
+                          key={provider.uuid}
+                          component="span"
+                          sx={{ display: 'inline-flex', alignItems: 'center', gap: 1 }}
+                        >
+                          {idx > 0 && (
+                            <Typography
+                              component="span"
+                              sx={{ fontSize: '11.5px', color: 'grey.600' }}
+                            >
+                              +
+                            </Typography>
+                          )}
+                          <ProviderGlyph code={provider.code} />
+                          <Typography
+                            component="span"
+                            sx={{ fontSize: '13px', fontWeight: 600, color: 'grey.600' }}
+                          >
+                            {count}
+                          </Typography>
+                        </Box>
+                      ))}
+                    </Box>
+                  )}
                 </Box>
               ) : null}
               <Box>
@@ -466,9 +593,7 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
                   variant="secondary"
                   size="large"
                   startIcon={<AddIcon />}
-                  disabled={
-                    !regionsList.length || regionFields.length >= (regionsList as Region[]).length
-                  }
+                  disabled={!regionsList.length || regionFields.length >= regionsList.length}
                   onClick={() =>
                     appendRegion(
                       getEmptyRRPlacementRegion(isEditPlacementOnly ? { isNew: true } : undefined)
@@ -481,7 +606,12 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
               </Box>
             </Box>
           </StyledOuterPanel>
-          <RRPlacementMap universeData={universeData} providerRegions={regionsList as Region[]} />
+          <RRPlacementMap
+            universeData={universeData}
+            providerRegions={regionsList}
+            providers={providers}
+            isMultiProvider={isMultiProvider}
+          />
         </Box>
       </Box>
     </FormProvider>

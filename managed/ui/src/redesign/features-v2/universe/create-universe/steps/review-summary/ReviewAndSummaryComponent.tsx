@@ -1,4 +1,4 @@
-import React, { FC, useMemo } from 'react';
+import React, { FC, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   MapLegend,
@@ -56,7 +56,16 @@ interface ReviewAndSummaryComponentProps {
   mapMarkers?: ReviewMapMarker[];
   /** When set, replaces the default single-item map legend. */
   mapLegendItems?: React.ReactNode[];
+  /** Cost per provider, shown in a collapsible row under the total. */
+  providerBreakdown?: ReviewProviderCost[];
 }
+
+export type ReviewProviderCost = {
+  key: string;
+  label: React.ReactNode;
+  dailyCost: string;
+  monthlyCost: string;
+};
 
 const StyledPanel = styled('div')(({ theme }) => ({
   borderRadius: '8px',
@@ -119,6 +128,28 @@ const StyledValueCell = styled('td')(() => ({
   textAlign: 'right'
 }));
 
+const StyledBreakdownToggle = styled('button')(({ theme }) => ({
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: '8px',
+  background: 'none',
+  border: 'none',
+  padding: 0,
+  cursor: 'pointer',
+  fontFamily: 'inherit',
+  fontSize: '13px',
+  lineHeight: '20px',
+  color: theme.palette.grey[600]
+}));
+
+const StyledBreakdownCell = styled('td')(({ theme }) => ({
+  padding: '0 24px 16px 24px',
+  textAlign: 'right',
+  fontSize: '13px',
+  lineHeight: '20px',
+  color: theme.palette.grey[900]
+}));
+
 const StyledTable = styled('table')(() => ({
   width: '720px',
   tableLayout: 'fixed'
@@ -157,9 +188,11 @@ export const ReviewAndSummaryComponent: FC<ReviewAndSummaryComponentProps> = ({
   mapLegendLabel = 'Region',
   mapsDataTestId = 'yb-maps-review-and-summary',
   mapMarkers,
-  mapLegendItems
+  mapLegendItems,
+  providerBreakdown
 }) => {
   const { t } = useTranslation('translation', { keyPrefix: summaryTranslationKeyPrefix });
+  const [showBreakdown, setShowBreakdown] = useState(false);
   const icon = useGetMapIcons({ type: MarkerType.REGION_SELECTED });
 
   const resolvedMarkers: ReviewMapMarker[] = useMemo(() => {
@@ -260,6 +293,35 @@ export const ReviewAndSummaryComponent: FC<ReviewAndSummaryComponentProps> = ({
               <StyledHead style={{ fontWeight: 'bold' }}>${totalDailyCost}</StyledHead>
               <StyledHead style={{ fontWeight: 'bold' }}>${totalMonthlyCost}</StyledHead>
             </tr>
+            {!!providerBreakdown?.length && (
+              <tr>
+                <td colSpan={3} style={{ padding: '0 24px 24px 24px' }}>
+                  <StyledBreakdownToggle
+                    type="button"
+                    aria-expanded={showBreakdown}
+                    onClick={() => setShowBreakdown((v) => !v)}
+                    data-testid="review-breakdown-by-providers"
+                  >
+                    <span aria-hidden style={{ width: '12px' }}>
+                      {showBreakdown ? '\u2212' : '+'}
+                    </span>
+                    {t('breakdownByProviders')}
+                  </StyledBreakdownToggle>
+                </td>
+              </tr>
+            )}
+            {showBreakdown &&
+              providerBreakdown?.map((row) => (
+                <tr key={row.key} data-testid={`review-provider-cost-${row.key}`}>
+                  <StyledBreakdownCell style={{ textAlign: 'left', paddingLeft: '44px' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                      {row.label}
+                    </span>
+                  </StyledBreakdownCell>
+                  <StyledBreakdownCell>${row.dailyCost}</StyledBreakdownCell>
+                  <StyledBreakdownCell>${row.monthlyCost}</StyledBreakdownCell>
+                </tr>
+              ))}
           </tfoot>
         </StyledTable>
       </StyledPanel>
