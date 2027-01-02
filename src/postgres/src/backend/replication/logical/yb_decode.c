@@ -30,6 +30,8 @@
 #include "access/xact.h"
 #include "catalog/yb_type.h"
 #include "pg_yb_utils.h"
+#include "replication/logical.h"
+#include "replication/origin.h"
 #include "replication/walsender_private.h"
 #include "replication/yb_decode.h"
 #include "replication/yb_virtual_wal_client.h"
@@ -47,6 +49,7 @@ static void YBDecodeInsert(LogicalDecodingContext *ctx, XLogReaderState *record)
 static void YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record);
 static void YBDecodeDelete(LogicalDecodingContext *ctx, XLogReaderState *record);
 static void YBDecodeCommit(LogicalDecodingContext *ctx, XLogReaderState *record);
+static bool YbFilterByOrigin(LogicalDecodingContext *ctx, ReplOriginId origin_id);
 
 static int	YBFindAttributeIndexInDescriptor(Relation relation, TupleDesc tupdesc,
 											 const YbcPgDatumMessage *col);
@@ -241,12 +244,16 @@ static void
 YBDecodeInsert(LogicalDecodingContext *ctx, XLogReaderState *record)
 {
 	const YbVirtualWalRecord *yb_record = record->yb_virtual_wal_record;
-	ReorderBufferChange *change = ReorderBufferAllocChange(ctx->reorder);
+	ReorderBufferChange *change;
 	HeapTuple	tuple;
 	HeapTuple	tuple_buf;
 
 	Assert(ctx->reader->ReadRecPtr == yb_record->lsn);
 
+	if (YbFilterByOrigin(ctx, yb_record->xrepl_origin_id))
+		return;
+
+	change = ReorderBufferAllocChange(ctx->reorder);
 	change->action = REORDER_BUFFER_CHANGE_INSERT;
 	change->origin_id = yb_record->xrepl_origin_id;
 
@@ -295,7 +302,7 @@ static void
 YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record)
 {
 	const YbVirtualWalRecord *yb_record = record->yb_virtual_wal_record;
-	ReorderBufferChange *change = ReorderBufferAllocChange(ctx->reorder);
+	ReorderBufferChange *change;
 	Relation	relation;
 	TupleDesc	tupdesc;
 	int			nattrs;
@@ -308,6 +315,10 @@ YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record)
 	bool		needs_before_op;
 	MemoryContext old_context;
 
+	if (YbFilterByOrigin(ctx, yb_record->xrepl_origin_id))
+		return;
+
+	change = ReorderBufferAllocChange(ctx->reorder);
 	change->action = REORDER_BUFFER_CHANGE_UPDATE;
 	change->lsn = yb_record->lsn;
 	change->origin_id = yb_record->xrepl_origin_id;
@@ -458,12 +469,16 @@ static void
 YBDecodeDelete(LogicalDecodingContext *ctx, XLogReaderState *record)
 {
 	const YbVirtualWalRecord *yb_record = record->yb_virtual_wal_record;
-	ReorderBufferChange *change = ReorderBufferAllocChange(ctx->reorder);
+	ReorderBufferChange *change;
 	HeapTuple	tuple;
 	HeapTuple	tuple_buf;
 
 	Assert(ctx->reader->ReadRecPtr == yb_record->lsn);
 
+	if (YbFilterByOrigin(ctx, yb_record->xrepl_origin_id))
+		return;
+
+	change = ReorderBufferAllocChange(ctx->reorder);
 	change->action = REORDER_BUFFER_CHANGE_DELETE;
 	change->origin_id = yb_record->xrepl_origin_id;
 
@@ -498,6 +513,7 @@ YBDecodeCommit(LogicalDecodingContext *ctx, XLogReaderState *record)
 	XLogRecPtr	commit_lsn = yb_record->lsn;
 	XLogRecPtr	end_lsn = yb_record->lsn + 1;
 	XLogRecPtr	origin_lsn = yb_record->lsn;
+	ReplOriginId origin_id = yb_record->xrepl_origin_id;
 
 	/*
 	 * Skip the records which the client hasn't asked for. Simpler version of a
@@ -546,16 +562,26 @@ YBDecodeCommit(LogicalDecodingContext *ctx, XLogReaderState *record)
 	}
 
 	/*
-	 * A transaction with no changes to decode, such as a catalog transaction
-	 * shipped with transactional DDL that touches no published table, never
-	 * reaches the output plugin.
+	 * Unlike DecodeTXNNeedSkip in decode.c, don't drop the whole transaction
+	 * for its origin. The virtual WAL merges transactions with the same commit
+	 * time, and the COMMIT carries the origin of only one of them, so the
+	 * changes left here can be local ones. Don't label them with an origin that
+	 * the client asked to leave out.
+	 */
+	if (YbFilterByOrigin(ctx, origin_id))
+		origin_id = InvalidReplOriginId;
+
+	/*
+	 * A transaction with no changes to decode never reaches the output plugin.
+	 * Examples are a catalog transaction shipped with transactional DDL that
+	 * touches no published table, and one whose changes were all filtered out
+	 * by origin.
 	 */
 	if (am_walsender && !YBReorderBufferHasTXN(ctx->reorder, yb_record->xid))
 		YBCTrackSkippedTransaction(yb_record->xid);
 
 	ReorderBufferCommit(ctx->reorder, yb_record->xid, commit_lsn, end_lsn,
-						yb_record->commit_time, yb_record->xrepl_origin_id,
-						origin_lsn);
+						yb_record->commit_time, origin_id, origin_lsn);
 
 	ctx->yb_inval_catalog_on_decode_commit = false;
 
@@ -563,6 +589,23 @@ YBDecodeCommit(LogicalDecodingContext *ctx, XLogReaderState *record)
 		 "Successfully streamed transaction: %d with commit_lsn: " UINT64_FORMAT " and "
 		 "end_lsn: " UINT64_FORMAT "",
 		 yb_record->xid, commit_lsn, end_lsn);
+}
+
+/*
+ * YB version of the FilterByOrigin function from decode.c
+ *
+ * Call it before anything of the change reaches the reorderbuffer, so that a
+ * transaction left with no changes is recognized as such in YBDecodeCommit. DDL
+ * and publication refresh markers must not be filtered: later changes of any
+ * origin depend on the invalidations they carry.
+ */
+static bool
+YbFilterByOrigin(LogicalDecodingContext *ctx, ReplOriginId origin_id)
+{
+	if (ctx->callbacks.filter_by_origin_cb == NULL)
+		return false;
+
+	return filter_by_origin_cb_wrapper(ctx, origin_id);
 }
 
 HeapTuple
