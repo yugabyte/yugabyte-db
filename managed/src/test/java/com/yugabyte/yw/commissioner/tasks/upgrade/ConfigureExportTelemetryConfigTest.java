@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -19,6 +20,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
+import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.export.TelemetryConfig;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
@@ -26,15 +28,19 @@ import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.ExportTelemetryConfigParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.ExportTelemetryConfig;
 import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
+import com.yugabyte.yw.models.helpers.exporters.metrics.UniverseMetricsExporterConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.YSQLQueryLogConfig;
+import java.util.List;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -230,6 +236,64 @@ public class ConfigureExportTelemetryConfigTest extends UpgradeTaskTest {
     assertTrue(
         taskInfo.getSubTasks().stream()
             .noneMatch(t -> t.getTaskType() == TaskType.SetFlagInMemory));
+  }
+
+  private TelemetryConfig dataDogMetricsExport() {
+    UniverseMetricsExporterConfig exporterConfig = new UniverseMetricsExporterConfig();
+    exporterConfig.setExporterUuid(saveDataDogTelemetryProvider().getUuid());
+    MetricsExportConfig metricsExportConfig = new MetricsExportConfig();
+    metricsExportConfig.setUniverseMetricsExporterConfig(List.of(exporterConfig));
+    return TelemetryConfig.builder().metricsExportConfig(metricsExportConfig).build();
+  }
+
+  private List<Boolean> undoOnStartFailure(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.ManageOtelCollector)
+        .map(t -> t.getTaskParams().path("undoOnStartFailure").asBoolean())
+        .collect(Collectors.toList());
+  }
+
+  // No export is saved, so no collector ran before this task: node agent may undo a failed start.
+  @Test
+  public void testFirstEnableAsksForUndoOnStartFailure() {
+    TaskInfo taskInfo = submitTask(dataDogMetricsExport(), UpgradeOption.NON_RESTART_UPGRADE);
+
+    List<Boolean> undo = undoOnStartFailure(taskInfo);
+    assertFalse(undo.isEmpty());
+    assertTrue(undo.stream().allMatch(b -> b));
+  }
+
+  // With an export saved, a collector already runs on the nodes, so a failed start is not undone.
+  @Test
+  public void testChangeOfSavedExportDoesNotAskForUndo() {
+    ExportTelemetryConfig row =
+        ExportTelemetryConfig.getForUniverse(defaultUniverse.getUniverseUUID()).get();
+    row.setTelemetryConfig(dataDogMetricsExport());
+    row.save();
+
+    TaskInfo taskInfo = submitTask(dataDogMetricsExport(), UpgradeOption.NON_RESTART_UPGRADE);
+
+    List<Boolean> undo = undoOnStartFailure(taskInfo);
+    assertFalse(undo.isEmpty());
+    assertTrue(undo.stream().noneMatch(b -> b));
+  }
+
+  // The Aeon pipeline already runs a collector with no export saved, so its failed start must not
+  // tear down the Aeon config and key.
+  @Test
+  public void testAeonPipelineDoesNotAskForUndo() {
+    AeonIntegration integration = ModelFactory.createAeonIntegration(defaultCustomer.getUuid());
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getUniverseDetails().setAeonIntegrationUuid(integration.getUuid()),
+            false);
+
+    TaskInfo taskInfo = submitTask(dataDogMetricsExport(), UpgradeOption.NON_RESTART_UPGRADE);
+
+    List<Boolean> undo = undoOnStartFailure(taskInfo);
+    assertFalse(undo.isEmpty());
+    assertTrue(undo.stream().noneMatch(b -> b));
   }
 
   @Test

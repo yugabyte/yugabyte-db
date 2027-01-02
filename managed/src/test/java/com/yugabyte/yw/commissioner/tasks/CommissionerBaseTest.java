@@ -1825,8 +1825,8 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     assertTrue(firstRefresh > lastOther);
   }
 
-  // Turns on metrics export to a DataDog provider, so tasks plan ManageOtelCollector subtasks.
-  protected Universe enableMetricsExport(UUID universeUUID) {
+  // Saves a DataDog telemetry provider for the default customer.
+  protected TelemetryProvider saveDataDogTelemetryProvider() {
     DataDogConfig ddConfig = new DataDogConfig();
     ddConfig.setType(ProviderType.DATA_DOG);
     ddConfig.setSite("datadoghq.com");
@@ -1834,10 +1834,16 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     TelemetryProvider telemetryProvider = new TelemetryProvider();
     telemetryProvider.setUuid(UUID.randomUUID());
     telemetryProvider.setCustomerUUID(defaultCustomer.getUuid());
-    telemetryProvider.setName("dd-tp");
+    telemetryProvider.setName("dd-tp-" + telemetryProvider.getUuid());
     telemetryProvider.setConfig(ddConfig);
     telemetryProvider.setTags(Map.of());
     telemetryProvider.save();
+    return telemetryProvider;
+  }
+
+  // Turns on metrics export to a DataDog provider, so tasks plan ManageOtelCollector subtasks.
+  protected Universe enableMetricsExport(UUID universeUUID) {
+    TelemetryProvider telemetryProvider = saveDataDogTelemetryProvider();
     Universe universe =
         Universe.saveDetails(
             universeUUID,

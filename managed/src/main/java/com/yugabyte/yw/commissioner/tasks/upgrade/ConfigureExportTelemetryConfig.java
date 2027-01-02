@@ -9,6 +9,8 @@ import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.SetFlagInMemory;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.forms.ExportTelemetryConfigParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -29,6 +31,9 @@ import lombok.extern.slf4j.Slf4j;
 @EqualsAndHashCode(callSuper = false)
 @ITask.Retryable
 public class ConfigureExportTelemetryConfig extends UpgradeTaskBase {
+
+  // Set once per run from isFirstEnable, before the node subtasks are built.
+  private boolean undoOnStartFailure;
 
   @Inject
   protected ConfigureExportTelemetryConfig(BaseTaskDependencies baseTaskDependencies) {
@@ -66,6 +71,7 @@ public class ConfigureExportTelemetryConfig extends UpgradeTaskBase {
           List<UniverseDefinitionTaskParams.Cluster> curClusters =
               universe.getUniverseDetails().clusters;
           MastersAndTservers mastersAndTservers = getNodesToBeRestarted();
+          undoOnStartFailure = isFirstEnable(universe);
 
           // Run OTEL on all nodes (masters and tservers) per cluster.
           for (UniverseDefinitionTaskParams.Cluster curCluster : curClusters) {
@@ -176,7 +182,18 @@ public class ConfigureExportTelemetryConfig extends UpgradeTaskBase {
                 nodeDetails,
                 ServerType.TSERVER,
                 universe.getCluster(nodeDetails.placementUuid),
-                universe.getUniverseDetails().clusters));
+                universe.getUniverseDetails().clusters),
+        false /* ignoreErrors */,
+        undoOnStartFailure);
+  }
+
+  // No collector is expected yet (no saved export, no Aeon pipeline), so one that fails to start
+  // can be torn down. The config is saved after the node subtasks, so this covers earlier tries
+  // that failed on the nodes.
+  private boolean isFirstEnable(Universe universe) {
+    return OtelCollectorUtil.isAnyExportEnabledInUniverse(taskParams().getTelemetryConfig())
+        && !getInstanceOf(OtelCollectorConfigGenerator.class)
+            .needsCollector(universe, OtelCollectorUtil.getCurrentTelemetryConfig(universe));
   }
 
   protected void createUpdateConfigurationFileTask(

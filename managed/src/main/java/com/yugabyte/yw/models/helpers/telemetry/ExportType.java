@@ -1,5 +1,7 @@
 package com.yugabyte.yw.models.helpers.telemetry;
 
+import java.util.Collection;
+
 public enum ExportType {
   // Constructor args: (requiresDbRestart, supportedOnKubernetes).
   //
@@ -36,6 +38,13 @@ public enum ExportType {
   /** Whether changing this section requires restarting the yb-master/yb-tserver processes. */
   public boolean requiresDbRestart() {
     return requiresDbRestart;
+  }
+
+  /** Whether a change to these sections can skip the DB restart. No known change means no. */
+  public static boolean canSkipDbRestart(Collection<ExportType> modified) {
+    return modified != null
+        && !modified.isEmpty()
+        && modified.stream().noneMatch(ExportType::requiresDbRestart);
   }
 
   /**

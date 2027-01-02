@@ -3172,6 +3172,24 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       TelemetryConfig telemetryConfig,
       Function<NodeDetails, Map<String, String>> nodeToGflags,
       boolean ignoreErrors) {
+    createManageOtelCollectorTasks(
+        userIntent,
+        nodes,
+        installOtelCollector,
+        telemetryConfig,
+        nodeToGflags,
+        ignoreErrors,
+        false /* undoOnStartFailure */);
+  }
+
+  protected void createManageOtelCollectorTasks(
+      UniverseDefinitionTaskParams.UserIntent userIntent,
+      List<NodeDetails> nodes,
+      boolean installOtelCollector,
+      TelemetryConfig telemetryConfig,
+      Function<NodeDetails, Map<String, String>> nodeToGflags,
+      boolean ignoreErrors,
+      boolean undoOnStartFailure) {
     // If the node list is empty, we don't need to do anything.
     if (nodes.isEmpty()) {
       return;
@@ -3194,6 +3212,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       params.deviceInfo = userIntent.evaluateDeviceInfoForNode(node);
       params.gflags = nodeToGflags.apply(node);
       params.ignoreErrors = ignoreErrors;
+      params.undoOnStartFailure = undoOnStartFailure;
 
       ManageOtelCollector task = createTask(ManageOtelCollector.class);
       task.initialize(params);

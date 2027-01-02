@@ -1422,6 +1422,10 @@ public class UpgradeUniverseHandler {
     // state for all sections (null section == disabled), so we diff it against the currently
     // stored config rather than infer from the request alone.
     List<ExportType> modifiedExportTypes = computeModifiedExportTypes(params, universe);
+    // A disable after failed export tasks has no diff; the caller sets what it undoes.
+    if (modifiedExportTypes.isEmpty() && params.getModifiedExportTypes() != null) {
+      modifiedExportTypes = params.getModifiedExportTypes();
+    }
     params.setModifiedExportTypes(modifiedExportTypes);
     boolean isKubernetes = Util.isKubernetesBasedUniverse(universe);
     // Collector-only fast path: when every changed section is handled entirely by the otel
@@ -1432,8 +1436,7 @@ public class UpgradeUniverseHandler {
     // a sidecar container that may require a pod roll (handled when master logs land on K8s).
     if (!isKubernetes
         && !params.isUpgradeOptionExplicitlySet()
-        && !modifiedExportTypes.isEmpty()
-        && modifiedExportTypes.stream().noneMatch(ExportType::requiresDbRestart)) {
+        && ExportType.canSkipDbRestart(modifiedExportTypes)) {
       params.upgradeOption = UpgradeTaskParams.UpgradeOption.NON_RESTART_UPGRADE;
     }
     params.verifyParams(universe, true);
