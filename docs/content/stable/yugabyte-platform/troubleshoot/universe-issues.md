@@ -703,7 +703,7 @@ Service(s) MASTER, TSERVER are not alive on node n1 (IP: 10.0.0.5)
 
 1. On the node (or via the YugabyteDB Anywhere UI), verify `yb-master`, `yb-tserver`, and node-agent services are running.
 1. Review the universe **Nodes** tab and node logs; fix crash loops or port conflicts.
-1. Retry the operation after processes are healthy.
+1. After processes are healthy, submit the operation again.
 
 **Disable**
 
@@ -802,7 +802,7 @@ Node n1 has insufficient free disk space on data dir /mnt/d0: required 322122547
 
 1. Free disk space on the data volume or expand the disk.
 1. Confirm `data_dir` and mount layout match universe configuration.
-1. Retry the task that triggered the pre-check.
+1. Submit the operation that triggered the pre-check again.
 
 **Disable**
 
@@ -835,7 +835,7 @@ Duplicate instances found for node myuniverse-n1 in universe <uuid>: [{id=i-abc1
 
 1. In the cloud console, find instances matching the node name from the error (on AWS, search by the `Name` tag).
 1. Compare `private_ip` values against the universe **Nodes** tab to identify the orphan.
-1. Terminate or delete the extra instance, then retry the operation.
+1. Terminate or delete the extra instance, then submit the operation again.
 
 **Disable**
 

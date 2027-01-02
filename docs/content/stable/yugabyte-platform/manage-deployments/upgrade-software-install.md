@@ -124,6 +124,10 @@ If you are satisfied with the upgrade:
 
 If you aren't satisfied with an upgrade, you can roll back to the version that was previously installed.
 
+{{< note title="Operator-managed universes" >}}
+You can't roll back an upgrade on a universe that the [YugabyteDB Kubernetes Operator](../../anywhere-automation/yb-kubernetes-operator/) manages. To change an operator-managed universe, update its custom resource instead. (In v2026.2.0, **Roll Back Upgrade** is still shown for these universes, but the rollback fails with a 403 error.)
+{{< /note >}}
+
 To roll back an upgrade, do the following:
 
 1. Navigate to **Universes** and select your universe.
