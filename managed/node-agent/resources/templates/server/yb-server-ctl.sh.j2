@@ -218,13 +218,22 @@ hard_kill_postgres() {
   done
 }
 
-check_systemd_service_status() {
-  if [ "$SYSTEMD_OPTION" == "True" ]; then
-    return 1
-  else
-    return 0
-  fi
+# Returns 0 if systemd manages this node's YB processes. Node agent renders SYSTEMD_OPTION true: it
+# starts and stops every server through systemd, whatever the universe's useSystemd says.
+is_systemd_install() {
+  [[ "$(echo "$SYSTEMD_OPTION" | tr '[:upper:]' '[:lower:]')" == "true" ]]
+}
 
+# Starts yb-<arg1> through systemd: its user unit when there is one, else the system unit, as node
+# agent picks them (module/systemd.go). Cron sets no XDG_RUNTIME_DIR, which systemctl --user needs.
+start_systemd_unit() {
+  local unit="yb-$1.service" home
+  home=$(getent passwd "$(id -un)" | cut -d: -f6)
+  if [[ -f "$home/.config/systemd/user/$unit" ]]; then
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user start "$unit"
+  else
+    sudo -n systemctl start "$unit"
+  fi
 }
 
 
@@ -289,17 +298,22 @@ case "$daemon" in
     print_help
     exit 1
 esac
-case "$command" in
-  create|start|stop|status|cron-check)
-    # We just check if yb-master yb-tserver is enabled in systemd mode.
-    check_systemd_service_status()
-    if [ $? -eq 1 ]; then
+# Only yb-controller is guarded. A configure re-renders this script without restarting master or
+# tserver, and on a universe an older YBA started from cron they may still run outside systemd,
+# with only their cron entries to restart them.
+if [[ "$daemon" == "controller" ]] && is_systemd_install; then
+  case "$command" in
+    create|start|stop|status)
+      # A start runs a second copy next to the systemd one (both used to share its port). A stop
+      # or status can't see systemd's copy: the unit writes no PID file, so a stop would exit 0
+      # with the service still up, or signal a stale PID, and a status would report it down.
       echo "Systemd installation detected."
       echo "This node uses systemd to manage the yugabyte services."
       echo "Please use systemctl commands instead."
       exit 1
-    fi
-esac
+    ;;
+  esac
+fi
 
 daemon_home="{{ yb_home_dir }}/$daemon"
 daemon_logs_dir="$daemon_home/logs"
@@ -358,9 +372,22 @@ case "$command" in
   # As a result, this means that the cron should try to start the process only if the pid file
   # exists and the process is down. Therefore, if this check sees that we don't have a pid file, it
   # should just return 0 indicating to the cron that all is well.
-    yb_status=$(check_running)
+    # On a dead PID, check_running's set -e stops it at kill -0 with no output: take its status.
+    yb_status=$(check_running) || yb_status=$?
     if [[ $yb_status -eq $NO_PID_FILE ]]; then
       exit 0
+    fi
+    if [[ $yb_status -ne 0 && "$daemon" == "controller" ]] && is_systemd_install; then
+      # YBA writes a "cron-check || start" entry for useSystemd=false universes
+      # (YbcUpgrade.checkCronStatus), and an older YBA may have started this node's YBC from cron,
+      # outside systemd. That YBC has died, and the entry's start is refused above, so start the
+      # unit instead: a no-op if systemd's copy runs. Keep the PID file until it succeeds, so cron
+      # retries; without it, cron-check passes from then on.
+      if start_systemd_unit "$daemon"; then
+        rm -f "${daemon_pid_file}"
+        exit 0
+      fi
+      exit 1
     fi
     exit $yb_status
   ;;

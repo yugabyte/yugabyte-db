@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
@@ -17,8 +18,11 @@ import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.ShellProcessContext;
+import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
+import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper;
+import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper.ExtraYbcProcessException;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -348,6 +352,7 @@ public class YbcUpgrade {
       setYBCUpgradeProcess(universeUUID);
     }
 
+    ExtraYbcProcessException extraYbc = null;
     for (NodeDetails node : universe.getNodes()) {
       if (isMasterOnlyNode(node)) {
         continue;
@@ -361,7 +366,20 @@ public class YbcUpgrade {
             universe.getUniverseUUID(),
             e);
         failedYBCUpgradeUniverseSet.add(universeUUID);
+        if (e instanceof ExtraYbcProcessException extra) {
+          if (extraYbc == null) {
+            extraYbc = extra;
+          } else {
+            extraYbc.addSuppressed(extra);
+          }
+        }
       }
+    }
+    // UpgradeYbc sees only what its poll of the YBC port finds, which may be the new copy of a
+    // pair, so rethrow a stray YBC. Other node failures stay caught: with validateOnlyLiveNodes it
+    // must tolerate the nodes that are down.
+    if (extraYbc != null) {
+      throw extraYbc;
     }
   }
 
@@ -505,13 +523,17 @@ public class YbcUpgrade {
               node,
               ybcServerControlParams("stop" /* command */, universe, node, ybcVersion)),
           NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
-      nodeAgentClient.runServerControl(
-          nodeAgent,
-          nodeAgentRpcPayload.setupServerControlBits(
-              universe,
-              node,
-              ybcServerControlParams("start" /* command */, universe, node, ybcVersion)),
-          NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+      killAllThenStart(
+          () -> stopLeftoverYbcProcesses(universe, node),
+          () ->
+              nodeAgentClient.runServerControl(
+                  nodeAgent,
+                  nodeAgentRpcPayload.setupServerControlBits(
+                      universe,
+                      node,
+                      ybcServerControlParams("start" /* command */, universe, node, ybcVersion)),
+                  NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER));
+      waitForSingleYbcProcess(universe, node);
     } else {
       nodeManager.nodeCommand(NodeManager.NodeCommandType.Configure, params).processErrors();
       nodeManager
@@ -519,12 +541,62 @@ public class YbcUpgrade {
               NodeManager.NodeCommandType.Control,
               ybcServerControlParams("stop" /* command */, universe, node, ybcVersion))
           .processErrors();
+      // No stray-YBC cleanup here: this path runs for local-provider nodes, which share one host
+      // (YbcProcessHelper.canRunOnNode).
       nodeManager
           .nodeCommand(
               NodeManager.NodeCommandType.Control,
               ybcServerControlParams("start" /* command */, universe, node, ybcVersion))
           .processErrors();
     }
+  }
+
+  /**
+   * Runs the kill-all, then the start even if the kill-all failed, so a failed command can't leave
+   * the node without YBC. The kill-all's error still fails the node, with the start's attached when
+   * that fails too: it names the surviving PIDs and what to do.
+   */
+  @VisibleForTesting
+  static void killAllThenStart(Runnable killAll, Runnable start) {
+    try {
+      killAll.run();
+    } catch (RuntimeException e) {
+      try {
+        start.run();
+      } catch (RuntimeException startError) {
+        e.addSuppressed(startError);
+      }
+      throw e;
+    }
+    start.run();
+  }
+
+  /**
+   * Stops any yb-controller-server still running after the supervisor's stop, which reaches only
+   * the unit's cgroup or the PID-file process. A leftover old YBC would otherwise keep running next
+   * to the new one, and the version poll and backups would reach either.
+   */
+  private void stopLeftoverYbcProcesses(Universe universe, NodeDetails node) {
+    if (!YbcProcessHelper.canRunOnNode(universe, node)) {
+      return;
+    }
+    ShellResponse response =
+        nodeUniverseManager.runCommand(
+            NodeUniverseContext.of(universe, node, YbcProcessHelper.shellContext()),
+            YbcProcessHelper.killAllCommand(nodeUniverseManager.getYbHomeDir(node, universe)));
+    YbcProcessHelper.checkKillAll(node, response);
+  }
+
+  /** Fails unless exactly one yb-controller-server, the new one, runs after the start. */
+  private void waitForSingleYbcProcess(Universe universe, NodeDetails node) {
+    if (!YbcProcessHelper.canRunOnNode(universe, node)) {
+      return;
+    }
+    ShellResponse response =
+        nodeUniverseManager.runCommand(
+            NodeUniverseContext.of(universe, node, YbcProcessHelper.shellContext()),
+            YbcProcessHelper.waitForSingleCommand(true /* exactlyOne */));
+    YbcProcessHelper.checkSingle(node, response, true /* exactlyOne */);
   }
 
   private AnsibleClusterServerCtl.Params ybcServerControlParams(
