@@ -12,3 +12,4 @@ test: yb.orig.functional_index_multiple_column
 test: yb.orig.get_current_transaction_priority
 test: yb.orig.lock_status
 test: yb.orig.lock_row_for_update
+test: yb.orig.proc_commit_sinval_reset

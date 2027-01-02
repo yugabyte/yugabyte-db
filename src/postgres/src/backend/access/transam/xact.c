@@ -1299,7 +1299,7 @@ YBIsDataSentForCurrQuery(void)
 static void
 AtStart_Cache(void)
 {
-	AcceptInvalidationMessages();
+	YbAcceptInvalidationMessages(IsYugaByteEnabled() /* yb_at_txn_start */ );
 }
 
 /*
