@@ -870,8 +870,7 @@ void TabletServiceAdminImpl::GetSafeTime(
       HybridTime min_running_ht;
       for (;;) {
         min_running_ht = txn_particpant->MinRunningHybridTime();
-        if ((min_running_ht && min_running_ht >= min_hybrid_time) ||
-            CoarseMonoClock::Now() > wait_until) {
+        if (min_running_ht >= min_hybrid_time || CoarseMonoClock::Now() > wait_until) {
           break;
         }
         VLOG(2) << "MinRunningHybridTime is " << min_running_ht

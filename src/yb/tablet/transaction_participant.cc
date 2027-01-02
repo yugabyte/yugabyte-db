@@ -1424,7 +1424,7 @@ class TransactionParticipant::Impl
   }
 
   // Returns the minimum start time among all running transactions.
-  // Returns kInvalid if loading of transactions is not completed.
+  // Returns kMin if loading of transactions is not completed.
   // Returns kMax if there are no running transactions.
   HybridTime MinRunningHybridTime() {
     auto result = min_running_ht_.load(std::memory_order_acquire);
@@ -1435,7 +1435,7 @@ class TransactionParticipant::Impl
     // depends on this tablet's apply making progress (e.g. the master sys catalog right after a
     // restart, where the client cannot locate a leader master until the pending write is applied).
     // Skip the refresh until the client is ready; it will be retried later.
-    if (result == HybridTime::kMax || result == HybridTime::kInvalid
+    if (result == HybridTime::kMax || result == HybridTime::kMin
         || !transactions_loaded_.load()
         || !IsReady(participant_context_.client_future())) {
       return result;
@@ -3302,7 +3302,8 @@ class TransactionParticipant::Impl
   CountDownLatch start_latch_{1};
   CountDownLatch shutdown_latch_{1};
 
-  std::atomic<HybridTime> min_running_ht_{HybridTime::kInvalid};
+  // kMin until the transactions are loaded, any of them could be running.
+  std::atomic<HybridTime> min_running_ht_{HybridTime::kMin};
   std::atomic<HybridTime> min_replay_txn_first_write_ht_{HybridTime::kInvalid};
   std::atomic<CoarseTimePoint> next_check_min_running_{CoarseTimePoint()};
   HybridTime waiting_for_min_running_ht_ = HybridTime::kMax;
