@@ -30,6 +30,9 @@ public class TestClusterWithHighLoadAndSlowSync extends TestClusterBase {
     super.customizeMiniClusterBuilder(builder);
     // Tests hearbeat batching (initially disabled) which is very beneficial during slow sync.
     builder.addMasterFlag("catalog_manager_report_batch_size", "10");
+    // Keep a non-leader master's bg tasks thread inside the history retention pin refresh while a
+    // removed master goes into shell mode.
+    builder.addMasterFlag("TEST_delay_bg_refresh_ysql_history_retention_pin_ms", "2000");
     builder.addCommonTServerFlag("log_inject_latency", "true");
     builder.addCommonTServerFlag("log_inject_latency_ms_mean", "100");
     builder.addCommonTServerFlag("log_inject_latency_ms_stddev", "50");
