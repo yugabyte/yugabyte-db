@@ -1924,6 +1924,7 @@ public class Util {
         u -> {
           UniverseDefinitionTaskParams universeDetails = u.getUniverseDetails();
           universeDetails.updateInProgress = false;
+          universeDetails.lockingTaskUUID = null;
           universeDetails.updateSucceeded = true;
           u.setUniverseDetails(universeDetails);
         };

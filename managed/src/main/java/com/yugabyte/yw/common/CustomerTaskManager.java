@@ -300,6 +300,7 @@ public class CustomerTaskManager {
                     universe -> {
                       UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
                       universeDetails.updateInProgress = false;
+                      universeDetails.lockingTaskUUID = null;
                       universe.setUniverseDetails(universeDetails);
                     };
 
