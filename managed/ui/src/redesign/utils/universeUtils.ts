@@ -37,11 +37,6 @@ export const getReadOnlyCluster = (clusters: ClusterSpec[]) => {
   return null;
 };
 
-/**
- * Given a cluster object, return the placement regions.
- *
- * Returns an empty array if no placement regions are found.
- */
 /** Placement clouds (one per provider), from placement_spec or the default partition. */
 export const getClusterPlacementClouds = (cluster: ClusterSpec | null | undefined) => {
   if (!cluster) {
@@ -56,17 +51,10 @@ export const getClusterPlacementClouds = (cluster: ClusterSpec | null | undefine
   return defaultPartition?.placement?.cloud_list ?? [];
 };
 
-export const getClusterPlacementRegions = (cluster: ClusterSpec | null) => {
-  if (!cluster) {
-    return [];
-  }
-  const fromPlacement =
-    cluster.placement_spec?.cloud_list?.flatMap((cloud) => cloud.region_list ?? []) ?? [];
-  if (fromPlacement.length) {
-    return fromPlacement;
-  }
-  const defaultPartition =
-    cluster.partitions_spec?.find((p) => p.default_partition) ?? cluster.partitions_spec?.[0];
-  const partitionClouds = defaultPartition?.placement?.cloud_list ?? [];
-  return partitionClouds.flatMap((cloud) => cloud.region_list ?? []);
-};
+/**
+ * Given a cluster object, return the placement regions.
+ *
+ * Returns an empty array if no placement regions are found.
+ */
+export const getClusterPlacementRegions = (cluster: ClusterSpec | null) =>
+  getClusterPlacementClouds(cluster).flatMap((cloud) => cloud.region_list ?? []);

@@ -4672,6 +4672,7 @@
         "x86_64": "x86 (Intel)",
         "aarch64": "AArch6 (ARM)",
         "cpuArchNotSupported": "This CPU Architecture is not supported by current provider.",
+        "cpuArchLockedUnsupported": "This provider has no Linux version for the primary cluster's CPU architecture, so the read replica can't use it.",
         "linuxVersion": "Linux Version",
         "spotInstance": "{{cloudType}} Spot Instance",
         "useAwsSpotInstance": "Use {{cloudType}} spot instances",
@@ -5660,7 +5661,7 @@
         "multiProvider": {
           "modalTitle": "Configure Read Replica Instances",
           "sameAsPrimary": "Keep read replica instance settings same as primary cluster T-Server instance settings.",
-          "sameAsPrimaryUnavailable": "Unavailable because read replica nodes across clouds must stay comparable.",
+          "sameAsPrimaryUnavailable": "Unavailable because the primary cluster has no instance settings to copy for this provider.",
           "configureEmpty": "Configure compute and storage for each provider.",
           "newInstance": "New Instance",
           "existingInstance": "Existing Instance",

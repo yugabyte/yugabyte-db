@@ -189,6 +189,7 @@ export const getInitialValues = (data: UniverseRespResponse): Partial<AddRRConte
     },
     regionsAndAZ,
     regionsAndAZBaseline: _.cloneDeep(regionsAndAZ),
+    regionsAndAZInitial: _.cloneDeep(regionsAndAZ),
     readReplicaPlacementFromUniverse: Boolean(fromReplica),
     isEditPlacementOnly: Boolean(asyncCluster),
     ...(Boolean(arch) && {

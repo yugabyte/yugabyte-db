@@ -282,4 +282,6 @@ export type StepsRef = {
   onNext: () => void | Promise<boolean | void>;
   onPrev: () => void;
   setValue?: (name: string, value: unknown) => void;
+  /** Current, unvalidated form values, for saving them when leaving without Next. */
+  getValues?: () => unknown;
 };

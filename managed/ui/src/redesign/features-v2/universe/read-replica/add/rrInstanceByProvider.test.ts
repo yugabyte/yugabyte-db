@@ -59,12 +59,16 @@ const azureSettings = {
 describe('usesPerProviderInstances', () => {
   const single = { provider_spec: { provider: 'aws-p' } } as any;
   it('keeps the single form for a single-provider primary on its own provider', () => {
-    expect(usesPerProviderInstances(single, ['aws-p'], providers)).toBe(false);
+    expect(usesPerProviderInstances(single, ['aws-p'], providers, true)).toBe(false);
   });
   it('configures per provider for a new cloud, several providers or a multi-provider primary', () => {
-    expect(usesPerProviderInstances(single, ['azu-p'], providers)).toBe(true);
-    expect(usesPerProviderInstances(single, ['aws-p', 'azu-p'], providers)).toBe(true);
-    expect(usesPerProviderInstances(multiPrimary, ['aws-p'], providers)).toBe(true);
+    expect(usesPerProviderInstances(single, ['azu-p'], providers, true)).toBe(true);
+    expect(usesPerProviderInstances(single, ['aws-p', 'azu-p'], providers, true)).toBe(true);
+    expect(usesPerProviderInstances(multiPrimary, ['aws-p'], providers, true)).toBe(true);
+  });
+  it('keeps the single form with the multi-provider UI off', () => {
+    expect(usesPerProviderInstances(multiPrimary, ['aws-p'], providers, false)).toBe(false);
+    expect(usesPerProviderInstances(single, ['aws-p', 'azu-p'], providers, false)).toBe(false);
   });
 });
 
@@ -102,6 +106,38 @@ describe('default per-provider instances', () => {
 
   it('has no primary settings to copy for a provider without node settings', () => {
     expect(getPrimaryInstanceSettings(multiPrimary, 'azu-p', 'azu', undefined)).toBeNull();
+  });
+
+  it('carries the primary volume encryption', () => {
+    const encrypted = {
+      ...multiPrimary,
+      provider_specs: [
+        {
+          provider: 'aws-p',
+          nodes_specs: {
+            tserver_specification: {
+              instance_type: 'c5.large',
+              storage_spec: {
+                ...storage,
+                cloud_volume_encryption: { enable_volume_encryption: true, kms_config_uuid: 'kms' }
+              }
+            }
+          }
+        }
+      ]
+    };
+    expect(getPrimaryInstanceSettings(encrypted, 'aws-p', 'aws', undefined)).toMatchObject({
+      enableEbsVolumeEncryption: true,
+      ebsKmsConfigUUID: 'kms'
+    });
+  });
+
+  it('never converts single-provider fields into an entry', () => {
+    const single = {
+      provider_spec: { provider: 'aws-p' },
+      node_spec: { instance_type: 'm5.large', storage_spec: storage }
+    } as any;
+    expect(getPrimaryInstanceSettings(single, 'aws-p', 'aws', undefined)).toBeNull();
   });
 });
 
@@ -258,10 +294,30 @@ describe('editing a read replica into a new cloud', () => {
   });
 
   it('keeps the current hardware for existing clouds and adds the new cloud', () => {
+    // The stored entry is copied as is, per-AZ overrides and cgroup_size included.
+    const awsEntry = {
+      provider: 'aws-p',
+      image_bundle_uuid: 'ib-rr',
+      nodes_specs: {
+        tserver_specification: { instance_type: 'm5.large', storage_spec: storage, cgroup_size: 4 },
+        region_nodes_specs: [
+          {
+            region_code: 'us-east-1',
+            az_nodes_specs: [{ az_code: 'us-east-1a', instance_type: 'm5.xlarge' }]
+          }
+        ]
+      }
+    };
+    const rrWithSpecs = {
+      ...singleProviderRR,
+      node_spec: { dedicated_nodes: false },
+      provider_spec: { region_list: ['use1'] },
+      provider_specs: [awsEntry]
+    };
     const edit = mapEditReadReplicaClusterSpec(
       'rr',
       {
-        universeData: { spec: { clusters: [multiPrimary, singleProviderRR] } },
+        universeData: { spec: { clusters: [multiPrimary, rrWithSpecs] } },
         isEditPlacementOnly: true,
         regionsAndAZ: placement,
         instanceSettings: { instanceType: 'm5.large' },
@@ -271,13 +327,9 @@ describe('editing a read replica into a new cloud', () => {
     );
     expect(edit.node_spec).toEqual({ dedicated_nodes: false });
     expect(edit.provider_spec).toEqual({ region_list: ['use1', 'wus2'] });
+    expect(edit.provider_specs?.[0]).toEqual({ ...awsEntry, region_list: ['use1'] });
     expect(edit.provider_specs).toMatchObject([
-      {
-        provider: 'aws-p',
-        region_list: ['use1'],
-        image_bundle_uuid: 'ib-rr',
-        nodes_specs: { tserver_specification: { instance_type: 'm5.large' } }
-      },
+      { provider: 'aws-p' },
       {
         provider: 'azu-p',
         region_list: ['wus2'],

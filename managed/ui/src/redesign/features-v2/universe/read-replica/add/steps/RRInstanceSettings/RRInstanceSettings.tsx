@@ -72,16 +72,19 @@ export type RRInstanceSettingsProps = Partial<InstanceSettingProps> & {
 };
 
 /**
- * Picks the per-provider step when the read replica spans providers or uses one the primary has
- * no nodes on; otherwise the single form below. Switching to the single form drops per-provider
- * settings so the request doesn't send stale provider_specs.
+ * Picks the per-provider step when usesPerProviderInstances says so (multi-provider UI on, and
+ * the primary uses provider_specs, the read replica spans providers, or it uses a provider the
+ * primary has no nodes on), or when an edit adds clouds; otherwise the single form below.
+ * Switching to the single form drops per-provider settings so the request doesn't send stale
+ * provider_specs.
  */
 export const RRInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
   const [rrContext, { saveInstanceByProvider }] = useContext(
     AddRRContext
   ) as unknown as AddRRContextMethods;
   const { universeData, regionsAndAZ, instanceByProvider, isEditPlacementOnly } = rrContext;
-  const { providers, regions, isLoading } = useRRProviderRegions(universeData);
+  const { providers, regions, isLoading, enableMultiProviderUi } =
+    useRRProviderRegions(universeData);
   const { submit } = useSubmitReadReplica();
   const primaryCluster = universeData
     ? getClusterByType(universeData, ClusterSpecClusterType.PRIMARY)
@@ -102,7 +105,12 @@ export const RRInstanceSettings = forwardRef<StepsRef>((_, forwardRef) => {
   const perProvider =
     !isLoading &&
     (addedByEdit.length > 0 ||
-      usesPerProviderInstances(primaryCluster, placedProviderUuids, providers));
+      usesPerProviderInstances(
+        primaryCluster,
+        placedProviderUuids,
+        providers,
+        enableMultiProviderUi
+      ));
 
   useEffect(() => {
     if (!isLoading && !perProvider && instanceByProvider) {
@@ -151,7 +159,8 @@ const RRSingleProviderInstanceSettings = forwardRef<StepsRef>((_, forwardRef) =>
   const totalNodes = regionsAndAZ ? sumReadReplicaNodeCounts(regionsAndAZ) : 0;
   const goToPlacementRegions = () => setActiveStep(AddReadReplicaSteps.REGIONS_AND_AZ);
 
-  // Per-provider hardware comes in a later phase; until then this step edits the first provider's.
+  // Reached for a single-provider primary with its read replica on that provider, or with the
+  // multi-provider UI off; either way it edits the primary's first provider.
   const providerUuid = getClusterProviderUuids(primaryCluster)[0] ?? '';
   const providerCode = (getClusterPlacementClouds(primaryCluster).find(
     (cloud) => cloud.uuid === providerUuid

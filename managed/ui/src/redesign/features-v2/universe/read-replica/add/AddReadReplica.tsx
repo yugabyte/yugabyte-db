@@ -17,9 +17,6 @@ import { getUniverse } from '@app/v2/api/universe/universe';
 
 import { SwitchRRSteps } from './SwitchRRSteps';
 import { getRRSteps, getInitialValues } from './AddReadReplicaUtils';
-import { getPlacedProviderUuids, getProvidersAddedByEdit } from './rrInstanceByProvider';
-import { getClusterByType } from '../../edit-universe/EditUniverseUtils';
-import { ClusterSpecClusterType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { getReadReplicaExitRoute } from '../readReplicaUtils';
 import YBLogo from '../../../../assets/yb_logo.svg';
 import Close from '../../../../assets/close rounded inverted.svg';
@@ -68,16 +65,8 @@ export const AddReadReplica: FC<AddRRProps> = (props) => {
   });
 
   const [addRRContext, addRRMethods] = addRRContextData;
-  const { activeStep, isEditPlacementOnly, regionsAndAZ, universeData } = addRRContext;
-  const editAddsProvider = useMemo(
-    () =>
-      Boolean(isEditPlacementOnly) &&
-      getProvidersAddedByEdit(
-        getPlacedProviderUuids(regionsAndAZ, []),
-        universeData ? getClusterByType(universeData, ClusterSpecClusterType.ASYNC) : undefined
-      ).length > 0,
-    [isEditPlacementOnly, regionsAndAZ, universeData]
-  );
+  // editAddsProvider follows the live Placement form (see RRRegionsAndAZ).
+  const { activeStep, isEditPlacementOnly, editAddsProvider } = addRRContext;
   const steps = useMemo(
     () => getRRSteps(t, { editPlacementOnly: isEditPlacementOnly, editAddsProvider }),
     [t, isEditPlacementOnly, editAddsProvider]

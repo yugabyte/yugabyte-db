@@ -1,5 +1,6 @@
 import {
   forwardRef,
+  useCallback,
   useContext,
   useEffect,
   useImperativeHandle,
@@ -283,7 +284,8 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
     moveToNextPage,
     moveToPreviousPage,
     saveRegionsAndAZSettings,
-    spliceRegionsAndAZBaseline
+    spliceRegionsAndAZBaseline,
+    setEditAddsProvider
   } = rrMethods;
 
   const { submit } = useSubmitReadReplica();
@@ -293,8 +295,9 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
 
   const [bannerVisible, setBannerVisible] = useState(true);
   const toast = useYBToast();
-  // Baseline is spliced on region remove; keep the open-time snapshot for change detection.
-  const initialPlacementRef = useRef(regionsAndAZBaseline);
+  // Baseline is spliced on region remove; compare against the open-time snapshot, which the
+  // context keeps unspliced because this step remounts after a visit to the Instance step.
+  const initialPlacementRef = useRef(rrContext.regionsAndAZInitial ?? regionsAndAZBaseline);
 
   const primaryCluster = universeData
     ? getClusterByType(universeData, ClusterSpecClusterType.PRIMARY)
@@ -331,6 +334,25 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
   const { control, handleSubmit, reset } = methods;
 
   const watchedRegions = useWatch({ control, name: 'regions' });
+  const existingReadReplica = universeData
+    ? getClusterByType(universeData, ClusterSpecClusterType.ASYNC)
+    : undefined;
+  const addsProviderFor = useCallback(
+    (regions: RRRegionsAndAZFormValues['regions'] | undefined) =>
+      Boolean(isEditPlacementOnly) &&
+      getProvidersAddedByEdit(
+        getPlacedProviderUuids({ regions: regions ?? [] }, regionsList),
+        existingReadReplica
+      ).length > 0,
+    [isEditPlacementOnly, regionsList, existingReadReplica]
+  );
+  // The stepper and the Next button label follow the form as it stands, as Next does.
+  const liveAddsProvider = addsProviderFor(watchedRegions);
+  useEffect(() => {
+    if (Boolean(rrContext.editAddsProvider) !== liveAddsProvider) {
+      setEditAddsProvider(liveAddsProvider);
+    }
+  }, [liveAddsProvider, rrContext.editAddsProvider, setEditAddsProvider]);
   const totalPlacementNodes = useMemo(
     () => sumReadReplicaNodeCounts({ regions: watchedRegions ?? [] }),
     [watchedRegions]
@@ -375,14 +397,8 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
           }
           saveRegionsAndAZSettings(data);
           if (isEditPlacementOnly) {
-            const addedProviders = getProvidersAddedByEdit(
-              getPlacedProviderUuids(data, regionsList),
-              universeData
-                ? getClusterByType(universeData, ClusterSpecClusterType.ASYNC)
-                : undefined
-            );
             // A new cloud needs hardware, so the edit goes on to the Instance step.
-            if (addedProviders.length) {
+            if (addsProviderFor(data.regions)) {
               moveToNextPage();
               return;
             }
@@ -409,7 +425,7 @@ export const RRRegionsAndAZ = forwardRef<StepsRef>((_, ref) => {
       submit,
       rrContext,
       regionsList,
-      universeData,
+      addsProviderFor,
       toast,
       t
     ]

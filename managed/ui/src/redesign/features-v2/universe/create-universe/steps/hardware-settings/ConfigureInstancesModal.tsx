@@ -43,6 +43,8 @@ type Props = {
   title?: string;
   /** Show CPU architecture read-only. */
   lockArch?: boolean;
+  /** Leave out the spot instance field (see InstanceSettingsForm). */
+  hideSpotInstance?: boolean;
   /**
    * Read replica: a per-provider "Keep same as primary" checkbox. While it is on, the provider's
    * fields show the primary's settings read-only. Providers without primary settings get it
@@ -67,6 +69,7 @@ export function ConfigureInstancesModal({
   onCommit,
   title,
   lockArch = false,
+  hideSpotInstance = false,
   sameAsPrimary
 }: Props) {
   const { t } = useTranslation('translation', {
@@ -305,6 +308,7 @@ export function ConfigureInstancesModal({
             ref={formRef}
             embedded
             lockArch={lockArch}
+            hideSpotInstance={hideSpotInstance}
             disableTserverFields={currentInherits}
             viewMode={viewMode}
             providerOverride={current}

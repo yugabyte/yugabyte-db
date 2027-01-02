@@ -11,8 +11,9 @@ export interface AddRRContextProps {
   universeUuid: string;
   instanceSettings?: RRInstanceSettingsProps;
   /**
-   * Per-provider hardware, used instead of `instanceSettings` when the read replica spans
-   * providers or uses one the primary has no nodes on (see usesPerProviderInstances).
+   * Per-provider hardware, used instead of `instanceSettings` when the multi-provider UI is on and
+   * the primary uses provider_specs, the read replica spans providers, or it uses a provider the
+   * primary has no nodes on (see usesPerProviderInstances); on edit, only the clouds it adds.
    */
   instanceByProvider?: RRInstanceByProvider;
   databaseSettings?: RRDatabaseSettingsProps;
@@ -20,10 +21,20 @@ export interface AddRRContextProps {
   regionsAndAZ?: RRRegionsAndAZSettings;
   /** Deep clone of initial regions/AZ (from universe or default); used for per-region Undo on existing rows. */
   regionsAndAZBaseline?: RRRegionsAndAZSettings;
+  /**
+   * The placement as the wizard opened, never spliced: the "no placement changes" check compares
+   * against it, and the Placement step remounts when an edit goes on to the Instance step and back.
+   */
+  regionsAndAZInitial?: RRRegionsAndAZSettings;
   /** True when initial placement was loaded from the existing read-replica cluster (enables per-AZ Undo). */
   readReplicaPlacementFromUniverse?: boolean;
   /** True when editing an existing read replica: show only the placement page and submit from it. */
   isEditPlacementOnly?: boolean;
+  /**
+   * Editing: the Placement form as it stands places the read replica in a cloud it doesn't use
+   * yet, so the wizard adds the Instance step and Next moves to it instead of applying.
+   */
+  editAddsProvider?: boolean;
 }
 
 export enum AddReadReplicaSteps {
@@ -55,6 +66,8 @@ export const addRRFormMethods = (context: AddRRContextProps) => ({
       // Preserve wizard progress and in-flight placement when the universe query refetches.
       regionsAndAZ: context.regionsAndAZ ?? data.regionsAndAZ,
       regionsAndAZBaseline: context.regionsAndAZBaseline ?? data.regionsAndAZBaseline,
+      regionsAndAZInitial:
+        context.regionsAndAZInitial ?? data.regionsAndAZInitial ?? data.regionsAndAZBaseline,
       readReplicaPlacementFromUniverse:
         context.readReplicaPlacementFromUniverse ?? data.readReplicaPlacementFromUniverse,
       activeStep:
@@ -94,6 +107,10 @@ export const addRRFormMethods = (context: AddRRContextProps) => ({
   saveInstanceByProvider: (data: RRInstanceByProvider | undefined) => ({
     ...context,
     instanceByProvider: data
+  }),
+  setEditAddsProvider: (editAddsProvider: boolean) => ({
+    ...context,
+    editAddsProvider
   }),
   saveDatabaseSettings: (data: RRDatabaseSettingsProps) => ({
     ...context,

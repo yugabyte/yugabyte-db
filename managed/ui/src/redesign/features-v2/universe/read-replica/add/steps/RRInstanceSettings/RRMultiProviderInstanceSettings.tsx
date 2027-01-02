@@ -213,6 +213,13 @@ export const RRMultiProviderInstanceSettings = forwardRef<StepsRef, Props>(
       saveInstanceByProvider(next);
       return next;
     };
+    // The inline form is embedded, so it doesn't persist itself; keep what was typed when the
+    // user leaves without Next (Back, or the badge's Edit link).
+    const keepInlineValues = () => {
+      if (!single || instances[single.uuid]?.inheritPrimaryInstance) return;
+      const values = inlineFormRef.current?.getValues?.() as InstanceSettingProps | undefined;
+      if (values) saveInstance(single.uuid, false, values);
+    };
     const finish = (next: RRInstanceByProvider) => (edit ? edit.onApply(next) : moveToNextPage());
 
     useImperativeHandle(
@@ -230,12 +237,25 @@ export const RRMultiProviderInstanceSettings = forwardRef<StepsRef, Props>(
           }
           if (configured && allReady) finish(instances);
         },
-        onPrev: () => moveToPreviousPage()
+        onPrev: () => {
+          keepInlineValues();
+          moveToPreviousPage();
+        }
       }),
-      [single, instances, configured, allReady, finish, moveToPreviousPage]
+      [single, instances, configured, allReady, finish, keepInlineValues, moveToPreviousPage]
     );
 
     const totalNodes = regionsAndAZ ? sumReadReplicaNodeCounts(regionsAndAZ) : 0;
+    // Same wording as the single-provider step and the Placement step.
+    const useDedicatedNodes = Boolean(primary?.node_spec?.dedicated_nodes);
+    const isK8s = placedProviders.some((p) => p.code === CloudType.kubernetes);
+    const nodesLabelKey = useDedicatedNodes
+      ? isK8s
+        ? 'totalTServerPods'
+        : 'totalTServerNodes'
+      : isK8s
+        ? 'totalPods'
+        : 'totalNodes';
     const countsByProvider = regionsAndAZ
       ? sumReadReplicaNodeCountsByProvider(regionsAndAZ)
       : new Map<string, number>();
@@ -256,7 +276,7 @@ export const RRMultiProviderInstanceSettings = forwardRef<StepsRef, Props>(
         }}
       >
         <Typography sx={{ fontSize: '13px', fontWeight: 500, color: '#0B1117', whiteSpace: 'pre' }}>
-          {`${t('totalNodes')}  ${isSingle ? '' : totalNodes}`}
+          {`${t(nodesLabelKey)}  ${isSingle ? '' : totalNodes}`}
         </Typography>
         {!isSingle && (
           <Box sx={{ width: '1px', height: '16px', backgroundColor: '#D7DEE4' }} aria-hidden />
@@ -282,7 +302,10 @@ export const RRMultiProviderInstanceSettings = forwardRef<StepsRef, Props>(
           component="button"
           type="button"
           underline="always"
-          onClick={() => setActiveStep(AddReadReplicaSteps.REGIONS_AND_AZ)}
+          onClick={() => {
+            keepInlineValues();
+            setActiveStep(AddReadReplicaSteps.REGIONS_AND_AZ);
+          }}
           sx={{ fontSize: '11.5px', fontWeight: 600, color: '#2B59C3', cursor: 'pointer' }}
         >
           {tCommon('edit')}
@@ -337,6 +360,7 @@ export const RRMultiProviderInstanceSettings = forwardRef<StepsRef, Props>(
                 ref={inlineFormRef}
                 embedded
                 lockArch
+                hideSpotInstance
                 disableTserverFields={inherits}
                 providerOverride={provider}
                 regionsOverride={regionsByProvider[provider.uuid] ?? []}
@@ -404,6 +428,7 @@ export const RRMultiProviderInstanceSettings = forwardRef<StepsRef, Props>(
             open={modal.open}
             title={t('multiProvider.modalTitle')}
             lockArch
+            hideSpotInstance
             providers={placedProviders}
             regionsByProvider={regionsByProvider}
             initialByProvider={Object.fromEntries(

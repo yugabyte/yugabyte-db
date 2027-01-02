@@ -138,8 +138,16 @@ export type InstanceSettingsProps = {
   onValidated?: (data: InstanceSettingProps) => void;
   /** Skip step chrome + context persistence (Configure Instances modal). */
   embedded?: boolean;
-  /** Show CPU architecture read-only, e.g. a read replica must match its primary. */
+  /**
+   * Keep CPU architecture read-only and never switch it, e.g. a read replica must match its
+   * primary. Submitting fails while the provider has no image for it.
+   */
   lockArch?: boolean;
+  /**
+   * Leave out the spot instance field, e.g. for a read replica: its add and edit specs have no
+   * spot setting, so a choice there would be dropped.
+   */
+  hideSpotInstance?: boolean;
 };
 
 export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
@@ -153,7 +161,8 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
       formDefaults,
       onValidated,
       embedded = false,
-      lockArch = false
+      lockArch = false,
+      hideSpotInstance = false
     },
     forwardRef
   ) => {
@@ -308,12 +317,28 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
     void trigger([MASTER_DEVICE_INFO_FIELD, MASTER_INSTANCE_TYPE_FIELD, MASTER_K8_NODE_SPEC_FIELD]);
   }, [sameAsTserver, isSubmitted, trigger]);
 
+  const supportedArchs: ArchitectureType[] =
+    provider?.code === CloudType.onprem
+      ? [ArchitectureType.X86_64, ArchitectureType.ARM64]
+      : (provider?.imageBundles?.map((img) => img.details.arch) ?? []);
+  const showArchField =
+    !!osPatchingEnabled &&
+    !!provider &&
+    (isImgBundleSupportedByProvider(provider) || provider.code === CloudType.onprem) &&
+    !editMode;
+  const isArchSupported = (arch: InstanceSettingProps['arch'] | undefined) =>
+    !showArchField || !arch || !supportedArchs.length || supportedArchs.includes(arch);
+
   useImperativeHandle(
     forwardRef,
     () => ({
       onNext: () =>
         methods.handleSubmit(
           (data) => {
+            if (lockArch && !isArchSupported(data.arch)) {
+              toast.error(t('cpuArchLockedUnsupported'));
+              return;
+            }
             if (embedded) {
               onValidated?.(data);
               return;
@@ -323,6 +348,7 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
           // never fail silently, even if the failing field isn't on screen
           (errors) => toast.error(getFirstErrorMessage(errors) ?? t('validationFailed'))
         )(),
+      getValues: () => methods.getValues(),
       onPrev: () => {
         if (embedded) return;
         if (resilienceAndRegionsSettings?.resilienceType === ResilienceType.SINGLE_NODE) {
@@ -332,7 +358,7 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
         }
       }
     }),
-    [embedded, onValidated, toast, t, moveToNextPage, moveToPreviousPage, setActiveStep, resilienceAndRegionsSettings?.resilienceType, methods]
+    [embedded, lockArch, isArchSupported, onValidated, toast, t, moveToNextPage, moveToPreviousPage, setActiveStep, resilienceAndRegionsSettings?.resilienceType, methods]
   );
 
   const showDedicatedNodesSection = !!(
@@ -388,19 +414,16 @@ export const InstanceSettingsForm = forwardRef<StepsRef, InstanceSettingsProps>(
         !editMode && (
           <>
             <CPUArchField
-              supportedArchs={
-                provider.code === CloudType.onprem
-                  ? [ArchitectureType.X86_64, ArchitectureType.ARM64]
-                  : (provider.imageBundles?.map((img) => img.details.arch) ?? [])
-              }
+              supportedArchs={supportedArchs}
               disabled={lockArch || disableTserverFields}
+              locked={lockArch}
             />
             {provider.code !== CloudType.onprem && (
               <LinuxVersionField disabled={disableTserverFields} provider={provider} />
             )}
           </>
         )}
-      {provider && isSpotInstanceCloudType(provider.code) && canUseSpotInstance && (
+      {provider && !hideSpotInstance && isSpotInstanceCloudType(provider.code) && canUseSpotInstance && (
         <SpotInstanceField disabled={false} cloudType={provider.code} />
       )}
       {!isK8s && (

@@ -2,12 +2,9 @@ import _ from 'lodash';
 import {
   ClusterPerProviderSpec,
   ClusterSpec,
-  ClusterStorageSpec,
   ProviderRootNodesSpec
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { Region } from '@app/redesign/features/universe/universe-form/utils/dto';
-import type { DeviceInfo } from '@app/redesign/features/universe/universe-form/utils/dto';
-import { StorageType } from '@app/redesign/helpers/dtos';
 import { InstanceSettingProps } from '../../create-universe/steps/hardware-settings/dtos';
 import {
   defaultInstanceSettings,
@@ -18,6 +15,7 @@ import {
   toProviderNodesSpecs
 } from '../../create-universe/utils/createUniverseNodeSpec';
 import { UniverseProvider } from '../../edit-universe/edit-provider/providerEditUtils';
+import { storageSpecToFormFields } from '../readReplicaUtils';
 import { getClusterProviderUuids } from '../../edit-universe/EditUniverseUtils';
 import { RRRegionsAndAZSettings } from './steps/RRRegionsAndAZ/dtos';
 import type { RRRegion } from './useRRProviderRegions';
@@ -60,15 +58,18 @@ export function getProvidersAddedByEdit(
 }
 
 /**
- * Whether the Instance step configures each provider separately. Only a single-provider primary
- * with its read replica on that same provider keeps the single form: that request needs no
- * provider_specs, so it works with or without multi-provider support in the API.
+ * Whether the Instance step configures each provider separately: with the multi-provider UI on,
+ * when the primary uses provider_specs, the read replica spans providers, or it uses a provider
+ * the primary has no nodes on. Otherwise the single form is used; its request sends no
+ * provider_specs, so it works whether or not the API supports them on add-cluster.
  */
 export function usesPerProviderInstances(
   primary: ClusterSpec | undefined,
   placedProviderUuids: string[],
-  providers: UniverseProvider[]
+  providers: UniverseProvider[],
+  enableMultiProviderUi: boolean
 ): boolean {
+  if (!enableMultiProviderUi) return false;
   if ((primary?.provider_specs?.length ?? 0) > 0) return true;
   if (placedProviderUuids.length > 1) return true;
   return placedProviderUuids.some(
@@ -76,38 +77,16 @@ export function usesPerProviderInstances(
   );
 }
 
-function deviceInfoFromStorageSpec(storage: ClusterStorageSpec | undefined): DeviceInfo | null {
-  if (!storage) return null;
-  return {
-    volumeSize: storage.volume_size,
-    numVolumes: storage.num_volumes,
-    diskIops: storage.disk_iops ?? null,
-    throughput: storage.throughput ?? null,
-    storageClass: storage.storage_class ?? 'standard',
-    storageType: (storage.storage_type as StorageType) ?? null
-  } as DeviceInfo;
-}
-
 /**
- * A cluster's entry for a provider, built from its single-provider fields when it has none.
- * Named for the primary, its main use; editing also reads the read replica's own entries.
+ * A cluster's stored provider_specs entry for a provider (the primary's, or on edit the read
+ * replica's own). Single-provider fields are never converted: that loses per-AZ overrides and
+ * cgroup_size, and the per-provider paths only reach clusters that already have provider_specs.
  */
-export function getPrimaryProviderSpec(
-  primary: ClusterSpec | undefined,
-  providerUuid: string,
-  providerCode: string | undefined
+export function getProviderSpecEntry(
+  cluster: ClusterSpec | undefined,
+  providerUuid: string
 ): ClusterPerProviderSpec | undefined {
-  const fromSpecs = primary?.provider_specs?.find((spec) => spec.provider === providerUuid);
-  if (fromSpecs) return fromSpecs;
-  if (primary?.provider_spec?.provider !== providerUuid || !primary.node_spec) return undefined;
-  return {
-    provider: providerUuid,
-    image_bundle_uuid: primary.provider_spec.image_bundle_uuid,
-    access_key_code: primary.provider_spec.access_key_code,
-    aws_instance_profile: primary.provider_spec.aws_instance_profile,
-    nodes_specs: toProviderNodesSpecs(primary.node_spec, providerCode, false),
-    ...(primary.instance_tags ? { instance_tags: primary.instance_tags } : {})
-  };
+  return cluster?.provider_specs?.find((spec) => spec.provider === providerUuid);
 }
 
 /** The primary's T-Server settings on a provider, or null if it has none to copy. */
@@ -117,7 +96,7 @@ export function getPrimaryInstanceSettings(
   providerCode: string | undefined,
   arch: InstanceSettingProps['arch'] | undefined
 ): InstanceSettingProps | null {
-  const spec = getPrimaryProviderSpec(primary, providerUuid, providerCode);
+  const spec = getProviderSpecEntry(primary, providerUuid);
   const tserver = spec?.nodes_specs?.tserver_specification;
   if (!tserver?.instance_type && !tserver?.k8s_node_resource_spec) return null;
   const k8s = tserver.k8s_node_resource_spec;
@@ -127,7 +106,7 @@ export function getPrimaryInstanceSettings(
     imageBundleUUID: spec?.image_bundle_uuid ?? null,
     useSpotInstance: primary?.use_spot_instance ?? false,
     instanceType: tserver.instance_type ?? null,
-    deviceInfo: deviceInfoFromStorageSpec(tserver.storage_spec),
+    ...storageSpecToFormFields(tserver.storage_spec),
     ...(k8s?.cpu_core_count != null && k8s.memory_gib != null
       ? {
           tserverK8SNodeResourceSpec: {
@@ -217,7 +196,7 @@ export function buildReadReplicaProviderSpecs(
     if (!instance) {
       // Editing: a provider the read replica already uses keeps its current settings.
       const current = existingReadReplica
-        ? getPrimaryProviderSpec(existingReadReplica, providerUuid, code)
+        ? getProviderSpecEntry(existingReadReplica, providerUuid)
         : undefined;
       if (!current) {
         throw new Error('READ_REPLICA_INSTANCE_SETTINGS_MISSING');
@@ -228,7 +207,7 @@ export function buildReadReplicaProviderSpecs(
         nodes_specs: stripMasterSpecs(current.nodes_specs)
       };
     }
-    const fromPrimary = getPrimaryProviderSpec(primary, providerUuid, code);
+    const fromPrimary = getProviderSpecEntry(primary, providerUuid);
     if (instance.inheritPrimaryInstance) {
       if (!fromPrimary) {
         throw new Error('READ_REPLICA_PRIMARY_PROVIDER_SPEC_MISSING');
