@@ -446,6 +446,7 @@ externalResolvers := {
   uIInstallDependency.value
   versionGenerate.value
   compileYbaCliBinary.value
+  compileYbaMcpBinary.value
   downloadThirdPartyDeps.value
   releaseModulesLocally.value
 }
@@ -463,6 +464,7 @@ cleanPlatform := {
   cleanModules.value
   cleanV2ServerStubs.value
   cleanYbaCliBinary.value
+  cleanYbaMcpBinary.value
   cleanClients.value
 }
 
@@ -924,13 +926,24 @@ compileGoGenV2Client := {
 lazy val compileYbaCliBinary = taskKey[Seq[String]]("Compile YBA CLI Binary")
 compileYbaCliBinary := {
   ybLog("Generating YBA CLI go binary.")
-  makeYbaCliPackage("linux", baseDirectory.value) ++
-    makeYbaCliPackage("darwin", baseDirectory.value)
+  makeGoPackage("yba-cli", "linux", baseDirectory.value) ++
+    makeGoPackage("yba-cli", "darwin", baseDirectory.value)
 }
 
 compileYbaCliBinary := ((compileYbaCliBinary) dependsOn versionGenerate).value
 
-def makeYbaCliPackage(goos: String, directory: java.io.File): Seq[String] = {
+// Compile yba-mcp, which bundles the CLI of the same commit
+lazy val compileYbaMcpBinary = taskKey[Seq[String]]("Compile yba-mcp Binary")
+compileYbaMcpBinary := {
+  ybLog("Generating yba-mcp go binary.")
+  makeGoPackage("yba-mcp", "linux", baseDirectory.value) ++
+    makeGoPackage("yba-mcp", "darwin", baseDirectory.value)
+}
+
+// yba-mcp rebuilds the CLI in yba-cli/bin, so it must not run at the same time as the CLI build.
+compileYbaMcpBinary := ((compileYbaMcpBinary) dependsOn compileYbaCliBinary).value
+
+def makeGoPackage(module: String, goos: String, directory: java.io.File): Seq[String] = {
   val output = scala.collection.mutable.ListBuffer.empty[String]
   def record(line: String, isError: Boolean): Unit = output.synchronized {
     if (isError) {
@@ -941,11 +954,11 @@ def makeYbaCliPackage(goos: String, directory: java.io.File): Seq[String] = {
 
   val processLogger = ProcessLogger(record(_, false), record(_, true))
   val env = Seq("GOOS" -> goos)
-  val process = Process("make package", new File(directory + "/yba-cli/"), env: _*)
+  val process = Process("make package", new File(directory + s"/$module/"), env: _*)
   val status = process.!(processLogger)
   if (status != 0) {
     throw new RuntimeException(
-      buildError(s"YBA CLI binary build for $goos", status, output.toList))
+      buildError(s"$module binary build for $goos", status, output.toList))
   }
 
   val fileListIndex = output.indexWhere(_.startsWith("Folder path for"))
@@ -957,15 +970,22 @@ lazy val cleanYbaCliBinary = taskKey[Int]("Clean YBA CLI Binary")
 cleanYbaCliBinary := {
   ybLog("Cleaning YBA CLI go binary.")
 
-  var status = cleanYbaCliPackage("linux", baseDirectory.value)
-  status = cleanYbaCliPackage("darwin", baseDirectory.value)
+  var status = cleanGoPackage("yba-cli", "linux", baseDirectory.value)
+  status = cleanGoPackage("yba-cli", "darwin", baseDirectory.value)
 
   status
 }
 
-def cleanYbaCliPackage(goos: String, directory: java.io.File): Int = {
+lazy val cleanYbaMcpBinary = taskKey[Int]("Clean yba-mcp Binary")
+cleanYbaMcpBinary := {
+  ybLog("Cleaning yba-mcp go binary.")
+  // make clean removes the builds of every GOOS, so one call is enough.
+  cleanGoPackage("yba-mcp", "linux", baseDirectory.value)
+}
+
+def cleanGoPackage(module: String, goos: String, directory: java.io.File): Int = {
   val env = Seq("GOOS" -> goos)
-  val status = Process("make clean", new File(directory + "/yba-cli/"), env: _*).!
+  val status = Process("make clean", new File(directory + s"/$module/"), env: _*).!
 
   status
 }
@@ -1087,11 +1107,11 @@ Universal / javaOptions += "-J-XX:-UseBASE64Intrinsics"
 // exhausted. It then seeds from getInstanceStrong(); EntropySourceConfig picks that source.
 Universal / javaOptions += "-Dorg.bouncycastle.native.cpu_variant=java"
 
-Universal / mappings ++= {
-  compileYbaCliBinary.value.flatMap { folderPath =>
+def goPackageMappings(module: String, folderPaths: Seq[String]): Seq[(File, String)] = {
+  folderPaths.flatMap { folderPath =>
     val folder = file(folderPath)
     if (folder.isDirectory) {
-      val targetPath = s"yba-cli/${folder.getName}"
+      val targetPath = s"$module/${folder.getName}"
       val folderMappings = (folder ** "*") pair Path.rebase(folder, targetPath)
       folderMappings
     } else {
@@ -1100,6 +1120,10 @@ Universal / mappings ++= {
     }
   }
 }
+
+Universal / mappings ++= goPackageMappings("yba-cli", compileYbaCliBinary.value)
+
+Universal / mappings ++= goPackageMappings("yba-mcp", compileYbaMcpBinary.value)
 
 // Copying 'support/thirdparty-dependencies.txt' into the YBA tarball at 'conf/thirdparty-dependencies.txt'.
 Universal / mappings ++= {

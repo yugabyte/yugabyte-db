@@ -44,9 +44,20 @@ type Result struct {
 	Duration time.Duration
 }
 
-// Run runs the CLI. home sets HOME for the child when not empty. An error means the
-// process did not run to an exit code (start failure, timeout, cancel).
+// Run runs the CLI with no secrets. home sets HOME for the child when not empty. An error
+// means the process did not run to an exit code (start failure, timeout, cancel).
 func (r *Runner) Run(ctx context.Context, home string, args []string) (Result, error) {
+	return r.run(ctx, home, args, false)
+}
+
+// RunWrite is Run plus the YBA_MCP_ secrets that the create in args reads (see
+// manifest.CommandSecrets). Only a write the user confirmed may call it.
+func (r *Runner) RunWrite(ctx context.Context, home string, args []string) (Result, error) {
+	return r.run(ctx, home, args, true)
+}
+
+func (r *Runner) run(ctx context.Context, home string, args []string, secrets bool) (Result,
+	error) {
 	// The timeout also covers the wait for a free slot.
 	runCtx, cancel := context.WithTimeout(ctx, r.Timeout)
 	defer cancel()
@@ -59,7 +70,11 @@ func (r *Runner) Run(ctx context.Context, home string, args []string) (Result, e
 		return Result{}, fmt.Errorf("timed out after %s waiting for a free CLI slot", r.Timeout)
 	}
 	defer func() { <-r.sem }()
-	cmd := manifest.CLICommand(runCtx, r.CLI, home, r.Preview, args...)
+	var names []string
+	if secrets {
+		names = manifest.CommandSecrets(args)
+	}
+	cmd := manifest.CLICommand(runCtx, r.CLI, home, r.Preview, names, args...)
 	cmd.Stdin = nil // the null device: a prompt fails at once
 	cmd.WaitDelay = 2 * time.Second
 	stdout := &capWriter{max: r.OutputCap}
