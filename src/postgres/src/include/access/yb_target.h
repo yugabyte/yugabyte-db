@@ -60,8 +60,8 @@ extern void YbDmlAppendTargetRegularAttr(const FormData_pg_attribute *attr,
 										 YbcPgStatement handle);
 
 extern void YbDmlAppendTargetsAggregate(List *aggrefs, Scan *outer_plan,
-										TupleDesc tupdesc, Relation index,
-										bool xs_want_itup, YbcPgStatement handle);
+										TupleDesc tupdesc, YbcPgStatement handle,
+										int agg_slot_base);
 extern void YbDmlAppendTargets(List *colrefs, YbcPgStatement handle);
 
 /* Column refs: tell DocDB which columns are needed for pushdowns. */

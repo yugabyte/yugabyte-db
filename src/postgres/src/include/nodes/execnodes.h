@@ -1930,6 +1930,7 @@ typedef struct IndexScanState
 	bool		yb_iss_might_recheck;
 	List	   *yb_iss_aggrefs;
 	MemoryContext yb_iss_pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
+	List	   *yb_iss_groupby_cols;	/* grouped pushdown key table attnos */
 } IndexScanState;
 
 /* ----------------
@@ -1985,6 +1986,7 @@ typedef struct IndexOnlyScanState
 	/* YB specific attributes. */
 	bool		yb_ioss_might_recheck;
 	List	   *yb_ioss_aggrefs;
+	List	   *yb_ioss_groupby_cols;	/* grouped pushdown key index attnos */
 	int			yb_ioss_num_decoded_pk_cols;		/* number of decoded PK columns */
 	AttrNumber *yb_ioss_decoded_pk_base_attnums;	/* base table attnums */
 	Oid		   *yb_ioss_decoded_pk_typids;			/* column type OIDs */
@@ -2742,6 +2744,13 @@ typedef struct GroupState
  *	input group during evaluation of an Agg node's output tuple(s).  We
  *	create a second ExprContext, tmpcontext, in which to evaluate input
  *	expressions and run the aggregate transition functions.
+ *
+ *	YB: the yb_grp_*_slot fields hold the merge state of grouped pushdown.
+ *	yb_grp_pending_slot is the scan slot while it holds the first partial of
+ *	the next group. The key slots have the shape of the Agg's input, with the
+ *	keys at grpColIdx, so eqfunctions and the projection work unchanged.
+ *	yb_grp_first_keys_slot holds the keys of the current group, and
+ *	yb_grp_outer_keys_slot the keys of the partial just read.
  * ---------------------
  */
 /* these structs are private in nodeAgg.c: */
@@ -2829,6 +2838,11 @@ typedef struct AggState
 
 	/* YB specific attributes. */
 	bool		yb_pushdown_supported;	/* YB pushdown supported for agg */
+	TupleTableSlot *yb_grp_pending_slot;	/* scan slot, if first partial
+											 * of next group */
+	TupleTableSlot *yb_grp_first_keys_slot;	/* keys of current group */
+	TupleTableSlot *yb_grp_outer_keys_slot;	/* keys of partial just read */
+	AttrNumber *yb_grp_scan_colidx;	/* scan-slot attno of each group key */
 } AggState;
 
 /* ----------------

@@ -112,13 +112,15 @@ YbDmlAppendTargetRegular(TupleDesc tupdesc, AttrNumber attnum,
 }
 
 /*
- * Set aggregate targets into handle.  If index is not null, convert column
- * attribute numbers from table-based numbers to index-based ones.
+ * Set aggregate targets into handle. An aggregate argument is a constant or
+ * a column of the scan. A column's type and collation come from tupdesc, at
+ * position attno - 1, which describes the relation that the scan reads. pggate
+ * writes aggregate number n at slot position agg_slot_base + n.
  */
 void
 YbDmlAppendTargetsAggregate(List *aggrefs, Scan *outer_plan,
-							TupleDesc tupdesc, Relation index,
-							bool xs_want_itup, YbcPgStatement handle)
+							TupleDesc tupdesc, YbcPgStatement handle,
+							int agg_slot_base)
 {
 	ListCell   *lc;
 	int			aggno = 0;
@@ -232,8 +234,14 @@ YbDmlAppendTargetsAggregate(List *aggrefs, Scan *outer_plan,
 			}
 		}
 
-		/* Aggregate results are read at slots 0..n-1. */
-		HandleYBStatus(YBCPgDmlAppendAggregateTarget(handle, op_handle, aggno));
+		/*
+		 * The last argument is the position of the aggregate in the scan slot.
+		 * Plain pushdown passes an agg_slot_base of 0. Grouped pushdown passes
+		 * the number of columns in the scan slot, so the aggregates come after
+		 * the columns.
+		 */
+		HandleYBStatus(YBCPgDmlAppendAggregateTarget(handle, op_handle,
+													 agg_slot_base + aggno));
 		++aggno;
 	}
 }

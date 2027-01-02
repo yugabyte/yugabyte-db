@@ -51,6 +51,7 @@
 #include "catalog/pg_opfamily.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "executor/ybAgg.h"
 #include "optimizer/clauses.h"
 #include "utils/fmgroids.h"
 
@@ -2083,6 +2084,7 @@ yb_init_index_scandesc(IndexScanState *node)
 			YbInstantiateScanPushdownExprs(&node->yb_iss_pushdown_cxt, estate,
 										   &plan->yb_idx_pushdown);
 		scandesc->yb_aggrefs = node->yb_iss_aggrefs;
+		scandesc->yb_groupby_cols = node->yb_iss_groupby_cols;
 		scandesc->yb_distinct_prefixlen = plan->yb_distinct_prefixlen;
 		scandesc->fetch_ybctids_only = false;
 	}
@@ -2302,15 +2304,12 @@ ExecIndexScanRetrieveInstrumentation(IndexScanState *node)
 static void
 yb_agg_pushdown_init_scan_slot(IndexScanState *node)
 {
-	Assert(node->yb_iss_aggrefs);
-	/*
-	 * For aggregate pushdown, we only read aggregate results from
-	 * DocDB and pass that up to the aggregate node (agg pushdown
-	 * wouldn't be enabled if we needed to read other expressions). Set
-	 * up a dummy scan slot to hold as many attributes as there are
-	 * pushed aggregates.
-	 */
-	TupleDesc	tupdesc = CreateTemplateTupleDesc(list_length(node->yb_iss_aggrefs));
+	TupleDesc	tupdesc;
 
+	Assert(node->yb_iss_aggrefs);
+	tupdesc = YbBuildAggScanSlotDesc((Scan *) node->ss.ps.plan,
+									 RelationGetDescr(node->ss.ss_currentRelation),
+									 node->yb_iss_aggrefs,
+									 node->yb_iss_groupby_cols);
 	ExecInitScanTupleSlot(node->ss.ps.state, &node->ss, tupdesc, &TTSOpsVirtual, 0 /* flags */ );
 }

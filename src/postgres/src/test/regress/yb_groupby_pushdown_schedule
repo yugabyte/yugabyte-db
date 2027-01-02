@@ -1,0 +1,8 @@
+# src/test/regress/yb_groupby_pushdown_schedule
+#
+################################################################################
+# Postgres Testsuite: GROUP BY pushdown coverage.
+################################################################################
+test: yb.orig.groupby_pushdown
+test: yb.orig.groupby_pushdown_negative
+test: yb.orig.groupby_pushdown_parallel

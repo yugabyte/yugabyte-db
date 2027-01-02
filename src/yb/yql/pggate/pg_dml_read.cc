@@ -22,6 +22,7 @@
 #include <boost/container/small_vector.hpp>
 
 #include "yb/common/pg_system_attr.h"
+#include "yb/common/pgsql_utils.h"
 #include "yb/common/ql_datatype.h"
 #include "yb/common/row_mark.h"
 #include "yb/common/schema.h"
@@ -504,7 +505,12 @@ Status PgDmlRead::Exec(const YbcPgExecParameters* exec_params) {
 
   SetColumnRefs();
 
-  if (doc_op_ && !ybctid_provider() && IsAllKeyColumnsBound()) {
+  // Keep the key binds of a grouped read. It sets a scan direction, so its ybctid batch would be
+  // read with keep_order, and that merge needs one order tag for each returned row. A grouped
+  // response has one row for each group. A plain aggregate sets no direction and still gets the
+  // rewrite.
+  if (doc_op_ && !ybctid_provider() && IsAllKeyColumnsBound() &&
+      !IsGroupedAggregateRead(*read_req_)) {
     RETURN_NOT_OK(SubstituteKeyBindsWithYbctids());
   } else if (!key_binds_processed_) {
     RETURN_NOT_OK(ProcessEmptyKeyBinds());

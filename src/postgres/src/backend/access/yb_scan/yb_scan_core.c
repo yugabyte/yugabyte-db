@@ -40,6 +40,7 @@
 #include "catalog/catalog.h"
 #include "catalog/heap.h"
 #include "catalog/pg_type.h"
+#include "executor/ybAgg.h"
 #include "lib/qunique.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
@@ -3578,6 +3579,46 @@ YbPredetermineNeedsRecheck(Scan *scan,
 }
 
 /*
+ * Set up aggregate targets for pushdown. If groupby_cols is set, the group key
+ * targets are added before the aggregate targets.
+ */
+static void
+ybSetupAggregateTargets(YbOpaque ybScan,
+						Scan *pg_scan_plan,
+						List *aggrefs,
+						List *groupby_cols)
+{
+	int			agg_slot_base = 0;
+
+	if (groupby_cols != NIL)
+	{
+		/*
+		 * The groupby_cols are already column numbers in target_desc. For a
+		 * primary index scan, they are column numbers in the table. For an
+		 * Index Only Scan, they are column numbers in the index. Grouped
+		 * pushdown never uses an Index Only Scan on the primary key.
+		 */
+		foreach_int(attno, groupby_cols)
+		{
+			/* yb_grouped_get_scan_col_idx accepts user columns only. */
+			Assert(attno > 0);
+			YbDmlAppendTargetRegular(ybScan->target_desc, attno,
+									 ybScan->handle);
+		}
+
+		/*
+		 * pggate writes each key at position attno - 1. The aggregates have
+		 * no attno, so they go after all the columns of the scan slot. The
+		 * scan node sizes its slot with the same YbAggScanSlotBase.
+		 */
+		agg_slot_base = YbAggScanSlotBase(pg_scan_plan, ybScan->target_desc);
+	}
+
+	YbDmlAppendTargetsAggregate(aggrefs, pg_scan_plan, ybScan->target_desc,
+								ybScan->handle, agg_slot_base);
+}
+
+/*
  * Begin a scan for
  *   SELECT <Targets> FROM <relation> USING <index> WHERE <Binds>
  * NOTES:
@@ -3613,6 +3654,7 @@ YbBeginScan(Relation table,
 			YbPushdownExprs *rel_pushdown,
 			YbPushdownExprs *idx_pushdown,
 			List *aggrefs,
+			List *groupby_cols,
 			int distinct_prefixlen,
 			YbcPgExecParameters *exec_params,
 			bool is_internal_scan,
@@ -3668,13 +3710,10 @@ YbBeginScan(Relation table,
 	 * Set up targets.  There are two separate cases:
 	 * - aggregate pushdown
 	 * - not aggregate pushdown
-	 * This ought to be reworked once aggregate pushdown supports a mix of
-	 * non-aggregate and aggregate targets.
 	 */
 	if (aggrefs != NIL)
 	{
-		YbDmlAppendTargetsAggregate(aggrefs, pg_scan_plan, ybScan->target_desc,
-									index, xs_want_itup, ybScan->handle);
+		ybSetupAggregateTargets(ybScan, pg_scan_plan, aggrefs, groupby_cols);
 
 		/*
 		 * TODO(#38305): once merge scans are refused aggregate pushdown, no
@@ -3900,9 +3939,8 @@ ybc_getnext_aggslot(IndexScanDesc scan, YbcPgStatement handle,
 	 * be used as it is only used when there are system targets, not
 	 * counting the internal ybbasectid lookup to the index.
 	 * YbDmlAppendTargetsAggregate only adds that ybbasectid plus operator
-	 * targets.
-	 * TODO(jason): this may need to be revisited when supporting GROUP BY
-	 * aggregate pushdown where system columns are directly targeted.
+	 * targets. Grouped pushdown also adds the group key columns, which are
+	 * never system columns, see ybSetupAggregateTargets.
 	 */
 	ybFetchNext(handle, scan->yb_agg_slot, InvalidOid /* relid */ );
 	/* For IndexScan, hack to make index_getnext think there are tuples. */
@@ -4146,6 +4184,7 @@ ybc_heap_beginscan(Relation relation,
 								 yb_options->rel_pushdown,
 								 NULL,	/* idx_pushdown */
 								 yb_options->aggrefs,
+								 NIL,	/* groupby_cols */
 								 yb_options->distinct_prefixlen,
 								 yb_options->exec_params,
 								 yb_options->is_internal_scan,

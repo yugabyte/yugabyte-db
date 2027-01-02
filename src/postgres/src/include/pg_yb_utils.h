@@ -593,6 +593,27 @@ extern bool yb_enable_distinct_pushdown;
 extern bool yb_enable_index_aggregate_pushdown;
 
 /*
+ * Enables pushdown of GROUP BY aggregates to DocDB. See
+ * yb_agg_grouped_pushdown_supported for the supported plan shapes. A primary
+ * index scan also needs yb_enable_index_aggregate_pushdown.
+ */
+extern bool yb_enable_group_by_pushdown;
+
+/*
+ * Set from the tserver AutoFlag ysql_yb_enable_group_by_pushdown_infra, which
+ * stays false until it is promoted. Grouped pushdown requires this and the
+ * GUC above.
+ */
+extern bool yb_enable_group_by_pushdown_infra;
+
+static inline bool
+YbIsGroupByPushdownEnabled(void)
+{
+	return yb_enable_group_by_pushdown &&
+		yb_enable_group_by_pushdown_infra;
+}
+
+/*
  * If true, secondary indexes are extended with decodable PK columns, enabling
  * Index Only Scans that decode PK values from ybidxbasectid without reading
  * the base table.

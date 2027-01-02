@@ -4917,3 +4917,21 @@ YbPlanStateTryGetAggrefs(PlanState *ps)
 			return NULL;
 	}
 }
+
+/*
+ * Given PlanState, return pointer to groupby_cols field if it exists, NULL
+ * otherwise. Only Index Scan and Index Only Scan support grouped pushdown.
+ */
+List	  **
+YbPlanStateTryGetGroupByCols(PlanState *ps)
+{
+	switch (nodeTag(ps))
+	{
+		case T_IndexOnlyScanState:
+			return &castNode(IndexOnlyScanState, ps)->yb_ioss_groupby_cols;
+		case T_IndexScanState:
+			return &castNode(IndexScanState, ps)->yb_iss_groupby_cols;
+		default:
+			return NULL;
+	}
+}
