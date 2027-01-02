@@ -171,7 +171,140 @@ struct YbgExprContextData
 	int32_t		max_attno;
 	Datum	   *attr_vals;
 	Bitmapset  *attr_nulls;
+
+	/* The prepared expression YbgEvalExpr is evaluating, for its caches. */
+	struct YbgPreparedExprData *prepared;
 };
+
+/*
+ * A deserialized expression plus the state for its hashed
+ * ScalarArrayOpExprs.
+ */
+struct YbgPreparedExprData
+{
+	Expr	   *expr;
+	List	   *saop_states;	/* YbSaopHashState *, one per hashed SAOP */
+};
+
+/*
+ * State for evaluating one hashed "scalar op ANY/ALL (const array)" with the
+ * executor's EEOP_HASHED_SCALARARRAYOP step, ExecEvalHashedScalarArrayOp.
+ * That function builds a hash table from the array on its first call and
+ * probes it on later ones, so DocDB does one probe per row instead of
+ * scanning the whole array.  The step is set up as ExecInitExprRec sets it
+ * up, without an ExprState: the function reads only the step, and the
+ * ExprContext only for ecxt_per_query_memory, where it builds the table.
+ */
+typedef struct YbSaopHashState
+{
+	ScalarArrayOpExpr *saop;	/* the node this state serves */
+	Datum		array;			/* the constant array */
+	Datum		resvalue;		/* array in, result out */
+	bool		resnull;
+	FmgrInfo	finfo;
+	ExprEvalStep step;
+	ExprContext econtext;
+} YbSaopHashState;
+
+static YbSaopHashState *
+yb_find_saop_hash_state(YbgExprContext ctx, ScalarArrayOpExpr *saop)
+{
+	ListCell   *lc;
+
+	if (ctx->prepared == NULL)
+		return NULL;
+	foreach(lc, ctx->prepared->saop_states)
+	{
+		YbSaopHashState *state = (YbSaopHashState *) lfirst(lc);
+
+		if (state->saop == saop)
+			return state;
+	}
+	return NULL;
+}
+
+/*
+ * Set up hashed evaluation of saop if the planner (or the executor, for a
+ * Param array) asked for hashing and DocDB can do it; otherwise return NULL
+ * and leave saop to the linear search in evalExpr.
+ */
+static YbSaopHashState *
+yb_init_saop_hash_state(ScalarArrayOpExpr *saop)
+{
+	Const	   *arrayarg;
+	Oid			cmpfuncid;
+	ArrayType  *arr;
+	int16		elmlen;
+	bool		elmbyval;
+	char		elmalign;
+	YbSaopHashState *state;
+	FunctionCallInfo fcinfo;
+
+	if (!OidIsValid(saop->hashfuncid) || list_length(saop->args) != 2)
+		return NULL;
+	arrayarg = (Const *) lsecond(saop->args);
+	if (!IsA(arrayarg, Const) || arrayarg->constisnull)
+		return NULL;
+
+	/* For NOT IN, negfuncid is the equality function the probes need */
+	cmpfuncid = OidIsValid(saop->negfuncid) ? saop->negfuncid : saop->opfuncid;
+
+	/* DocDB has no catalog, so it can only call built-in functions */
+	if (!is_builtin_func(saop->hashfuncid) || !is_builtin_func(cmpfuncid))
+		return NULL;
+
+	/*
+	 * ExecEvalHashedScalarArrayOp gets the element type's details from
+	 * get_typlenbyvalalign, which DocDB answers only for the types
+	 * YbTypeDetails knows.
+	 */
+	arr = DatumGetArrayTypeP(arrayarg->constvalue);
+	if (!YbTypeDetails(ARR_ELEMTYPE(arr), &elmlen, &elmbyval, &elmalign))
+		return NULL;
+
+	state = palloc0(sizeof(YbSaopHashState));
+	state->saop = saop;
+
+	/*
+	 * The hash table keeps pointers into the array, so give it the detoasted
+	 * copy made here, which lives as long as the table.
+	 */
+	state->array = PointerGetDatum(arr);
+	fmgr_info(cmpfuncid, &state->finfo);
+	fmgr_info_set_expr((Node *) saop, &state->finfo);
+	fcinfo = palloc0(SizeForFunctionCallInfo(2));
+	InitFunctionCallInfoData(*fcinfo, &state->finfo, 2, saop->inputcollid,
+							 NULL, NULL);
+
+	state->step.opcode = EEOP_HASHED_SCALARARRAYOP;
+	state->step.resvalue = &state->resvalue;
+	state->step.resnull = &state->resnull;
+	state->step.d.hashedscalararrayop.inclause = saop->useOr;
+	state->step.d.hashedscalararrayop.finfo = &state->finfo;
+	state->step.d.hashedscalararrayop.fcinfo_data = fcinfo;
+	state->step.d.hashedscalararrayop.saop = saop;
+
+	/* YbgPrepareExpr's caller keeps this context alive while it evaluates */
+	state->econtext.ecxt_per_query_memory = CurrentMemoryContext;
+	return state;
+}
+
+static bool
+yb_init_saop_hash_states_walker(Node *node, YbgPreparedExpr prepared)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, ScalarArrayOpExpr))
+	{
+		YbSaopHashState *state =
+			yb_init_saop_hash_state((ScalarArrayOpExpr *) node);
+
+		if (state != NULL)
+			prepared->saop_states = lappend(prepared->saop_states, state);
+	}
+	return expression_tree_walker(node, yb_init_saop_hash_states_walker,
+								  (void *) prepared);
+}
 
 /*
  * Evaluate an expression against an expression context.
@@ -250,6 +383,25 @@ evalExpr(YbgExprContext ctx, Expr *expr, bool *is_null)
 			{
 				ScalarArrayOpExpr *saop_expr = castNode(ScalarArrayOpExpr, expr);
 				bool		array_null;
+				YbSaopHashState *hash_state = yb_find_saop_hash_state(ctx,
+																	  saop_expr);
+
+				if (hash_state != NULL)
+				{
+					FunctionCallInfo fcinfo =
+						hash_state->step.d.hashedscalararrayop.fcinfo_data;
+
+					fcinfo->args[0].value = evalExpr(ctx,
+													 linitial(saop_expr->args),
+													 &fcinfo->args[0].isnull);
+					/* The step overwrites the array with its result */
+					hash_state->resvalue = hash_state->array;
+					hash_state->resnull = false;
+					ExecEvalHashedScalarArrayOp(NULL, &hash_state->step,
+												&hash_state->econtext);
+					*is_null = hash_state->resnull;
+					return hash_state->resvalue;
+				}
 
 				/*
 				 * Get the array first. Null or empty array produces quick
@@ -529,8 +681,18 @@ YbgPrepareExpr(char *expr_cstring, YbgPreparedExpr *expr,
 			   int yb_expression_version)
 {
 	PG_SETUP_ERROR_REPORTING();
-	*expr = (YbgPreparedExpr) ybDeserializeNode(expr_cstring,
+
+	/*
+	 * The caller keeps the current memory context alive for as long as it
+	 * uses the prepared expression, so the hashed ScalarArrayOpExpr state and
+	 * hash tables live there too.
+	 */
+	YbgPreparedExpr prepared = palloc0(sizeof(struct YbgPreparedExprData));
+
+	prepared->expr = (Expr *) ybDeserializeNode(expr_cstring,
 												yb_expression_version);
+	(void) yb_init_saop_hash_states_walker((Node *) prepared->expr, prepared);
+	*expr = prepared;
 	PG_STATUS_OK();
 }
 
@@ -538,7 +700,7 @@ YbgStatus
 YbgExprType(const YbgPreparedExpr expr, int32_t *typid)
 {
 	PG_SETUP_ERROR_REPORTING();
-	*typid = exprType((Node *) expr);
+	*typid = exprType((Node *) expr->expr);
 	PG_STATUS_OK();
 }
 
@@ -546,7 +708,7 @@ YbgStatus
 YbgExprTypmod(const YbgPreparedExpr expr, int32_t *typmod)
 {
 	PG_SETUP_ERROR_REPORTING();
-	*typmod = exprTypmod((Node *) expr);
+	*typmod = exprTypmod((Node *) expr->expr);
 	PG_STATUS_OK();
 }
 
@@ -554,7 +716,7 @@ YbgStatus
 YbgExprCollation(const YbgPreparedExpr expr, int32_t *collid)
 {
 	PG_SETUP_ERROR_REPORTING();
-	*collid = exprCollation((Node *) expr);
+	*collid = exprCollation((Node *) expr->expr);
 	PG_STATUS_OK();
 }
 
@@ -562,7 +724,15 @@ YbgStatus
 YbgEvalExpr(YbgPreparedExpr expr, YbgExprContext expr_ctx, uint64_t *datum, bool *is_null)
 {
 	PG_SETUP_ERROR_REPORTING();
-	*datum = (uint64_t) evalExpr(expr_ctx, expr, is_null);
+
+	/* DocDB passes no context for an expression without column references */
+	struct YbgExprContextData no_columns = {0};
+
+	if (expr_ctx == NULL)
+		expr_ctx = &no_columns;
+	expr_ctx->prepared = expr;
+	*datum = (uint64_t) evalExpr(expr_ctx, expr->expr, is_null);
+	expr_ctx->prepared = NULL;
 	PG_STATUS_OK();
 }
 

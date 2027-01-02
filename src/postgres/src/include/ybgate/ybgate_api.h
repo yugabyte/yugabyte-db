@@ -144,7 +144,7 @@ typedef void *YbgExprContext;
 typedef void *YbgPreparedExpr;
 #else
 typedef struct YbgExprContextData *YbgExprContext;
-typedef struct Expr *YbgPreparedExpr;
+typedef struct YbgPreparedExprData *YbgPreparedExpr;
 #endif
 
 /*
