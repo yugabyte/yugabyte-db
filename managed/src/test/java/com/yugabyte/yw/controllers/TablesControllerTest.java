@@ -109,8 +109,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.ColumnSchema;
 import org.yb.CommonTypes.TableType;
+import org.yb.CommonTypes.YQLDatabase;
 import org.yb.Schema;
 import org.yb.Type;
+import org.yb.client.ListNamespacesResponse;
 import org.yb.client.ListTablesResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.MasterDdlOuterClass.ListTablesResponsePB.TableInfo;
@@ -251,6 +253,44 @@ public class TablesControllerTest extends FakeDBApplication {
     LOG.info("Processed " + numTables + " tables");
     assertEquals(numTables, tableNames.size());
     assertAuditEntry(0, customer.getUuid());
+  }
+
+  private static MasterTypes.NamespaceIdentifierPB namespace(String name, YQLDatabase dbType) {
+    return MasterTypes.NamespaceIdentifierPB.newBuilder()
+        .setName(name)
+        .setId(ByteString.copyFromUtf8(UUID.randomUUID().toString().replace("-", "")))
+        .setDatabaseType(dbType)
+        .build();
+  }
+
+  @Test
+  public void testListNamespacesHidesSystemDatabases() throws Exception {
+    ListNamespacesResponse mockResponse = mock(ListNamespacesResponse.class);
+    when(mockResponse.getNamespacesList())
+        .thenReturn(
+            List.of(
+                namespace("yugabyte", YQLDatabase.YQL_DATABASE_PGSQL),
+                namespace("system_postgres", YQLDatabase.YQL_DATABASE_PGSQL),
+                namespace("yb_system", YQLDatabase.YQL_DATABASE_PGSQL),
+                namespace("system", YQLDatabase.YQL_DATABASE_CQL),
+                // A YCQL keyspace with this name is a user keyspace.
+                namespace("yb_system", YQLDatabase.YQL_DATABASE_CQL)));
+    when(mockClient.getNamespacesList()).thenReturn(mockResponse);
+    Universe universe = createUniverse(customer.getId());
+    universe = Universe.saveDetails(universe.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
+
+    Result r =
+        tablesController.listNamespaces(customer.getUuid(), universe.getUniverseUUID(), false);
+    assertEquals(OK, r.status());
+    Set<String> names = new HashSet<>();
+    for (JsonNode ns : Json.parse(contentAsString(r))) {
+      names.add(ns.get("name").asText() + "/" + ns.get("tableType").asText());
+    }
+    assertEquals(Set.of("yugabyte/PGSQL_TABLE_TYPE", "yb_system/YQL_TABLE_TYPE"), names);
+
+    r = tablesController.listNamespaces(customer.getUuid(), universe.getUniverseUUID(), true);
+    assertEquals(OK, r.status());
+    assertEquals(5, Json.parse(contentAsString(r)).size());
   }
 
   @Test
