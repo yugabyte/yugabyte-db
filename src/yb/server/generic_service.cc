@@ -170,6 +170,8 @@ void GenericServiceImpl::ValidateFlagValue(
     }
   }
 
+  // Only the flags that passed above, so that PostgreSQL does not report a refused value again.
+  flags_internal::ProposedFlagValues valid_values(extra_validation_flags);
   auto extra_errors =
       server_->ExtendedFlagValidation(extra_validation_flags, rpc.GetClientDeadline());
   for (auto& [flag_name, error_msg] : extra_errors) {

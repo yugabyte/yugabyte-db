@@ -811,12 +811,13 @@ void AppendPgGFlags(vector<string>* lines) {
   vector<CommandLineFlagInfo> flags;
   GetAllFlags(&flags);
 
-  for (const CommandLineFlagInfo& flag : flags) {
+  for (CommandLineFlagInfo& flag : flags) {
     std::unordered_set<FlagTag> tags;
     GetFlagTags(flag.name, &tags);
     if (!tags.contains(FlagTag::kPg)) {
       continue;
     }
+    flags_internal::ApplyProposedFlagValue(&flag);
 
     // Skip flags that do not have a custom override
     if (flag.is_default) {

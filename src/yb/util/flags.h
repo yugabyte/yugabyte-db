@@ -136,6 +136,10 @@ class ProposedFlagValues {
 
 const std::map<std::string, std::string>* GetProposedFlagValues();
 
+// Makes flag_info show the flag as it will be after the update being validated. No-op outside a
+// validation.
+void ApplyProposedFlagValue(gflags::CommandLineFlagInfo* flag_info);
+
 // Value `flag_name` will have once the update being validated is applied: its proposed value if the
 // current ProposedFlagValues map has one that parses, otherwise live_value (FLAGS_flag_name).
 template <typename T>
